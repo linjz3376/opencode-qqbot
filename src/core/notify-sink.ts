@@ -87,7 +87,9 @@ export function resolveNotifyRecipients(
   return users.length === 1 ? users[0] : ""
 }
 
-/** 默认 outbox 文件路径（CLI 与 bot 共用；env 已由 createOutbox 内处理，这里供 CLI dry-judge）。 */
-export function defaultOutboxPath(): string {
-  return storageFile("outbox.json")
+/** 默认 outbox 文件路径（CLI 与 bot 共用；env 已由 createOutbox 内处理，这里供 CLI dry-judge）。
+ *  多角色（2026-11-29 缺陷修复）：传 appId 落 roles/<appId>/——与 bot 侧 sink 分桶口径一致；
+ *  此前无参恒写 legacy 根，多角色部署下 CLI 入队永远无人消费。 */
+export function defaultOutboxPath(appId?: string): string {
+  return storageFile("outbox.json", appId)
 }

@@ -330,7 +330,7 @@ actual  = mirrorUnsubs.keys()
 
 观测固定前缀：`[mirror-reconcile]`（desired/added/removed/actual）、`[mirror-anchor]`（登记/裁剪/持久化降级）、`[anchor-gate]`（match/conflict/unknown 与脱敏后的双方 sessionId）；不得记录完整引用正文或完整 refIdx。
 
-`linkwatch.ts`（链接/文件监视）、`notify-sink.ts` + `outbox.ts` 负责离线通知出队：TTL/日配额/幂等键，bot 不在时也能入队、恢复后送达。
+`linkwatch.ts`（链接/文件监视）、`notify-sink.ts` + `outbox.ts` 负责离线通知出队：TTL/日配额/幂等键，bot 不在时也能入队、恢复后送达。**多角色口径（2026-11-29 修复）**：bot 侧 sink 消费 `roles/<appId>/outbox.json`，CLI 入队同口径角色路由（收件人唯一命中角色自动归属，`--bot` 显式指定，`QQ_OUTBOX_FILE` 两侧同覆盖）——此前 CLI 恒写 legacy 根，多角色下入队无人消费。
 
 ### 3.9 运维监督
 

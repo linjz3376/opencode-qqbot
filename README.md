@@ -230,7 +230,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_NOTIFY_TTL_HOURS` | 24 | notify outbox queue retention |
 | `QQ_DATA_DIR` | `~/.openqq` | Runtime data root (ledgers/logs/locks; whole directory is portable) |
 | `QQ_INFLIGHT_FILE` | `<data dir>/inflight.json` | In-flight ledger file path |
-| `QQ_OUTBOX_FILE` | `<data dir>/outbox.json` | notify outbox file path |
+| `QQ_OUTBOX_FILE` | `<data dir>/outbox.json` | notify outbox file path; multi-role default `roles/<appId>/outbox.json` — the CLI routes by recipient's role (`--bot <name\|appId>` to override); setting this makes CLI and bot share the file |
 | `QQ_FORM_JOURNAL_FILE` | `<data dir>/forms.json` | Form-bridge persistence file |
 | `QQ_DELIVERY_DEDUPE_FILE` | `<data dir>/delivery-dedupe.json` | Outbound dedupe state file |
 

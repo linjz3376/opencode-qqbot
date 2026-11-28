@@ -226,7 +226,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_NOTIFY_TTL_HOURS` | 24 | notify outbox 队列保留时长 |
 | `QQ_DATA_DIR` | `~/.openqq` | 运行时数据根目录（台账/日志/锁全在此，可整目录迁移） |
 | `QQ_INFLIGHT_FILE` | `<数据目录>/inflight.json` | 在途台账文件路径 |
-| `QQ_OUTBOX_FILE` | `<数据目录>/outbox.json` | notify outbox 文件路径 |
+| `QQ_OUTBOX_FILE` | `<数据目录>/outbox.json` | notify outbox 文件路径；多角色默认 `roles/<appId>/outbox.json`——CLI 按收件人归属角色自动路由（`--bot <名称\|appId>` 显式指定），设置本项则 CLI 与 bot 同用该文件 |
 | `QQ_FORM_JOURNAL_FILE` | `<数据目录>/forms.json` | 表单桥持久化文件 |
 | `QQ_DELIVERY_DEDUPE_FILE` | `<数据目录>/delivery-dedupe.json` | 出站去重状态文件 |
 
