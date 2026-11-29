@@ -27,6 +27,27 @@ export function pluginEntryGone(selfPath: string, exists: (p: string) => boolean
   return !exists(selfPath)
 }
 
+/** P3-3 单角色时代遗留文件检测（2026-11-29 对方报告）：多角色分桶后 root 副本惰性不消费，
+ *  但与 roles/<appId>/ 同名文件并存，排障易误读为「当前状态」——启动时列出即一行 info。 */
+export function detectLegacyRootLeftovers(
+  rootDir: string,
+  names: readonly string[] = [
+    "outbox.json",
+    "gateway-state.json",
+    "forms.json",
+    "pending-permissions.json",
+    "sessions.json",
+    "quota.json",
+    "greeted.json",
+    "watch.json",
+    "inflight.json",
+    "settings.json",
+  ],
+  exists: (p: string) => boolean = existsSync,
+): string[] {
+  return names.filter((n) => exists(join(rootDir, n)))
+}
+
 /** G3 插件缓存漂移检测（2026-11-29）：自身路径位于 npm 插件缓存（…/opencode-qqbot@<tag>/<时间戳>/…）
  *  且同 tag 下时间戳目录 >1 → 返回告警文案；否则 null（含非缓存路径/目录读取失败，fail-quiet）。
  *  update 换新目录会让旧目录上的本地补丁静默失效；@latest 未钉版本每 24h 自动更新亦会冲掉。 */

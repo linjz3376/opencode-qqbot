@@ -227,7 +227,7 @@ async function handleNew(ctx: MessageContext, cmdCtx: CommandContext): Promise<s
 async function handleSend(ctx: MessageContext, args: string, cmdCtx: CommandContext): Promise<string> {
   const path = args.trim()
   if (!path) {
-    return "用法：/send <本地文件路径>（仅允许白名单目录：QQ 图片缓存与 bot 工作目录）"
+    return "用法：/send <本地文件路径>（仅允许白名单目录：QQ 图片缓存、bot 工作目录与数据目录 ~/.openqq）"
   }
   try {
     const done = await sendLocalFile(ctx, path, { getToken: cmdCtx.getAccessToken })

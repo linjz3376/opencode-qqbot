@@ -2,12 +2,12 @@
 // @output: (side-effect) 启动 Bot 进程
 // @pos:    根层 - 入口: 启动编排 + 优雅关闭
 import { loadConfig, ensureConfig, loadRoles, type Config } from "./config.js"
-import { storageFile } from "./core/storage.js"
+import { storageFile, storageRoot } from "./core/storage.js"
 import { mkdirSync, writeFileSync } from "fs"
 import { join } from "path"
 import { homedir } from "os"
 import { fileURLToPath } from "url"
-import { detectPluginCacheDrift } from "./core/bot-control.js"
+import { detectPluginCacheDrift, detectLegacyRootLeftovers } from "./core/bot-control.js"
 import { createOrphanWatch } from "./core/orphan-watch.js"
 import { createClient, healthCheck, type OpencodeClient } from "./opencode/client.js"
 import { discoverOpencode, persistDiscovery, readLastDiscovered, resolveInitialBaseUrl } from "./core/discovery.js"
@@ -103,6 +103,14 @@ async function main(): Promise<void> {
   // （update 换目录后旧目录上的本地补丁静默失效；非缓存路径/单目录静默）。
   const driftWarn = detectPluginCacheDrift(fileURLToPath(import.meta.url))
   if (driftWarn) console.warn(driftWarn)
+  // P3-3（2026-11-29 对方报告）：多角色分桶后 root 遗留单角色文件与 roles/ 并存，
+  // 排障易误读为「当前状态」——启动时一行 info 列明（惰性不消费，可手动归档）。
+  if (multiRole) {
+    const leftovers = detectLegacyRootLeftovers(storageRoot())
+    if (leftovers.length > 0) {
+      console.log(`[legacy] 单角色时代遗留文件（多角色已分桶 roles/<appId>/，root 副本惰性不消费，可手动归档）：${leftovers.join("、")}`)
+    }
+  }
   const roleConfigOf = (r: (typeof roles)[number]): Config => ({
     qq: { appId: r.appId, clientSecret: r.clientSecret, sandbox: r.sandbox },
     opencode: baseConfig.opencode,

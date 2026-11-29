@@ -26,15 +26,52 @@ export interface CommandResult {
   detail: string
 }
 
+/** 子进程输出解码（P3-2，2026-11-29）：zh-CN Windows 的 schtasks 等系统命令输出 GBK，
+ *  按 UTF-8 解码即乱码——先 UTF-8 严格解码，失败回退 GBK（ICU 缺失再回退 UTF-8 宽松）。 */
+function decodeChildOutput(b: Buffer | string | undefined): string {
+  if (!b) return ""
+  const buf = Buffer.isBuffer(b) ? b : Buffer.from(b)
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buf)
+  } catch {
+    try {
+      return new TextDecoder("gbk").decode(buf)
+    } catch {
+      return buf.toString("utf-8")
+    }
+  }
+}
+
 function run(cmd: string, args: string[]): CommandResult {
   try {
     // windowsHide：CLI 巡检/注册时不弹控制台窗口（2026-11-09 用户反馈“时不时闪一下”）
-    const r = spawnSync(cmd, args, { encoding: "utf-8", windowsHide: true })
-    const detail = `${cmd} ${args.join(" ")}\n${(r.stdout ?? "").trim()}${(r.stderr ?? "").trim() ? `\n${r.stderr.trim()}` : ""}`
+    const r = spawnSync(cmd, args, { windowsHide: true })
+    const stdout = decodeChildOutput(r.stdout)
+    const stderr = decodeChildOutput(r.stderr)
+    const detail = `${cmd} ${args.join(" ")}\n${stdout.trim()}${stderr.trim() ? `\n${stderr.trim()}` : ""}`
     return { ok: r.status === 0, detail }
   } catch (error) {
     return { ok: false, detail: `执行失败：${error instanceof Error ? error.message : String(error)}` }
   }
+}
+
+/** 插件形态检测（P3-2）：全局插件目录有本包目录，或全局 opencode 配置含本包名——
+ *  插件形态下「未注册 service」是正常态（patrol 保活），status 不应报 FAIL。 */
+export function detectPluginFormInstalled(deps?: { pluginsDir?: string; configPaths?: string[] }): boolean {
+  const pluginsDir = deps?.pluginsDir ?? join(homedir(), ".config", "opencode", "plugins", "opencode-qqbot")
+  if (existsSync(pluginsDir)) return true
+  const configPaths = deps?.configPaths ?? [
+    join(homedir(), ".config", "opencode", "opencode.jsonc"),
+    join(homedir(), ".config", "opencode", "opencode.json"),
+  ]
+  for (const p of configPaths) {
+    try {
+      if (readFileSync(p, "utf-8").includes("@linjz/opencode-qqbot")) return true
+    } catch {
+      /* 无配置文件 */
+    }
+  }
+  return false
 }
 
 // ---------- 纯函数（导出供测试） ----------

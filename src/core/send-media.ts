@@ -10,13 +10,18 @@ import { resolve, extname, basename, sep, join } from "node:path"
 import { homedir } from "node:os"
 import { imageDir } from "../qq/media.js"
 import { uploadQQMedia, sendQQMediaMessage, MediaFileType } from "../qq/api.js"
+import { storageRoot } from "./storage.js"
 import type { MessageContext } from "../qq/types.js"
 
 export const MAX_SEND_BYTES = 20 * 1024 * 1024
 
-/** 允许发送的根目录白名单（默认：QQ 图片缓存 + bot 工作目录；env QQ_SEND_EXTRA_ROOTS 逗号追加） */
+/** 允许发送的根目录白名单（默认：QQ 图片缓存 + bot 工作目录 + 数据目录 ~/.openqq；
+ *  env QQ_SEND_EXTRA_ROOTS 逗号追加）。
+ *  P3-5（2026-11-29 对方报告）：数据目录入默认白名单——插件形态下 bot cwd 随
+ *  plugin update（含 24h 自动更新）换代即失效，且缓存代码目录本不该外发；
+ *  数据目录是用户产物天然归处，跨形态稳定（密钥类文件由 SEND_DENIED_NAMES 兜底拒发）。 */
 export function allowedSendRoots(extraEnv = process.env.QQ_SEND_EXTRA_ROOTS): string[] {
-  const roots = [imageDir(), process.cwd()]
+  const roots = [imageDir(), process.cwd(), storageRoot()]
   if (extraEnv) {
     for (const r of extraEnv.split(",").map((s) => s.trim()).filter(Boolean)) roots.push(r)
   }

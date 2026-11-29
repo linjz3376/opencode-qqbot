@@ -15,6 +15,7 @@ import {
   serviceInstall,
   serviceStatus,
   serviceUninstall,
+  detectPluginFormInstalled,
   type CommandResult,
   type ServiceSpec,
 } from "./service-main.js"
@@ -103,6 +104,14 @@ async function main(): Promise<void> {
     }
     if (sub === "status") {
       const r = serviceStatus()
+      // P3-2（2026-11-29 对方报告）：插件形态下「未注册 service」是正常态（patrol 保活），
+      // 报 FAIL+exit 1 有误导性——检出插件形态则 INFO 级输出并 exit 0。
+      if (!r.ok && detectPluginFormInstalled()) {
+        console.log(
+          `[service status] INFO\n未注册 OS 自启——插件形态下属正常（由插件 patrol 保活）；如需独立部署自启：openqq service install\n${r.detail}`,
+        )
+        return
+      }
       return printResult("service status", {
         ok: r.ok,
         detail: `runtime=${spec.runtimeCmd}\nscript=${spec.scriptPath}\n${r.detail}`,

@@ -133,7 +133,9 @@ class EventStream {
             buf = frames.pop() ?? "" // 最后一段可能不完整，留待下一块
             for (const frame of frames) this.enqueueFrame(frame)
             if (buf.length > MAX_BUF_BYTES) {
-              console.error("[eventstream] 缓冲超限，丢弃积压数据")
+              // P3-6（2026-11-29 对方报告）：丢帧前打帧信息（类型/字节数），损失可评估
+              const typeMatch = /"type"\s*:\s*"([^"]{1,40})"/.exec(buf.slice(0, 500))
+              console.error(`[eventstream] 缓冲超限，丢弃积压数据 ${buf.length}B（帧类型=${typeMatch?.[1] ?? "未知"}）`)
               buf = ""
             }
           }

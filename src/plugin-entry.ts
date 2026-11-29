@@ -155,7 +155,7 @@ export default Plugin.define({
         editor.add({
           name: "send_file",
           description:
-            "把本机文件/图片发送到当前会话绑定的 QQ 用户。path=本机绝对路径（须在发送白名单内，默认 QQ 图片缓存目录与 bot 工作目录，QQ_SEND_EXTRA_ROOTS 可扩）。失败返回精确原因（含白名单根目录/拒识类型），修正后可重试；相同文件重复调用自动去重。",
+            "把本机文件/图片发送到当前会话绑定的 QQ 用户。path=本机绝对路径（须在发送白名单内，默认 QQ 图片缓存目录、bot 工作目录与数据目录 ~/.openqq，QQ_SEND_EXTRA_ROOTS 可扩）。失败返回精确原因（含白名单根目录/拒识类型），修正后可重试；相同文件重复调用自动去重。",
           input: {
             type: "object",
             properties: { path: { type: "string" }, caption: { type: "string" } },

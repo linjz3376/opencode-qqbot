@@ -633,10 +633,18 @@ export function stopBackgroundTokenRefresh(): void {
 
 /**
  * 可被 AbortSignal 中断的 sleep，供后台刷新循环复用。
+ * 2026-11-29 P2（135 实战 6/6 实例必现 MaxListenersExceededWarning）：正常解决时必须
+ * 摘除 abort 监听——{ once: true } 只在 abort 触发时自摘，而 backgroundRefreshAbort
+ * 长寿命不 abort，每次 sleep 泄漏一个监听器；错误重试路径（5s/次）下数小时即破 10。
  */
-async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new Error("Aborted"))
+    }
     const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort) // 正常解决即摘除，防长寿命 signal 监听器累积
       resolve()
     }, ms)
 
@@ -645,11 +653,6 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
         clearTimeout(timer)
         reject(new Error("Aborted"))
         return
-      }
-
-      const onAbort = () => {
-        clearTimeout(timer)
-        reject(new Error("Aborted"))
       }
 
       signal.addEventListener("abort", onAbort, { once: true })

@@ -187,7 +187,8 @@ export async function runNotifyCli(
   if ("error" in role) throw new Error(role.error)
   const raw = readBody(parsed)
   const max = parsed.maxChars
-  const content = max === 0 ? raw : raw.length > max ? `${raw.slice(0, max)}…` : raw
+  // P3-4（2026-11-29 对方报告）：截断符计入上限——产出 ≤N（此前 N+1）
+  const content = max === 0 ? raw : raw.length > max ? `${raw.slice(0, Math.max(0, max - 1))}…` : raw
   const id = parsed.id || `notify-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`
   const filePath = options.filePath ?? process.env.QQ_OUTBOX_FILE ?? defaultOutboxPath(role.appId || undefined)
   if (parsed.dryRun) {
