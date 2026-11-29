@@ -11,7 +11,6 @@ import { Plugin } from "@opencode/plugin"
 import { join } from "path"
 import { homedir } from "os"
 import { appendFileSync, existsSync, renameSync, statSync } from "fs"
-import { fileURLToPath } from "url"
 import { botWatchdogPaths, superviseOnce, appendWatchdogLog } from "./core/watchdog.js"
 import { startBot } from "./core/bot-control.js"
 import { runNotifyCli } from "./cli/notify.js"
@@ -90,7 +89,10 @@ export default Plugin.define({
         // 优雅杀/冷却/重启强度超限 give-up 并告警，杜绝裸「杀旧拉新」循环。
         void superviseOnce({
           paths: botWatchdogPaths(appId),
-          spawn: () => startBot(fileURLToPath(import.meta.url), (line) => console.log(line)),
+          // 2026-11-29 P0（135 实战）：startBot 的 resolveInstalledBotEntry 预期 file: URL
+          // 并自行 fileURLToPath——此处再转一次成路径必抛「The URL must be of scheme file」
+          // （Windows 盘符被 URL 当 scheme c:），patrol 拉起 100% 失败。与 watchdog-main 对齐直传 URL。
+          spawn: () => startBot(import.meta.url, (line) => console.log(line)),
           log: (line) => console.log(line),
           alert: (message) => {
             console.warn(message)

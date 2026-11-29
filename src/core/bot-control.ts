@@ -20,9 +20,12 @@ import {
 } from "./bot-launcher.js"
 import { botWatchdogPaths, superviseOnce } from "./watchdog.js"
 
-/** 从任意入口文件定位同包内的 bot 产物：dist 同目录 → 包根 dist → dev 源码 */
+/** 从任意入口文件定位同包内的 bot 产物：dist 同目录 → 包根 dist → dev 源码。
+ *  fromUrl 幂等归一（2026-11-29 双重 fileURLToPath 事故，135 实战 P0）：传 file: URL
+ *  或已转换的文件系统路径均可——Windows 盘符路径（C:\…）被 WHATWG URL 当 scheme c:
+ *  必抛「The URL must be of scheme file」，plugin-entry 曾因此 patrol 拉起 100% 失败。 */
 export function resolveInstalledBotEntry(fromUrl: string, exists: (p: string) => boolean = existsSync): string | null {
-  const here = dirname(fileURLToPath(fromUrl))
+  const here = dirname(fromUrl.startsWith("file:") ? fileURLToPath(fromUrl) : fromUrl)
   const candidates = [
     join(here, "openqq-bot.js"), // 打包后：dist/ 同级
     join(here, "..", "dist", "openqq-bot.js"), // src/cli/ → 包根 dist/
