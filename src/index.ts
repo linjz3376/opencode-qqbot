@@ -6,6 +6,9 @@ import { storageFile } from "./core/storage.js"
 import { mkdirSync, writeFileSync } from "fs"
 import { join } from "path"
 import { homedir } from "os"
+import { fileURLToPath } from "url"
+import { detectPluginCacheDrift } from "./core/bot-control.js"
+import { createOrphanWatch } from "./core/orphan-watch.js"
 import { createClient, healthCheck, type OpencodeClient } from "./opencode/client.js"
 import { discoverOpencode, persistDiscovery, readLastDiscovered, resolveInitialBaseUrl } from "./core/discovery.js"
 import { formatStartupError, startupDiagnosticBundle } from "./core/start-error.js"
@@ -96,6 +99,10 @@ async function main(): Promise<void> {
   // 角色数据落 ~/.openqq/roles/<appId>/ 物理隔离；未配置 = legacy 单角色，零变化。
   const roles = loadRoles()
   const multiRole = !!(process.env.QQ_BOTS ?? "").trim()
+  // G3 缓存漂移自检（2026-11-29 生命周期闭环）：插件缓存多时间戳目录并存 → 一行告警
+  // （update 换目录后旧目录上的本地补丁静默失效；非缓存路径/单目录静默）。
+  const driftWarn = detectPluginCacheDrift(fileURLToPath(import.meta.url))
+  if (driftWarn) console.warn(driftWarn)
   const roleConfigOf = (r: (typeof roles)[number]): Config => ({
     qq: { appId: r.appId, clientSecret: r.clientSecret, sandbox: r.sandbox },
     opencode: baseConfig.opencode,
@@ -235,6 +242,16 @@ async function main(): Promise<void> {
   //（补投答案/重挂后台等待/重派丢失消息）。异步执行不阻塞心跳建立。每角色各自对账。
   for (const b of roleBridges) void b.recoverInflightRounds()
 
+  // G2 孤儿闭环（2026-11-29 生命周期闭环）：受监督拉起（try 锁）的 bot 周期消费监督租约——
+  // 监护人（插件巡检/计划任务）全灭且超 QQ_ORPHAN_GRACE_MS（默认 30min，0 关闭）未续约
+  // 即退役，杜绝「无自启、无看门狗、无人知晓」的野进程（135 实战孤儿化 19 天）。
+  const orphanWatch = createOrphanWatch({
+    onOrphan: () => shutdown("ORPHAN"),
+    log: (line) => console.warn(line),
+  })
+  const orphanTimer = setInterval(() => orphanWatch.tick(), 60_000)
+  orphanTimer.unref?.()
+
   let shuttingDown = false
   const shutdown = (signal: string): void => {
     if (shuttingDown) return
@@ -242,6 +259,8 @@ async function main(): Promise<void> {
     console.log(`[index] 收到 ${signal}，开始退出...`)
     clearInterval(heartbeatTimer)
     clearInterval(lagTimer)
+    clearInterval(orphanTimer)
+    orphanWatch.stop()
     for (const l of instanceLocks) l.release()
     linkWatch.stop()
     for (const g of roleGateways) g.stop()

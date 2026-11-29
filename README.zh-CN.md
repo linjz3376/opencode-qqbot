@@ -97,6 +97,8 @@ QQ_SANDBOX=false
 - **只移除自启**：`openqq service uninstall`（bot 仍可能继续运行）。
 - **完整停用**：`openqq service uninstall --stop-bot`（先注销自启，再受控停止 bot）。
 - **插件移除边界**：`opencode plugin remove @linjz/opencode-qqbot` 只移除 OpenCode 宿主内的引导与巡检，**不会停止已独立运行的 bot**；要彻底停用请再执行 `openqq service uninstall --stop-bot`。
+- **孤儿退役**：受监督拉起的 bot 在监护人（插件巡检/计划任务）全部失联且超 `QQ_ORPHAN_GRACE_MS`（默认 30 分钟，0 关闭）未续约时自动退役——杜绝「无自启、无看门狗、无人知晓」的野进程；手动前台 `openqq` 不武装此判定。插件侧另有卸任自检：插件缓存目录被移除/漂移时，巡检自动停止并不再拉起 bot。
+- **不要给插件缓存打本地补丁**：`~/.cache/opencode/npm/...` 下的插件实体在 `plugin update` 后换新目录，补丁静默失效；`@latest` 未钉版本每 24h 自动更新也会冲掉——钉精确版本或接受重打（bot 启动检测到多份缓存并存会打 warn）。
 - **独立部署迁回插件形态**：`openqq service uninstall`（摘除自启）→ `openqq restart`（等空闲，插件巡检接管保活）→ 可选 `npm uninstall -g @linjz/opencode-qqbot`（下次拉起即插件副本）。只注册插件而不摘 service 自启时，service 通道仍在选举中优先——扭转不生效；`openqq-setup` 默认注册时会自动检出并给出本指引。
 
 <details>
@@ -224,6 +226,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_DISPATCH_STALL_MS` | 120000 | 派发悬挂哨兵阈值（合法 30s 至 60min） |
 | `QQ_NOTIFY_MAX_ATTEMPTS` | 8 | `openqq notify` 投递尝试上限 |
 | `QQ_NOTIFY_TTL_HOURS` | 24 | notify outbox 队列保留时长 |
+| `QQ_ORPHAN_GRACE_MS` | 1800000 | 孤儿退役宽限：受监督拉起的 bot 连续无有效监督租约超此值即退役（0 关闭） |
 | `QQ_DATA_DIR` | `~/.openqq` | 运行时数据根目录（台账/日志/锁全在此，可整目录迁移） |
 | `QQ_INFLIGHT_FILE` | `<数据目录>/inflight.json` | 在途台账文件路径 |
 | `QQ_OUTBOX_FILE` | `<数据目录>/outbox.json` | notify outbox 文件路径；多角色默认 `roles/<appId>/outbox.json`——CLI 按收件人归属角色自动路由（`--bot <名称\|appId>` 显式指定），设置本项则 CLI 与 bot 同用该文件 |

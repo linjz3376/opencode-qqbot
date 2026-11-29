@@ -11,8 +11,9 @@ import { Plugin } from "@opencode/plugin"
 import { join } from "path"
 import { homedir } from "os"
 import { appendFileSync, existsSync, renameSync, statSync } from "fs"
+import { fileURLToPath } from "url"
 import { botWatchdogPaths, superviseOnce, appendWatchdogLog } from "./core/watchdog.js"
-import { startBot } from "./core/bot-control.js"
+import { startBot, pluginEntryGone } from "./core/bot-control.js"
 import { runNotifyCli } from "./cli/notify.js"
 import { readDotEnvField } from "./core/bot-launcher.js"
 import { electSupervisor } from "./core/supervisor-election.js"
@@ -20,6 +21,7 @@ import { executeQQSendFile } from "./core/send-requests.js"
 import { syncQQInstructions } from "./core/qq-instructions.js"
 
 const ENV_FILE = join(homedir(), ".openqq", ".env")
+const SELF_PATH = fileURLToPath(import.meta.url) // G1 卸任自检锚点（插件 entry 文件自身）
 const CHECK_INTERVAL_MS = (() => {
   const n = Number(process.env.QQ_WATCHDOG_INTERVAL_MS ?? "300000")
   return Number.isFinite(n) && n > 0 ? n : 300_000
@@ -54,8 +56,19 @@ export default Plugin.define({
       lastBlocker = key
       console.warn(message)
     }
+    let timer: ReturnType<typeof setInterval> | null = null
     const ensure = (): void => {
       try {
+        // G1 卸任自检（2026-11-29 生命周期闭环）：插件 entry 文件已消失（缓存目录被移除/
+        // 漂移）→ 看门狗卸任：停巡检、不再拉起 bot。config 移除但文件仍在时不卸任
+        // （幽灵有界，serve 重启即消；bot 侧由 G2 孤儿租约兜底）。
+        if (pluginEntryGone(SELF_PATH)) {
+          console.warn(
+            "[opencode-qqbot] 插件 entry 已失效（缓存目录被移除/漂移）——看门狗卸任，不再拉起 bot；如需恢复请重新安装插件",
+          )
+          if (timer) clearInterval(timer)
+          return
+        }
         // 2026-11-20 应修尽修批：legacy 字段缺省时回退 QQ_BOTS 首角色（纯多角色部署）
         const botsRaw = readDotEnvField(ENV_FILE, "QQ_BOTS")
         let botsFirst: string | null = null
@@ -116,7 +129,7 @@ export default Plugin.define({
       }
     }
     ensure()
-    const timer = setInterval(ensure, CHECK_INTERVAL_MS)
+    timer = setInterval(ensure, CHECK_INTERVAL_MS)
 
     // qq_send_file 工具注册（2026-11-23 owner 批准）：AI 出站发文件从「QQ_SEND_FILE 魔法标记」
     // 升级为一等工具——模型在工具清单读到 schema 与精确错误，不再猜标记/猜路径。
@@ -180,7 +193,7 @@ export default Plugin.define({
 
     // 卸载只停巡检与探针——bot 是独立进程，继续存活（D 路径核心语义）
     return () => {
-      clearInterval(timer)
+      if (timer) clearInterval(timer)
       probeAbort?.abort()
     }
   },

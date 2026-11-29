@@ -20,6 +20,38 @@ import {
 } from "./bot-launcher.js"
 import { botWatchdogPaths, superviseOnce } from "./watchdog.js"
 
+/** G1 看门狗卸任自检（2026-11-29 生命周期闭环，对方 P1 草稿 owner 令「全部修复」）：
+ *  插件 entry 文件已消失（缓存目录被移除/漂移）→ true=应卸任（调用方停巡检、不再拉起 bot）。
+ *  只信强信号：config 移除但文件仍在时不卸任（幽灵有界，serve 重启即消；bot 侧由 G2 租约兜底）。 */
+export function pluginEntryGone(selfPath: string, exists: (p: string) => boolean = existsSync): boolean {
+  return !exists(selfPath)
+}
+
+/** G3 插件缓存漂移检测（2026-11-29）：自身路径位于 npm 插件缓存（…/opencode-qqbot@<tag>/<时间戳>/…）
+ *  且同 tag 下时间戳目录 >1 → 返回告警文案；否则 null（含非缓存路径/目录读取失败，fail-quiet）。
+ *  update 换新目录会让旧目录上的本地补丁静默失效；@latest 未钉版本每 24h 自动更新亦会冲掉。 */
+export function detectPluginCacheDrift(
+  selfPath: string,
+  listDirs: (p: string) => string[] = (p) => {
+    try {
+      return readdirSync(p, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
+    } catch {
+      return []
+    }
+  },
+): string | null {
+  const m = /^(.*[\\/]opencode-qqbot@[^\\/]+)[\\/](\d+)[\\/]/.exec(selfPath)
+  if (!m) return null
+  let siblings: string[]
+  try {
+    siblings = listDirs(m[1]).filter((d) => /^\d+$/.test(d))
+  } catch {
+    return null // fail-quiet：目录列举异常不告警
+  }
+  if (siblings.length <= 1) return null
+  return `[cache-drift] 插件缓存存在 ${siblings.length} 份时间戳目录（当前运行 ${m[2]}）；opencode plugin update 会换新目录——打在旧目录的本地补丁会静默失效，@latest 未钉版本每 24h 自动更新亦会冲掉补丁（建议钉精确版本或接受重打）`
+}
+
 /** 从任意入口文件定位同包内的 bot 产物：dist 同目录 → 包根 dist → dev 源码。
  *  fromUrl 幂等归一（2026-11-29 双重 fileURLToPath 事故，135 实战 P0）：传 file: URL
  *  或已转换的文件系统路径均可——Windows 盘符路径（C:\…）被 WHATWG URL 当 scheme c:

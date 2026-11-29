@@ -102,6 +102,8 @@ QQ_SANDBOX=false
 - **Remove autostart only**: `openqq service uninstall` (the bot may keep running).
 - **Full shutdown**: `openqq service uninstall --stop-bot` (remove autostart, then stop the bot through the same supervised path).
 - **Plugin removal boundary**: `opencode plugin remove @linjz/opencode-qqbot` removes only the in-host bootstrap and patrol; it **does not stop an already independent bot process**. Run `openqq service uninstall --stop-bot` for a complete shutdown.
+- **Orphan retirement**: a supervisor-spawned bot retires itself when every guardian (plugin patrol / scheduled task) has been gone beyond `QQ_ORPHAN_GRACE_MS` (default 30 min, 0 disables) without a lease renewal — no more silent wild processes; a manually run foreground `openqq` is not armed. The plugin side also self-retires: if its cache directory is removed or drifts, the patrol stops and never spawns again.
+- **Do not patch the plugin cache**: copies under `~/.cache/opencode/npm/...` are replaced by a new timestamped directory on `plugin update`, silently dropping local patches; unpinned `@latest` also auto-updates every 24h — pin an exact version or expect to re-apply (the bot warns at startup when multiple cache generations coexist).
 - **Migrate standalone back to the plugin**: `openqq service uninstall` (remove autostart) → `openqq restart` (idle; the plugin patrol takes over keep-alive) → optionally `npm uninstall -g @linjz/opencode-qqbot` (the next launch runs the plugin copy). Registering the plugin alone does NOT convert the machine — the service channel still wins the election until the autostart is removed; `openqq-setup` auto-detects this and prints the guidance after default registration.
 
 <details>
@@ -228,6 +230,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_DISPATCH_STALL_MS` | 120000 | Dispatch-stall sentinel threshold (valid 30s–60min) |
 | `QQ_NOTIFY_MAX_ATTEMPTS` | 8 | `openqq notify` delivery attempt cap |
 | `QQ_NOTIFY_TTL_HOURS` | 24 | notify outbox queue retention |
+| `QQ_ORPHAN_GRACE_MS` | 1800000 | Orphan retirement grace: a supervisor-spawned bot retires after this long without a valid supervisor lease (0 disables) |
 | `QQ_DATA_DIR` | `~/.openqq` | Runtime data root (ledgers/logs/locks; whole directory is portable) |
 | `QQ_INFLIGHT_FILE` | `<data dir>/inflight.json` | In-flight ledger file path |
 | `QQ_OUTBOX_FILE` | `<data dir>/outbox.json` | notify outbox file path; multi-role default `roles/<appId>/outbox.json` — the CLI routes by recipient's role (`--bot <name\|appId>` to override); setting this makes CLI and bot share the file |
