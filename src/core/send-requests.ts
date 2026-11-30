@@ -137,16 +137,36 @@ export function startSendRequestConsumer(opts: SendRequestConsumerOptions): () =
       // 单文件损坏忽略
     }
   }
+  // 崩溃恢复（2026-11-30 原子认领配套）：上次消费中途进程死亡的 .processing 归队重试——
+  // 已有 result 的由 seen 去重不重复发；无 result 的重走发送（认领语义下进程死亡即发送未完成）。
+  for (const f of readdirSync(dir)) {
+    if (!f.endsWith(".json.processing")) continue
+    try {
+      renameSync(join(dir, f), join(dir, f.slice(0, -".processing".length)))
+    } catch {
+      // 单文件恢复失败忽略
+    }
+  }
   const sendFile =
     opts.sendFile ?? ((ctx: MessageContext, path: string) => sendLocalFile(ctx, path, { getToken: opts.getToken }))
 
   async function consumeOne(file: string): Promise<void> {
     const full = join(dir, file)
+    // 原子认领（2026-11-30 重复投递事故，135 实战：一次 qq_send_file 两条文件消息）：
+    // 先把请求本体改名 .processing 再处理——认领失败（ENOENT）= 已被其他消费 tick 认领，
+    // 直接跳过。此前「先发送后归档」：发送期间文件对后续 tick 仍可见、seen 账在发送后
+    // 才写，两个 tick 各自通过检查并各自发送（双 POST /messages），后改名者报 ENOENT。
+    const claimed = join(dir, `${file}.processing`)
+    try {
+      renameSync(full, claimed)
+    } catch {
+      return // 已被其他 tick 认领
+    }
     let req: SendFileRequest
     try {
-      req = JSON.parse(readFileSync(full, "utf-8")) as SendFileRequest
+      req = JSON.parse(readFileSync(claimed, "utf-8")) as SendFileRequest
     } catch {
-      renameSync(full, full + ".bad.json")
+      renameSync(claimed, full + ".bad.json")
       log(`[send-requests] 坏请求已隔离: ${file}`)
       return
     }
@@ -169,9 +189,9 @@ export function startSendRequestConsumer(opts: SendRequestConsumerOptions): () =
     const payload = JSON.stringify({ ...result, dedupeKey: req.dedupeKey })
     writeFileSync(join(dir, `${req.id}.result.tmp`), payload, "utf-8")
     renameSync(join(dir, `${req.id}.result.tmp`), join(dir, `${req.id}.result.json`))
-    // 请求本体归档（防重复消费；保留 24h 由启动清理归并）
-    renameSync(full, full + ".done")
-    log(`[send-requests] ${result.ok ? "已发送" : "发送失败"}${result.deduped ? "（去重）" : ""} user=${req.userId.slice(0, 8)}… path=${req.path}`)
+    // 请求本体归档（.processing → .done；保留 24h 由启动清理归并）
+    renameSync(claimed, full + ".done")
+    log(`[send-requests] ${result.ok ? "已发送" : "发送失败"}${result.deduped ? "（去重）" : ""} req=${req.id.slice(0, 8)} user=${req.userId.slice(0, 8)}… path=${req.path}`)
   }
 
   const timer = setInterval(() => {
