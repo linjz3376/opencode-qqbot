@@ -258,10 +258,15 @@ export function groupOutcomes(outcomes: AttachmentOutcome[]): PreparedAttachment
       if (kind === "image") {
         // 桌面 TUI 预览实证通道：≤2MB 的图片用 data: URL（opencode 对 data: 内嵌预览友好）；
         // 大图保留 file:// 路径（避免 base64 膨胀）。
-        const dataUrl = tryImageDataUrl(o.path, 2 * 1024 * 1024)
+        const dataUrl = tryDataUrl(o.path, "image/png", 2 * 1024 * 1024)
         files.push(dataUrl ? { uri: dataUrl, name: o.name } : { uri: `file:///${o.path.replace(/\\/g, "/")}`, name: o.name })
       } else {
-        files.push({ uri: `file:///${o.path.replace(/\\/g, "/")}`, name: o.name })
+        // 文件附件同走 data: 通道（2026-12-01 owner 需求：QQ 文件在桌面端同步回显）——
+        // ≤2MB 的文本/PDF/Office 提取文本用 data: URL（与图片同一实证渲染通道）；
+        // 大文件保留 file://（避免 base64 膨胀）。mime 仅作提示，opencode 按字节实测重检。
+        const mime = kind === "pdf" ? "application/pdf" : "text/plain"
+        const dataUrl = tryDataUrl(o.path, mime, 2 * 1024 * 1024)
+        files.push(dataUrl ? { uri: dataUrl, name: o.name } : { uri: `file:///${o.path.replace(/\\/g, "/")}`, name: o.name })
         if (kind === "pdf") notes.push(`（PDF 附件已注入：${o.name}；需要模型支持 PDF 输入）`)
         if (kind === "office-text") notes.push(`（Office 文档已提取为文本：${o.sourceName ?? o.name}）`)
       }
@@ -276,13 +281,13 @@ export function groupOutcomes(outcomes: AttachmentOutcome[]): PreparedAttachment
   return { files, notes }
 }
 
-// 小图转 data: URL（失败回退 null 走 file://），仅用于桌面预览友好化
-function tryImageDataUrl(path: string, maxBytes: number): string | null {
+// 小文件转 data: URL（失败回退 null 走 file://），用于桌面端同步回显（图片/文件共用通道）
+function tryDataUrl(path: string, mime: string, maxBytes: number): string | null {
   try {
     const st = statSync(path)
     if (st.size > maxBytes) return null
     const b = readFileSync(path)
-    return `data:image/png;base64,${b.toString("base64")}`
+    return `data:${mime};base64,${b.toString("base64")}`
   } catch {
     return null
   }
