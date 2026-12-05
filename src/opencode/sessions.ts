@@ -138,14 +138,23 @@ export class SessionManager {
   switchSession(userId: string, sessionId: string, title?: string, directory?: string): void {
     const prev = this.sessions.get(userId)
     const changed = prev?.sessionId !== sessionId
-    this.sessions.set(userId, {
+    const next: UserSession = {
       ...prev,
       sessionId,
       title,
       // 显式传入的 directory（切换场景，可能跨项目）；undefined=未知，
       // 加载时经 resolveDirectory 从服务端回填，绝不沿用旧会话目录
       directory,
-    })
+    }
+    if (changed) {
+      // 模型/Agent 是会话级状态：旧会话的值对新会话无效——切换即清空，
+      // 由 refreshSettingsFromServer 回读目标真实值（服务端字段或消息元数据）；
+      // 都读不到时显示层走全局默认解析（resolveEffectiveModel），不留「无标记」。
+      next.providerId = undefined
+      next.modelId = undefined
+      next.agentId = undefined
+    }
+    this.sessions.set(userId, next)
     this.saveSessions()
     // 2026-11-09 owner 裁定（反转 2026-10-29 设计）：切换**不继承**——模型/Agent
     // 是会话级状态（桌面端同语义），不得用本用户在此前会话的偏好覆盖目标会话；
@@ -156,7 +165,10 @@ export class SessionManager {
     }
   }
 
-  /** 切换后回读目标会话的会话级设置（model/agent）写回映射；服务端未设则清空（显示「默认」）。 */
+  /** 切换后回读目标会话的会话级设置（model/agent）写回映射。
+   *  v2.4.4 的 GET /session/{id} 不返回 model/agent 字段（ISSUE-2 实证）——字段缺失
+   *  不当成「会话没有模型」：改从最近 assistant 消息的 model 元数据回填（桌面端显式
+   *  设置的模型在消息元数据可见）；仍无则保持清空，显示层回退全局默认。 */
   private async refreshSettingsFromServer(userId: string): Promise<void> {
     const s = this.sessions.get(userId)
     if (!s) return
@@ -170,16 +182,33 @@ export class SessionManager {
         s.providerId = model.providerID
         s.modelId = model.id
       } else {
-        delete s.providerId
-        delete s.modelId
+        const meta = await this.lastAssistantModel(s.sessionId)
+        if (meta) {
+          s.providerId = meta.providerID
+          s.modelId = meta.id
+        }
       }
       if (typeof agent === "string" && agent) s.agentId = agent
-      else delete s.agentId
       this.saveSessions()
     } catch (error) {
       // 回读失败保留旧显示（不阻断切换主操作）
       console.error("[sessions] 回读目标会话设置失败（保留旧映射）:", error)
     }
+  }
+
+  /** 最近一条 assistant 消息的 model 元数据（REST 实测倒序，新→旧）；无则 undefined。 */
+  private async lastAssistantModel(sessionId: string): Promise<{ providerID: string; id: string } | undefined> {
+    try {
+      const res = await this.client.session.messages({ path: { id: sessionId }, query: { limit: 20 } })
+      for (const m of res?.data ?? []) {
+        if (m.type !== "assistant") continue
+        const model = m.model
+        if (model?.providerID && model?.id) return { providerID: model.providerID, id: model.id }
+      }
+    } catch {
+      // 元数据回填失败不阻断切换
+    }
+    return undefined
   }
 
   getSession(userId: string): UserSession | undefined {

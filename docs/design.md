@@ -1,4 +1,4 @@
-﻿# OpenCode QQ Bot 系统设计文档
+# OpenCode QQ Bot 系统设计文档
 
 > 本文档描述系统的功能模块与设计决策，是设计信息的唯一入口。
 > 维护约定：结构或机制变更时同步修订本文；不记录历史台账（时间线、做了/没做、版本迭代）。
@@ -29,7 +29,7 @@
 ┌──────────────────────────── bot 独立进程 (openqq-bot.js) ─────────────────────────┐
 │ index.ts  启动编排：锁 → 心跳 → 连接检查 → 角色装配（1..N 个，QQ_BOTS）→ gateway   │
 │   ├─ bridge.ts        核心桥接（调度/队列/投递/审批/表单/镜像/对账），每角色一套     │
-│   ├─ commands.ts      / 命令面（/new /stop /status /sessions /queue /ledger …）   │
+│   ├─ commands.ts      / 命令面（/new /cancel /status /sessions /queue /ledger …）   │
 │   ├─ qq/              QQ 接入层（gateway 状态机 + REST API + 发送）               │
 │   ├─ opencode/        OpenCode 对接层（REST 客户端 + SSE + 回合运行器 + 会话映射）│
 │   └─ core/            领域核心（管道/台账/审批卡片/看门狗/启动器…）                 │
@@ -134,11 +134,11 @@ gateway 事件 → inbound-dedupe（K1/K2 幂等）→ 命令分流（commands.t
 
 | 功能域 | 机制 |
 |---|---|
-| 调度 | 每 lane 串行（lane 粒度可配，见 §2.3；DEF-qqbot-20261112-01 修法=官方 per-peer 的会话级细腻化）；`pendingSelections`（/sessions /model 序号选择，TTL 60s）；首条消息问候；队列完成回执开关制（`QQ_QUEUE_RECEIPTS`，默认关） |
+| 调度 | 每 lane 串行（lane 粒度可配，见 §2.3；DEF-qqbot-20261112-01 修法=官方 per-peer 的会话级细腻化）；`pendingSelections`（/sessions /models 序号选择，TTL 60s）；首条消息问候；队列完成回执开关制（`QQ_QUEUE_RECEIPTS`，默认关） |
 | 回合边界 | prompt API 受理返回 promptId 精确锚定；前台直答/后台等待/补投共用 `turnStateOf` 判定，不依赖"下一条 user 消息"启发式 |
 | 后台等待 | `bgWait`：回合转后台后继续等结果（SSE + 1min 轮询兜底，P0-1 收紧自 5min）；停滞提醒（30min 节奏，stallSnapshot 纯函数先取快照再重置，闲置分钟/执行时长跨重启不丢）；后台 15min 进度心跳（BG_HEARTBEAT）；missingIdleDone 完成兜底判定；finalAnswerText 工作稿防误投；**流活性监督（2026-11-19 owner 裁定层）：锚定 assistant 最后活动超 `QQ_BG_STREAM_DEAD_MS`（默认 15min）判死回合（running 工具在 `QQ_BG_TOOL_GRACE_MS` 豁免窗内保活、窗外照样判死；死回合与长跑任务在「无进展」信号上同形，BG101A 实证：流停 3s 后 90 分钟假活），判死先 abort 后断点继续；**自动续作（同 owner 裁定：判死后同会话注入新回合重发原 prompt 由模型读历史续作，单任务上限 `QQ_BG_RESUME_MAX`=3 次，次数落盘 resumeCount 重启不洗白，超限 expired 放弃+放行队列）**；**死态二分与去重提示（2026-11-23 owner 裁定）：纯流式死（dead）与死在工具内（dead-tool）均自动续作，dead-tool 续作 prompt 携带 deadToolResumeHint——点名在飞工具并声明其结果未知，模型重做写操作前须先只读核查副作用（查 git log/文件内容）；missingIdleDone 兜底带工具在飞守卫：边界内有 running 工具时不得按「有正文无 idle」误判完成（防健康长工具被交付半截答案）**；**abort 确认硬化（2026-11-25 owner 令）：判死路径捕获 abortConfirmed（成功/失败/异常→失败）并三段留痕（判据/动作/后果，统一日志承载，不占 kills.log 进程专线）——通知随确认态分流（确认成功才说「已中止」，未确认明说「已请求中止（旧进程可能仍在运行）」），未确认时 deadToolResumeHint 追加「先核进程/副作用状态再决定重做写操作」强制条款** |
 | 引用上下文 | context-buffer：引用解析 LRU 缓存（QQ 103 内嵌被引内容权威 + 本地缓存兜底）+ 出站回复登记（供"引用 AI 答案"命中）；摘要另以 `ref_idx` 持久化会话锚点，入站锚点门见 §3.8.3 |
-| 错误救援 | error-rescue：provider 错误分类（402 余额/401 key 失效）+ 恢复路径话术（/model 切换/桌面更新 key），回合失败不甩原始错误 |
+| 错误救援 | error-rescue：provider 错误分类（402 余额/401 key 失效）+ 恢复路径话术（/models 切换/桌面更新 key），回合失败不甩原始错误 |
 | 审批 | SSE `permission.asked` **即时推送**（裁决前到达）→ 四键卡片（card-approval）→ REST permission reply 结算引擎 deferred（**reject 即 DeclinedError 释放回合，无需额外 cancel**）；真闸来自 steer 前台在场语义；无匹配裁决 fail-closed；拒绝后冲突即告警 |
 | 表单/提问 | REST form 端点 + SSE 事件（form-bridge 渲染/回执/台账；question-form 多题问答：跳过 vs 中止语义，30min TTL，旧挂起作废防串线） |
 | 观察/镜像 | 开关唯一入口=/status 驾驶舱（`/status watch on|off` / `/status mirror on|off`，owner 2026-11-23 定案）：盯当前绑定会话的工具调用/完成摘要实时推送（≥2s 节流合并，主动消息日配额）；镜像订阅按当前绑定集合幂等对账，摘要带会话身份与回复锚点（§3.8）；/watch /mirror 独立命令已退役（仅留迁移提示），跨会话观察能力正式下线（owner 裁「不用」） |

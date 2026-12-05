@@ -168,6 +168,8 @@ export interface OpencodeClient {
   }
   config: {
     providers(): Promise<{ data?: unknown[] }>
+    /** 全局默认模型（GET /config 分层文档，末层优先）；无配置或引擎不返回时为 null */
+    defaultModel(): Promise<{ providerID: string; model: string } | null>
   }
   // Send a prompt and poll until the assistant reply for THIS prompt is done.
   promptAndWait(sessionId: string, text: string, options?: PromptAndWaitOptions): Promise<string>
@@ -525,6 +527,19 @@ export function createClient(baseUrl: string): OpencodeClient {
           byProvider.get(pid)!.models.push({ id: mid })
         }
         return { data: [...byProvider.values()] }
+      },
+      async defaultModel() {
+        // GET /config 返回分层文档数组（内置默认→全局配置→项目配置），model 取末层定义。
+        // v2.4.4 实测形状：{ type:"document", info:{ model:{ providerID, model } } }。
+        const docs = await json(await req("/config"))
+        const list = Array.isArray(docs) ? docs : []
+        for (let i = list.length - 1; i >= 0; i--) {
+          const m = (list[i] as { info?: { model?: { providerID?: string; model?: string } } })?.info?.model
+          if (m && typeof m.providerID === "string" && typeof m.model === "string") {
+            return { providerID: m.providerID, model: m.model }
+          }
+        }
+        return null
       },
     },
 

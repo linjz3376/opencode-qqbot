@@ -1,4 +1,4 @@
-﻿# OpenCode QQ Bot
+# OpenCode QQ Bot
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -294,7 +294,7 @@ Liveness = lock-file pid + `process.kill(pid, 0)` + heartbeat freshness (>5min s
 | QQ not responding | Unified log `~/.openqq/openqq.log` (bot output and watchdog audits in one file, 20MB × 4 generations, 100MB budget) |
 | Process疑似 frozen | `openqq watchdog --once` — judges and self-heals in one pass (kill residue, then relaunch) |
 | ECONNREFUSED | Desktop service port drift — restarting the bot auto-discovers the new port (`~/.openqq/last-discovered.json` trail) |
-| Desktop popup blocking a task | The background wait sends stall notices with recent actions; `/stop` aborts |
+| Desktop popup blocking a task | The background wait sends stall notices with recent actions; `/cancel` aborts |
 | Log shows "instance standing by" | Single-instance lock active — another instance holds the lock (the 60s self-check converges twins on lock changes; normally nothing to do) |
 
 ## Platform notes

@@ -152,12 +152,8 @@ export async function handleCommand(ctx: MessageContext, cmdCtx: CommandContext)
       return handleRename(ctx, parsed.args, cmdCtx)
     case "history":
       return handleHistory(ctx, parsed.args, cmdCtx)
-    case "watch": // 已退役（owner 2026-11-23 定案）：开关迁入 /status 驾驶舱
-      return "⌛ /watch 已退役：观察开关请用 /status watch on|off（盯当前绑定会话）。原 /watch <会话ID> 跨会话观察能力已随命令下线（owner 2026-11-23 裁决不保留）"
     case "send":
       return handleSend(ctx, parsed.args, cmdCtx)
-    case "mirror": // 已退役：迁入 /status 驾驶舱
-      return "⌛ /mirror 已退役：镜像开关请用 /status mirror on|off"
     default:
       return `不支持的命令：/${parsed.name}\n发送 /help 查看可用命令`
   }
@@ -338,7 +334,7 @@ async function handleStatus(ctx: MessageContext, args: string, cmdCtx: CommandCo
   }
 
   const sessionInfo = await resolveStatusSessionTitle(cmdCtx.sessions, cmdCtx.client, ctx.userId)
-  const { providerId, modelId } = cmdCtx.sessions.getModel(ctx.userId)
+  const effective = await resolveEffectiveModel(cmdCtx, ctx.userId)
   const agentId = cmdCtx.sessions.getAgent(ctx.userId)
 
   const openCodeStatus = await getOpenCodeStatus(cmdCtx.client)
@@ -357,7 +353,7 @@ async function handleStatus(ctx: MessageContext, args: string, cmdCtx: CommandCo
     `服务器：${openCodeStatus}`,
     `QQ 鉴权：${qqStatus}`,
     `会话：${sessionInfo.sessionId ? `${sessionInfo.title ?? "未命名会话"} (${sessionInfo.sessionId})` : "未创建"}`,
-    `模型：${providerId && modelId ? `${providerId} / ${modelId}` : "默认"}`,
+    `模型：${effective ? `${effective.id}${effective.source === "default" ? "（全局默认）" : ""}` : "未知（引擎未返回默认模型）"}`,
     `Agent：${agentId ?? "默认"}`,
     cmdCtx.watch.status(ctx.userId),
     cmdCtx.mirror.status(),
@@ -389,12 +385,21 @@ async function handleSessions(ctx: MessageContext, cmdCtx: CommandContext): Prom
 
 async function handleModel(ctx: MessageContext, args: string, cmdCtx: CommandContext): Promise<string> {
   if (!args) {
-    const models = await listModels(cmdCtx.client)
+    let listed: ListedModelsResult
+    try {
+      listed = await listModels(cmdCtx.client)
+    } catch {
+      const cached = peekModelsCache()
+      if (!cached) return "无法从引擎获取模型列表（引擎不可达），请稍后重试"
+      listed = { models: cached, fromCache: true }
+    }
+    const { models, fromCache } = listed
     if (models.length === 0) {
-      return "当前没有可用模型"
+      // 服务重载窗口 GET /model 会瞬时空（ISSUE-6）：不报死「没有可用模型」
+      return "当前没有可用模型（若引擎刚启动或重载配置，请 10 至 30 秒后重试）"
     }
 
-    const current = cmdCtx.sessions.getModel(ctx.userId)
+    const effective = await resolveEffectiveModel(cmdCtx, ctx.userId)
     cmdCtx.pendingSelections.set(ctx.userId, {
       type: "model",
       items: models.map((model) => ({ id: model.id, label: model.label })),
@@ -402,11 +407,13 @@ async function handleModel(ctx: MessageContext, args: string, cmdCtx: CommandCon
     })
 
     const lines = models.map((model, index) => {
-      const isCurrent = current.providerId && current.modelId && `${current.providerId}/${current.modelId}` === model.id
-      return `${index + 1}. ${isCurrent ? "[当前] " : ""}${model.label}`
+      const isCurrent = effective?.id === model.id
+      const tag = isCurrent ? (effective.source === "default" ? "[当前·默认] " : "[当前] ") : ""
+      return `${index + 1}. ${tag}${model.label}`
     })
 
-    return ["可用模型：", ...lines, "回复序号或 /models <provider/model> 切换（60 秒内有效）"].join("\n")
+    const header = fromCache ? "可用模型（引擎可能在重载，以下为最近一次成功列表）：" : "可用模型："
+    return [header, ...lines, "回复序号或 /models <provider/model> 切换（60 秒内有效）"].join("\n")
   }
 
   if (/^\d+$/.test(args)) {
@@ -420,15 +427,19 @@ async function handleModel(ctx: MessageContext, args: string, cmdCtx: CommandCon
   }
 
   // DEF-qqbot-20261111-01：存在性校验——此前仅校格式直写映射，假模型也回「已切换成功」误导用户
-  let models: ListedModel[]
+  let listed: ListedModelsResult
   try {
-    models = await listModels(cmdCtx.client)
+    listed = await listModels(cmdCtx.client)
   } catch {
     return "无法从引擎获取模型列表（引擎不可达），本次未切换，请稍后重试"
   }
+  if (listed.fromCache || listed.models.length === 0) {
+    // 重载窗口的瞬态空/缓存列表不足以判定存在性，也不该直写映射（ISSUE-6）
+    return "引擎可能正在重载，模型列表暂不可信，本次未切换，请 10 至 30 秒后重试"
+  }
   const wanted = `${model.providerId}/${model.modelId}`
-  if (!models.some((m) => m.id === wanted)) {
-    return `模型不存在：${wanted}。发 /model 查看可用列表（注意区分大小写与 provider 前缀）`
+  if (!listed.models.some((m) => m.id === wanted)) {
+    return `模型不存在：${wanted}。发 /models 查看可用列表（注意区分大小写与 provider 前缀）`
   }
 
   await ensureSession(ctx.userId, cmdCtx)
@@ -538,7 +549,23 @@ async function listSessions(client: OpencodeClient): Promise<ListedSession[]> {
     .filter((item): item is ListedSession => item !== null)
 }
 
-async function listModels(client: OpencodeClient): Promise<ListedModel[]> {
+export interface ListedModelsResult {
+  models: ListedModel[]
+  /** true=引擎瞬时空/失败，返回的是最近一次成功缓存（重载窗口兜底，ISSUE-6） */
+  fromCache: boolean
+}
+
+let modelsCache: ListedModel[] | null = null
+// 重载窗口重试节奏（ISSUE-6）：即时 + 500ms + 1500ms，总预算 ~2s 不拖累命令体感
+const MODEL_LIST_RETRY_DELAYS_MS = [0, 500, 1500]
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+export function peekModelsCache(): ListedModel[] | null {
+  return modelsCache
+}
+
+async function fetchModelsOnce(client: OpencodeClient): Promise<ListedModel[]> {
   const configApi = extractProperty(client, "config")
   const providersFn = typeof configApi === "object" && configApi !== null ? Reflect.get(configApi, "providers") : undefined
   const response = typeof providersFn === "function" ? await Promise.resolve(providersFn.call(configApi)) : []
@@ -563,6 +590,59 @@ async function listModels(client: OpencodeClient): Promise<ListedModel[]> {
   }
 
   return models
+}
+
+export async function listModels(client: OpencodeClient, retryDelays: number[] = MODEL_LIST_RETRY_DELAYS_MS): Promise<ListedModelsResult> {
+  let sawEmpty = false
+  let lastError: unknown
+  for (const delay of retryDelays) {
+    if (delay > 0) await sleep(delay)
+    try {
+      const models = await fetchModelsOnce(client)
+      if (models.length > 0) {
+        modelsCache = models
+        return { models, fromCache: false }
+      }
+      sawEmpty = true
+    } catch (error) {
+      lastError = error
+    }
+  }
+  // 全部尝试都抛错才上抛（调用方按「引擎不可达」处理）；有空响应即按瞬态空处理
+  if (!sawEmpty && lastError) throw lastError
+  if (modelsCache) return { models: modelsCache, fromCache: true }
+  return { models: [], fromCache: false }
+}
+
+// ── 生效模型解析（ISSUE-2）：本地会话覆盖 → 全局默认；v2.4.4 会话详情不返回 model，
+//    无覆盖时必须能标出全局默认，不得留「无标记」。 ──
+export interface EffectiveModel {
+  id: string
+  source: "session" | "default"
+}
+
+const DEFAULT_MODEL_CACHE_TTL_MS = 60_000
+let defaultModelCache: { at: number; value: { providerID: string; model: string } | null } | null = null
+
+async function getDefaultModel(client: OpencodeClient): Promise<{ providerID: string; model: string } | null> {
+  if (defaultModelCache && Date.now() - defaultModelCache.at < DEFAULT_MODEL_CACHE_TTL_MS) {
+    return defaultModelCache.value
+  }
+  try {
+    const value = await client.config.defaultModel()
+    defaultModelCache = { at: Date.now(), value }
+    return value
+  } catch {
+    // 引擎不可达时用陈旧缓存兜底；从未成功过则如实返回 null
+    return defaultModelCache?.value ?? null
+  }
+}
+
+export async function resolveEffectiveModel(cmdCtx: CommandContext, userId: string): Promise<EffectiveModel | null> {
+  const local = cmdCtx.sessions.getModel(userId)
+  if (local.providerId && local.modelId) return { id: `${local.providerId}/${local.modelId}`, source: "session" }
+  const def = await getDefaultModel(cmdCtx.client)
+  return def ? { id: `${def.providerID}/${def.model}`, source: "default" } : null
 }
 
 async function listAgents(client: OpencodeClient): Promise<ListedAgent[]> {
@@ -622,6 +702,9 @@ export function buildHelpText(): string {
     "/ledger - 台账快照（在途/孤儿/最近拒绝）；/ledger check 对账会话历史；/ledger settle <尾号> confirm 人工结清",
     "/undo - 对齐官方：撤销上一回合，并恢复文件",
     "/amend <补充> - 忙时插话并入当前任务（官方 steer 语义）",
+    "",
+    "已退役命令（仍受理，给迁移提示）：",
+    "/watch /mirror 已退役 → 请用 /status watch on|off、/status mirror on|off",
     "",
     "权限审批（AI 请求权限时）：",
     "点卡片按钮（允许一次/总是允许/拒绝/忽略），或回复「允许」= 本次允许｜「总是」= 总是允许｜「拒绝」= 拒绝",
