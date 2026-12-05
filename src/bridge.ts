@@ -52,6 +52,7 @@ export {
   resolveBusyMode, buildAmendPrompt, selectAmendEntry, lastUserMessageId, messageTextOf, parseGoalState,
 } from "./core/turn-correction.js"
 import { resolveBusyMode, buildAmendPrompt, selectAmendEntry, lastUserMessageId, messageTextOf, parseGoalState } from "./core/turn-correction.js"
+import { SteerMarks, OWN_STEER_NOTICE, supersedeNoticeFor } from "./core/steer-notice.js"
 
 const QUEUE_MAX = 20 // Q1：忙碌队列上限（学习 pi-qqbot queue.max 默认）
 // 2026-11-05：队列完成回执（"队列 #N 完成（剩余 M 条）"）默认关闭——批量排空时
@@ -185,7 +186,7 @@ export function stallNudgeText(
         ? "已停滞（回合尚未终结，可能被桌面端审批/选择弹窗阻塞）"
         : "已终结但未回传（异常）"
   const action = s.lastAction ? `｜最近动作：${s.lastAction}` : ""
-  return `⚠️ 后台任务执行超过 ${minsExec} 分钟｜状态：${status}｜已 ${s.idleMin} 分钟无进展${action}\n桌面端确实空闲请忽略本提醒；或回复 /stop 中止该回合后重发。`
+  return `⚠️ 后台任务执行超过 ${minsExec} 分钟｜状态：${status}｜已 ${s.idleMin} 分钟无进展${action}\n桌面端确实空闲请忽略本提醒；或回复 /cancel 中止该回合后重发。`
 }
 
 // H2 停滞提醒决策（导出供测试，2026-10-30）：bgWait 零进展时提醒用户处置桌面弹窗。
@@ -477,6 +478,9 @@ export function createBridge(
   // busyUsers/draining 存 lane 键（userId|sessionId）——官方 per-peer 串行的会话级
   // 细腻化；僵尸/长回合只堵所在 lane。票号仍 per-user 单调（message-queue 内）。
   const busyUsers = new Set<string>()
+  // ISSUE-4：bot 自 steer 标记册——SupersededError 时区分「自 steer 接管」与「外部接管」，
+  // 自 steer 的接管提示已由 ACK 覆盖，不再发第二条矛盾提示。
+  const steerMarks = new SteerMarks()
   const laneOf = (userId: string, sessionId: string | null | undefined): string => laneKeyOf(userId, sessionId)
   /** 该用户是否有任一 lane 在忙（/status 展示用） */
   const anyLaneBusy = (userId: string): boolean => {
@@ -602,7 +606,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
 
   // H2（2026-10-30，昨晚卡死事故复盘）：桌面审批/选择弹窗对 bot 无通道（V2 无
   // question API，C 项已证伪）——共享会话会被"桌面弹窗挂起"传导性卡死，且静默。
-  // bgWait 期间检测"零进展停滞"，主动提醒用户：去桌面端处理弹窗，或用 /stop 终止。
+  // bgWait 期间检测"零进展停滞"，主动提醒用户：去桌面端处理弹窗，或用 /cancel 终止。
   const STALL_FIRST_NUDGE_MS = 30 * 60 * 1000
   const STALL_NUDGE_INTERVAL_MS = 30 * 60 * 1000
   const STALL_NUDGE_MAX = 3
@@ -1754,6 +1758,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         path: { id: session.sessionId },
         body: { text: `【补充指令】${add}`, delivery: "steer" },
       })
+      steerMarks.mark(session.sessionId)
       console.log(`[bridge] amend steer 已送达 user=${userId.slice(0, 8)}… session=${shortId(session.sessionId)}`)
       return "✅ 已把补充送进当前任务（官方 steer 语义：模型把这条指令并入正在跑的回合，完成照常回传）"
     } catch (error) {
@@ -2137,8 +2142,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
               })
               // 账侧：本条 msgId 由在途回合负责答复，steered 结清（孤儿收割不误伤）
               if (ctx.msgId) inflight.settle(ctx.msgId, undefined, "steered")
+              steerMarks.mark(sidForSteer)
               console.log(`[bridge] 忙时 steer 并入 lane=${shortId(sidForSteer)} msg=${shortId(ctx.msgId)}`)
-              await notifyUser(ctx, "🔄 已并入当前任务（官方 steer 语义，默认行为；想排队改 ~/.openqq/.env 的 QQ_BUSY_DEFAULT=queue）")
+              await notifyUser(ctx, OWN_STEER_NOTICE)
               return
             }
           } catch (error) {
@@ -2380,8 +2386,11 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             await safeDeliver(ctx, `📤 你发来新消息前，上一回合已完成，结果如下：\n\n${rescuedText}`).catch(() => {})
             inflight.settle(trackId, undefined, "answered")
           } else {
-            console.log(`[bridge] 回合被同会话新输入接管（superseded）msg=${shortId(trackId)} sid=${shortId(sessionId)}`)
-            await safeDeliver(ctx, "⚠️ 上一条任务被同会话的新输入打断，未产出结果；如需结果请重新发送")
+            // ISSUE-4：自 steer（忙时 steer / /amend）接管时 ACK 已交代「新消息已接管」，
+            // 不再发第二条「未产出请重发」的矛盾提示；外部接管才保留重发建议。
+            const notice = supersedeNoticeFor(steerMarks.consume(sessionId) ? "own-steer" : "external")
+            console.log(`[bridge] 回合被同会话新输入接管（superseded）msg=${shortId(trackId)} sid=${shortId(sessionId)} notice=${notice ? "external" : "own-steer-silent"}`)
+            if (notice) await safeDeliver(ctx, notice)
             inflight.settle(trackId, undefined, "superseded")
           }
         } else if (sessionId && turnStart > 0 && error instanceof Error && error.message.includes("响应超时")) {
