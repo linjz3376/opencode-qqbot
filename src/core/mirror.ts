@@ -16,6 +16,7 @@ import {
 } from "../opencode/mirror.js"
 import { laneKeyOf } from "./message-queue.js"
 import { redactSecrets } from "../opencode/history.js"
+import type { SessionMessage } from "../opencode/client.js"
 import type { DeliveryContentOptions, OnSentMessage } from "./delivery.js"
 import type { MirrorAnchorStore } from "./mirror-anchors.js"
 import type { SessionManager } from "../opencode/sessions.js"
@@ -82,6 +83,10 @@ export interface MirrorDeps {
   /** kickoff 归属 bot 侧标记（2026-11-23）：goal 设定时的目标原文——buildDigest
    *  对「边界 user 文本==目标原文」的回合标 🎯（引擎不给 kickoff 打标的近似识别）。 */
   goalObjectiveOf?: (sessionID: string) => string | undefined
+  /** ISSUE-1：摘要为空时的重试节奏（默认 [0,500,1500,3000]ms）——execution.succeeded
+   *  到达时最终 assistant 文本可能尚未落库（工具密集回合竞态），一次性读取会误判
+   *  「空轮/纯工具轮」永久跳过。测试可传 [0] 关闭等待。 */
+  retryDelaysMs?: number[]
 }
 
 export interface Mirror {
@@ -94,8 +99,24 @@ export interface Mirror {
   scheduleUnlock: (sessionId: string) => void
 }
 
-export function createMirror(deps: MirrorDeps): Mirror {
-  const { sessions, eventStream, client, lastCtx, safeDeliver, bgWaits, busyUsers } = deps
+/** ISSUE-1：空轮诊断字段——区分「真空轮」与「竞态未落库」（最后 user id / assistant 数 / 末条 part 类型）。 */
+function diagnoseEmptyTurn(messages: SessionMessage[]): string {
+  const ordered = [...messages].reverse() // REST 倒序（新→旧）→ 翻成正序
+  let lastUser = "∅"
+  let assistantCount = 0
+  let lastParts = "∅"
+  for (const m of ordered) {
+    const t = (m as { type?: string }).type
+    if (t === "user" || t === "synthetic") lastUser = m.id ?? "?"
+    if (t === "assistant") {
+      assistantCount++
+      lastParts = (m.content ?? []).map((p) => p.type).join(",") || "∅"
+    }
+  }
+  return `lastUser=${lastUser} assistant=${assistantCount} lastParts=${lastParts}`
+}
+
+export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, eventStream, client, lastCtx, safeDeliver, bgWaits, busyUsers } = deps
   const mirrorUnsubs = new Map<string, () => void>() // 摘要镜像订阅（独立于 /watch）
   const qqTurnActive = new Set<string>() // QQ 发起的轮次在途（镜像跳过防重复）
   // DEF-20261118-P6（2026-11-18 晚 owner 拍板「判断信息来源非常重要」）：
@@ -212,72 +233,88 @@ export function createMirror(deps: MirrorDeps): Mirror {
         }
       }
       title ??= bindings.find((binding) => binding.title?.trim())?.title
-      const listJson = await client.session.messages({ path: { id: sessionID } })
-      const messages = listJson?.data ?? []
-      const turnKey = digestTurnKey(messages)
-      if (turnKey && mirroredTurns.get(sessionID) === turnKey) {
-        console.log(`[mirror] 跳过：逻辑回合已镜像 session=${sessionID} turn=${turnKey}`)
-        return
-      }
-      // 来源身份守卫（DEF-20261118-P6）：锚定用户消息 id 命中 QQ 派发册 = 本回合由
-      // QQ 直答，无论完成事件是实时还是 RESUME 重放，一律不重复镜像。登记幂等键防
-      // 同回合被后续重放反复评估。
-      const anchorId = digestAnchorUserId(messages)
-      if (anchorId && qqPromptIds.get(sessionID)?.has(anchorId)) {
-        console.log(`[mirror] 跳过：QQ 直答回合（来源身份核对命中）session=${sessionID} prompt=${anchorId}`)
-        if (turnKey) rememberMirroredTurn(sessionID, turnKey)
-        return
-      }
-      const digest = buildDigest(messages, deps.goalObjectiveOf?.(sessionID), {
-        sessionId: sessionID,
-        title,
-      })
-      if (!digest) {
-        console.log(`[mirror] 跳过：无可摘要内容（空轮/纯工具轮）session=${sessionID}`)
-        return
-      }
-      // 在投递前占位：两个完成事件并发到达时，后到的回调也会命中同一回合并被去重。
-      if (turnKey) rememberMirroredTurn(sessionID, turnKey)
-      for (const userId of owners) {
-        // 无最近 ctx（重启后尚未收到新消息）→ 构造主动通道 ctx，
-        // deliver 的被动尝试失败会自然降级为主动消息（D4 配额内）。
-        // anchorSessionId=本摘要所属会话：出站推送门据此拦截（绑定切走不推，历史可回读）。
-        const recent = lastCtx.get(userId)
-        const ctx: MessageContext = recent
-          ? { ...recent, anchorSessionId: sessionID }
-          : { type: "c2c", userId, msgId: "", content: "", anchorSessionId: sessionID }
-        const cronHook = deps.onDigest
-        const outText = cronHook ? cronHook(userId, digest) : digest
-        if (!outText.trim()) continue // 纯提醒标记的摘要：注册即全部语义，无可镜像内容
-        const onSent: OnSentMessage = (receipt) => {
-          if (!deps.anchorStore) return
-          if (!receipt.refIdx) {
-            console.warn(
-              `[mirror-anchor] QQ 未返回 ref_idx，摘要不可安全路由 session=${sessionID} user=${userId.slice(0, 8)}…`,
-            )
-            return
-          }
-          try {
-            deps.anchorStore.record({
-              refIdx: receipt.refIdx,
-              messageId: receipt.id,
-              userId,
-              sessionId: sessionID,
-              title: clipDigestTitle(redactSecrets(title ?? "")),
-              sentAt: Date.now(),
-            })
-            console.log(
-              `[mirror-anchor] 已登记 session=${digestSessionLabel(sessionID)} user=${userId.slice(0, 8)}…`,
-            )
-          } catch (error) {
-            console.error("[mirror-anchor] 锚点落盘失败，后续引用将 fail-closed:", error)
-          }
+
+      // ISSUE-1（2026-12-04 实证）：execution.succeeded 到达时最终 assistant 文本可能
+      // 尚未出现在 messages 快照（工具密集回合落库/事件竞态）——一次性读取会把高价值
+      // 收口回合永久误判「空轮/纯工具轮」。按 race 处理：短延迟重试，仍空才跳过并留诊断。
+      const retryDelays = deps.retryDelaysMs ?? [0, 500, 1500, 3000]
+      let lastDiag = ""
+      for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+        if (retryDelays[attempt] > 0) {
+          console.log(`[mirror] 摘要为空，${retryDelays[attempt]}ms 后重试（${attempt}/${retryDelays.length - 1}）session=${sessionID}`)
+          await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]))
         }
-        await safeDeliver(ctx, outText, onSent, {
-          continuationPrefix: `📋 摘要续 · ${digestSessionLabel(sessionID)}\n`,
+        const listJson = await client.session.messages({ path: { id: sessionID } })
+        const messages = listJson?.data ?? []
+        const turnKey = digestTurnKey(messages)
+        if (turnKey && mirroredTurns.get(sessionID) === turnKey) {
+          console.log(`[mirror] 跳过：逻辑回合已镜像 session=${sessionID} turn=${turnKey}`)
+          return
+        }
+        // 来源身份守卫（DEF-20261118-P6）：锚定用户消息 id 命中 QQ 派发册 = 本回合由
+        // QQ 直答，无论完成事件是实时还是 RESUME 重放，一律不重复镜像。登记幂等键防
+        // 同回合被后续重放反复评估。
+        const anchorId = digestAnchorUserId(messages)
+        if (anchorId && qqPromptIds.get(sessionID)?.has(anchorId)) {
+          console.log(`[mirror] 跳过：QQ 直答回合（来源身份核对命中）session=${sessionID} prompt=${anchorId}`)
+          if (turnKey) rememberMirroredTurn(sessionID, turnKey)
+          return
+        }
+        const digest = buildDigest(messages, deps.goalObjectiveOf?.(sessionID), {
+          sessionId: sessionID,
+          title,
         })
+        if (!digest) {
+          lastDiag = diagnoseEmptyTurn(messages)
+          continue
+        }
+        // 在投递前占位：两个完成事件并发到达时，后到的回调也会命中同一回合并被去重。
+        if (turnKey) rememberMirroredTurn(sessionID, turnKey)
+        for (const userId of owners) {
+          // 无最近 ctx（重启后尚未收到新消息）→ 构造主动通道 ctx，
+          // deliver 的被动尝试失败会自然降级为主动消息（D4 配额内）。
+          // anchorSessionId=本摘要所属会话：出站推送门据此拦截（绑定切走不推，历史可回读）。
+          const recent = lastCtx.get(userId)
+          const ctx: MessageContext = recent
+            ? { ...recent, anchorSessionId: sessionID }
+            : { type: "c2c", userId, msgId: "", content: "", anchorSessionId: sessionID }
+          const cronHook = deps.onDigest
+          const outText = cronHook ? cronHook(userId, digest) : digest
+          if (!outText.trim()) continue // 纯提醒标记的摘要：注册即全部语义，无可镜像内容
+          const onSent: OnSentMessage = (receipt) => {
+            if (!deps.anchorStore) return
+            if (!receipt.refIdx) {
+              console.warn(
+                `[mirror-anchor] QQ 未返回 ref_idx，摘要不可安全路由 session=${sessionID} user=${userId.slice(0, 8)}…`,
+              )
+              return
+            }
+            try {
+              deps.anchorStore.record({
+                refIdx: receipt.refIdx,
+                messageId: receipt.id,
+                userId,
+                sessionId: sessionID,
+                title: clipDigestTitle(redactSecrets(title ?? "")),
+                sentAt: Date.now(),
+              })
+              console.log(
+                `[mirror-anchor] 已登记 session=${digestSessionLabel(sessionID)} user=${userId.slice(0, 8)}…`,
+              )
+            } catch (error) {
+              console.error("[mirror-anchor] 锚点落盘失败，后续引用将 fail-closed:", error)
+            }
+          }
+          await safeDeliver(ctx, outText, onSent, {
+            continuationPrefix: `📋 摘要续 · ${digestSessionLabel(sessionID)}\n`,
+          })
+        }
+        console.log(`[mirror] 会话 ${sessionID} 摘要已镜像给 ${owners.length} 个用户`)
+        return
       }
-      console.log(`[mirror] 会话 ${sessionID} 摘要已镜像给 ${owners.length} 个用户`)
+      console.log(
+        `[mirror] 跳过：无可摘要内容（race-or-empty，已重试 ${retryDelays.length - 1} 次）session=${sessionID} ${lastDiag}`,
+      )
     } catch (error) {
       console.error("[mirror] 摘要镜像失败:", error)
     }
