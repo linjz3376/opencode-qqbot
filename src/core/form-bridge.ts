@@ -2,7 +2,10 @@
 // @output: renderFormPrompt, parseFormAnswer, createFormBridge, FORM_PROMPT_TTL_MS
 // @pos:    core - 表单桥接：QQ 同步、作答回传、跨重启恢复与服务端对账。
 //
-// MVP 边界：单交互字段完整支持（选择/多选/布尔/自由文本）；多字段表单提示回桌面。
+// 单字段表单：选择/多选/布尔/自由文本完整支持（按钮卡+文字双通道）。
+// 多字段表单（ISSUE-3，2026-12-06）：逐题文字作答状态机——每题选项字母化推送，
+// 答完一题推进一题，全部答完一次 form.reply 写回；超时按 question-form 既定语义
+// （必填题缺失才 cancel，否则 accept 已答部分）；进度落盘可跨重启续答。
 // 所有服务端成功状态才允许清槽；点击 ACK、submitting 与取消失败均同步落盘，重启后可续交。
 import type { FormInfo, OpencodeClient } from "../opencode/client.js"
 import type { MessageContext } from "../qq/types.js"
@@ -38,9 +41,14 @@ interface FieldLike {
   maxItems?: number
 }
 
-// 找第一个可交互字段（MVP：单字段表单完整支持）
+// 找第一个可交互字段（单字段表单完整支持）
 export function primaryField(form: FormInfo): FieldLike | undefined {
   return form.fields.find((f) => !(f as FieldLike).hidden)
+}
+
+/** 全部可交互字段（多题表单逐题作答的题序） */
+export function visibleFields(form: FormInfo): FieldLike[] {
+  return form.fields.filter((f) => !(f as FieldLike).hidden) as FieldLike[]
 }
 
 /** 渲染表单为 QQ 文本（选项字母化 A/B/C/D；多选提示逗号分隔）。 */
@@ -72,6 +80,27 @@ export function renderFormPrompt(form: FormInfo): string {
   return lines.join("\n")
 }
 
+/** 渲染多题表单的一道题（逐题文字作答，ISSUE-3）。 */
+export function renderFieldPrompt(form: FormInfo, field: FieldLike, index: number, total: number): string {
+  const lines = [`📝 需要你的选择（第 ${index + 1}/${total} 题）：${redactSecrets(form.title)}`]
+  if (field.title) lines.push(redactSecrets(field.title))
+  if (field.description) lines.push(redactSecrets(field.description))
+  if ((field.type === "multiselect" || field.type === "string") && field.options?.length) {
+    field.options.slice(0, LETTERS.length).forEach((opt, i) => {
+      lines.push(`${LETTERS[i]}) ${redactSecrets(opt.label)}`)
+    })
+    lines.push(field.type === "multiselect" ? '回复字母（多选用逗号，如 "A,C"）' : "回复字母/序号或选项文字；也可以直接输入自定义答案")
+  } else if (field.type === "boolean") {
+    lines.push("回复 是 / 否")
+  } else if (field.type === "number" || field.type === "integer") {
+    lines.push("请回复数字")
+  } else {
+    lines.push("请直接回复内容")
+  }
+  lines.push("（30 分钟未答：必填题中止，可选题按已答提交）")
+  return lines.join("\n")
+}
+
 function tokenToOption(token: string, field: FieldLike): string | undefined {
   const t = token.trim()
   if (!t) return undefined
@@ -84,10 +113,8 @@ function tokenToOption(token: string, field: FieldLike): string | undefined {
   return hit?.value
 }
 
-/** 解析用户回复为 Form.Answer；无法解析返回 null（调用方发提示）。 */
-export function parseFormAnswer(form: FormInfo, text: string): Record<string, unknown> | null {
-  const field = primaryField(form)
-  if (!field) return null
+/** 解析单字段作答；无法解析返回 null。 */
+function parseFieldAnswer(field: FieldLike, text: string): Record<string, unknown> | null {
   const t = text.trim()
   if (!t) return null
 
@@ -122,6 +149,32 @@ export function parseFormAnswer(form: FormInfo, text: string): Record<string, un
     return v === undefined ? null : { [field.key]: v }
   }
   return { [field.key]: t }
+}
+
+/** 解析用户回复为 Form.Answer；无法解析返回 null（调用方发提示）。 */
+export function parseFormAnswer(form: FormInfo, text: string): Record<string, unknown> | null {
+  const field = primaryField(form)
+  if (!field) return null
+  return parseFieldAnswer(field, text)
+}
+
+/** 多题流程的单题解析（ISSUE-3）：选择题未命中选项时按自定义答案收（question-form 同语义）。 */
+function parseMultiFieldAnswer(field: FieldLike, text: string): Record<string, unknown> | null {
+  const base = parseFieldAnswer(field, text)
+  if (base) return base
+  if (field.type === "string" && field.options?.length) {
+    const t = text.trim()
+    if (t) return { [field.key]: t }
+  }
+  return null
+}
+
+/** 多题流程的解析失败提示（按当前题类型给口径）。 */
+function multiFieldHint(field: FieldLike): string {
+  if (field.type === "multiselect") return '没看懂，请按选项字母回复（多选用逗号，如 "A,C"）'
+  if (field.type === "boolean") return "请回复 是 或 否"
+  if (field.type === "number" || field.type === "integer") return "请回复数字"
+  return "没看懂，请按提示回复"
 }
 
 export interface PendingForm extends FormJournalEntry {
@@ -266,6 +319,7 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
       ...(entry.answer ? { answer: entry.answer } : {}),
       ...(entry.display !== undefined ? { display: entry.display } : {}),
       ...(entry.interactionId ? { interactionId: entry.interactionId } : {}),
+      ...(entry.multi ? { multi: entry.multi } : {}),
       updatedAt: entry.updatedAt,
     }
   }
@@ -357,9 +411,21 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
 
   async function expireEntry(userId: string, entry: InternalPendingForm): Promise<void> {
     if (!isCurrent(userId, entry) || entry.replying || entry.cancelling || entry.state === "expired" && entry.cancelling) return
-    entry.cancelling = true
     if (entry.timer) clearTimeout(entry.timer)
     entry.timer = null
+    // 多题表单超时归宿（ISSUE-3，question-form timeoutOutcome 同语义，2026-11-08 用户拍板）：
+    // 必填题已齐 → accept 已答部分（可选题按跳过）；缺必填 → 走下方 cancel（任务缺必要输入）。
+    if (entry.multi) {
+      const missingRequired = visibleFields(entry.form).some((f) => f.required && !(f.key in entry.multi!.answers))
+      if (!missingRequired) {
+        const answers = entry.multi.answers
+        const display = entry.multi.displays.filter(Boolean).join("；") || "超时按已答提交"
+        console.log(`[form-bridge] 多题表单超时按已答提交 user=${userId.slice(0, 8)}… form=${entry.form.id} answered=${Object.keys(answers).length}`)
+        submit(userId, entry, answers, display)
+        return
+      }
+    }
+    entry.cancelling = true
     try {
       transition(entry, "expired")
     } catch (error) {
@@ -461,6 +527,7 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
 
     const liveCtx: MessageContext = { ...minimalFormContext(ctx), msgId: ctx.msgId }
     const timestamp = now()
+    const multi = visibleFields(form).length > 1 ? { index: 0, answers: {}, displays: [] } : undefined
     const entry: InternalPendingForm = {
       form,
       ctx: liveCtx,
@@ -468,6 +535,7 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
       createdAt: timestamp,
       state: "pending",
       updatedAt: timestamp,
+      ...(multi ? { multi } : {}),
       timer: null,
       replying: false,
       cancelling: false,
@@ -494,8 +562,13 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
       } catch { /* 下次替换/reconcile 再清理 */ }
       void deliver(previous.ctx, "⚠️ 有新的选择请求，上一个表单已取消在 QQ 的作答（仍可回桌面处理）")
     }
-    console.log(`[form-bridge] 表单已推送 user=${userId.slice(0, 8)}… form=${form.id} title=${form.title.slice(0, 40)}`)
+    console.log(`[form-bridge] 表单已推送 user=${userId.slice(0, 8)}… form=${form.id} title=${form.title.slice(0, 40)}${entry.multi ? ` 多题=${visibleFields(form).length}` : ""}`)
     const operation = (async () => {
+      if (entry.multi) {
+        // 多题表单（ISSUE-3）：逐题文字作答，不再降级「请回桌面」
+        await sendMultiFieldPrompt(entry)
+        return
+      }
       const keyboard = buildFormKeyboard(form, liveCtx.userId)
       if (keyboard && deps.sendFormCard) {
         const sent = await deps.sendFormCard(liveCtx, form, keyboard).catch(() => false)
@@ -506,6 +579,17 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
       })
     })()
     void track(operation)
+  }
+
+  /** 推送多题表单的当前题（文字通道；按钮卡仅单字段表单使用）。 */
+  async function sendMultiFieldPrompt(entry: InternalPendingForm): Promise<void> {
+    const visible = visibleFields(entry.form)
+    const multi = entry.multi
+    const field = multi ? visible[multi.index] : undefined
+    if (!multi || !field) return
+    await deps.sendReply(entry.ctx, renderFieldPrompt(entry.form, field, multi.index, visible.length)).catch((error) => {
+      console.error("[form-bridge] 多题表单推送失败:", error instanceof Error ? error.message : error)
+    })
   }
 
   function tryResolveText(userId: string, text: string): boolean {
@@ -521,6 +605,34 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
     }
     if (entry.replying || entry.cancelling) {
       void deliver(entry.ctx, "⏳ 选择正在提交或取消，请勿重复操作；稍后会给出最终回执")
+      return true
+    }
+    // 多题表单（ISSUE-3）：逐题解析→推进→最后一题一次 reply 写回
+    if (entry.multi) {
+      const visible = visibleFields(entry.form)
+      const field = visible[entry.multi.index]
+      if (!field) {
+        void deliver(entry.ctx, "⚠️ 表单状态异常，请回桌面处理")
+        return true
+      }
+      const answer = parseMultiFieldAnswer(field, text)
+      if (!answer) {
+        void deps.sendReply(entry.ctx, multiFieldHint(field)).catch(() => {})
+        return true
+      }
+      Object.assign(entry.multi.answers, answer)
+      entry.multi.displays.push(text.trim())
+      entry.multi.index++
+      try {
+        journal.put(journalSnapshot(entry))
+      } catch (error) {
+        console.error("[form-bridge] 多题进度落盘失败:", error instanceof Error ? error.message : error)
+      }
+      if (entry.multi.index < visible.length) {
+        void track(sendMultiFieldPrompt(entry))
+        return true
+      }
+      submit(userId, entry, entry.multi.answers, entry.multi.displays.filter(Boolean).join("；") || "已作答")
       return true
     }
     const answer = parseFormAnswer(entry.form, text)
@@ -564,6 +676,11 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
     }
     if (entry.replying || entry.cancelling) {
       void deliver(ctx, "⏳ 该按钮已受理，正在等待服务端最终结果，请勿重复点击")
+      return true
+    }
+    if (entry.multi) {
+      // 多题表单只走文字逐题作答（未发按钮卡）；按钮必为陈旧/伪造 → 拒识
+      rejectButton(ctx)
       return true
     }
 

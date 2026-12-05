@@ -22,6 +22,13 @@ import type { MessageContext } from "../qq/types.js"
 
 export type FormLifecycleState = "pending" | "clickReceived" | "submitting" | "replied" | "cancelled" | "expired"
 
+/** 多题表单逐题作答进度（ISSUE-3）：重启后从第 index 题继续，已答题目不丢。 */
+export interface FormMultiProgress {
+  index: number
+  answers: Record<string, unknown>
+  displays: string[]
+}
+
 export interface FormJournalEntry {
   form: FormInfo
   ctx: MessageContext
@@ -31,6 +38,7 @@ export interface FormJournalEntry {
   answer?: Record<string, unknown>
   display?: string
   interactionId?: string
+  multi?: FormMultiProgress
   updatedAt: number
 }
 
@@ -92,6 +100,7 @@ function normalizeEntry(value: unknown): FormJournalEntry | undefined {
   ) {
     return undefined
   }
+  const multi = normalizeMulti(entry.multi)
   return {
     form: entry.form,
     ctx: minimalFormContext({ ...entry.ctx, userId: entry.userId }),
@@ -101,7 +110,28 @@ function normalizeEntry(value: unknown): FormJournalEntry | undefined {
     ...(entry.answer && typeof entry.answer === "object" && !Array.isArray(entry.answer) ? { answer: entry.answer } : {}),
     ...(typeof entry.display === "string" ? { display: entry.display } : {}),
     ...(typeof entry.interactionId === "string" ? { interactionId: entry.interactionId } : {}),
+    ...(multi ? { multi } : {}),
     updatedAt: entry.updatedAt,
+  }
+}
+
+function normalizeMulti(value: unknown): FormMultiProgress | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const multi = value as Partial<FormMultiProgress>
+  if (
+    !Number.isInteger(multi.index) ||
+    (multi.index as number) < 0 ||
+    !multi.answers ||
+    typeof multi.answers !== "object" ||
+    Array.isArray(multi.answers) ||
+    !Array.isArray(multi.displays)
+  ) {
+    return undefined
+  }
+  return {
+    index: multi.index as number,
+    answers: multi.answers,
+    displays: multi.displays.filter((d): d is string => typeof d === "string"),
   }
 }
 
@@ -115,6 +145,7 @@ function snapshot(entry: FormJournalEntry): FormJournalEntry {
     ...(entry.answer ? { answer: entry.answer } : {}),
     ...(entry.display !== undefined ? { display: entry.display } : {}),
     ...(entry.interactionId ? { interactionId: entry.interactionId } : {}),
+    ...(entry.multi ? { multi: entry.multi } : {}),
     updatedAt: entry.updatedAt,
   }
 }
