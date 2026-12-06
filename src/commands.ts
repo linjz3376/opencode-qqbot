@@ -67,7 +67,8 @@ export interface CommandContext {
   undo: (userId: string) => Promise<string>
   /** 显性入队（/queue <文本>，owner 2026-11-23）：steer 默认下的显式排队动词——排进 FIFO，当前任务跑完才执行 */
   enqueue: (ctx: MessageContext, text: string) => Promise<string>
-  /** 官方斜杠命令直通（owner 2026-11-23）：/goal /compact /redo /btw 走引擎内置实现，与桌面端同语义 */
+  /** 引擎命令路由（owner 2026-11-23；2026-12-06 重修）：/goal 走注册表命令直通，
+   *  /compact /btw 走专用端点，与桌面端同语义 */
   engineCommand: (userId: string, name: string, text: string) => Promise<string>
 }
 
@@ -122,11 +123,11 @@ export async function handleCommand(ctx: MessageContext, cmdCtx: CommandContext)
       return cmdCtx.undo(ctx.userId)
     case "goal": // 官方引擎内置（v2.2.1+，PR#59437）：目标模式直通——审查器/50轮上限在引擎侧
       return cmdCtx.engineCommand(ctx.userId, "goal", parsed.args)
-    case "compact": // 官方引擎命令：会话压缩
+    case "compact": // 官方专用端点：会话压缩（POST /session/{id}/compact）
       return cmdCtx.engineCommand(ctx.userId, "compact", parsed.args)
-    case "redo": // 官方引擎命令：撤销暂存回滚的恢复
+    case "redo": // 官方专用端点：取消暂存回滚（DELETE /session/{id}/revert；透传基准 2026-12-06）
       return cmdCtx.engineCommand(ctx.userId, "redo", parsed.args)
-    case "btw": // 官方引擎命令：侧问（不写入会话上下文）
+    case "btw": // 官方专用端点：侧问（POST /session/{id}/generate，不写入会话历史）
       return cmdCtx.engineCommand(ctx.userId, "btw", parsed.args)
     case "queue":
       return handleQueue(ctx, parsed.args, cmdCtx)
@@ -698,7 +699,7 @@ export function buildHelpText(): string {
     "/progress - 手动进度查询（工具调用/失败统计、在途状态，本地事件源零模型调用）",
     "/queue - 队列与台账对账视图；/queue all [页码] 全量；/queue clear 清空；/queue drop <编号> 定点删除；/queue <文本> 显性入队（steer 默认下排进 FIFO）",
     "/goal <目标> - 官方目标模式（引擎内置 v2.2.1+）；/goal 查状态；pause/resume/clear 控制",
-    "/compact /redo /btw - 官方引擎命令直通（压缩会话 / 恢复撤销 / 侧问）",
+    "/compact /redo /btw - 官方引擎端点直通（压缩会话 / 恢复撤销 / 侧问不写入历史）",
     "/ledger - 台账快照（在途/孤儿/最近拒绝）；/ledger check 对账会话历史；/ledger settle <尾号> confirm 人工结清",
     "/undo - 对齐官方：撤销上一回合，并恢复文件",
     "/amend <补充> - 忙时插话并入当前任务（官方 steer 语义）",

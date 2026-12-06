@@ -181,7 +181,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `/undo` | Official semantics: revert the last turn and restore files (receipt carries the reverted prompt; re-send after edits) |
 | `/amend <text>` | Steer a busy turn with supplementary instructions (official steer semantics); or `/queue <text>` to explicitly enqueue |
 | `/goal <objective>` | Official goal mode (engine built-in, v2.2.1+): the session drives itself until done or blocked; `/goal` for status, `pause`/`resume`/`clear` to control |
-| `/compact` `/redo` `/btw` | Official engine commands: compact session / restore an undo / side question (not written into session context) |
+| `/compact` `/redo` `/btw` | Official engine endpoints: compact session / discard a staged undo / side question (not written into session context) |
 
 ## Environment variables (optional tuning)
 

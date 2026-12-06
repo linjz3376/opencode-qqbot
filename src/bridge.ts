@@ -53,6 +53,7 @@ export {
 } from "./core/turn-correction.js"
 import { resolveBusyMode, buildAmendPrompt, selectAmendEntry, lastUserMessageId, messageTextOf, parseGoalState } from "./core/turn-correction.js"
 import { SteerMarks, OWN_STEER_NOTICE, supersedeNoticeFor } from "./core/steer-notice.js"
+import { routeEngineCommand, unknownEngineCommandText, ENGINE_COMMAND_USAGE } from "./core/engine-command.js"
 
 const QUEUE_MAX = 20 // Q1：忙碌队列上限（学习 pi-qqbot queue.max 默认）
 // 2026-11-05：队列完成回执（"队列 #N 完成（剩余 M 条）"）默认关闭——批量排空时
@@ -328,8 +329,9 @@ export function resumeDecision(resumeCount: number, max: number): "resume" | "gi
 
 // ===== 会话回滚（官方 /undo 对齐批，2026-11-23 owner 令「对上opencode桌面端，开工」）=====
 // 基准=opencode.ai/docs/snapshots：/undo=stage 边界→恢复文件→prompt 回盒，提交编辑后
-// prompt 时才 commit；/redo=取消暂存；会话运行中拒绝 revert。QQ 侧 /undo 为一次性
-// stage→commit（无暂存窗，故 /redo 无对象——如实不做，不做半成品语义）。
+// prompt 时才 commit；/redo=取消暂存；会话运行中拒绝 revert。
+// 2026-12-06 owner 透传基准：QQ 侧回到官方暂存模型——/undo 只 stage，/redo 接
+// DELETE /revert 取消暂存，下条 prompt 引擎自动 commit（取代一次性 stage→commit）。
 
 /**
  * 流活性判定（纯函数供测试）。msgs=同一次后台探知的拉取结果；
@@ -1812,9 +1814,10 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   }
 
   /**
-   * /undo：对齐官方 TUI /undo（snapshots 文档三段语义的一次性版）——stage 到最后一条
-   * user 消息边界（files:true 恢复该回合改动的文件）→ commit → 回执带被撤 prompt
-   * （QQ 版「prompt 回盒」：用户改后可重发，或 /amend <补充> 带修改续跑）。
+   * /undo：对齐官方 TUI /undo（owner 2026-12-06 透传基准：stage 暂存模型，不再一次性 commit）——
+   * stage 到最后一条 user 消息边界（files:true 恢复该回合改动的文件）后停手：
+   * /redo（DELETE /revert）可取消暂存恢复原样；下一条 prompt 由引擎自动 commit（官方语义）。
+   * 回执带被撤 prompt（QQ 版「prompt 回盒」：用户改后可重发，或 /amend <补充> 带修改续跑）。
    * 运行中拒绝（官方语义：OpenCode rejects rollback while the session is running）。
    */
   async function undoLastTurn(userId: string): Promise<string> {
@@ -1834,8 +1837,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     const removed = msgs.find((m) => m.id === boundary)
     const removedText = messageTextOf(removed ?? {}).trim()
     try {
+      // 官方暂存模型：只 stage 不 commit——/redo 有恢复对象，下条 prompt 引擎自动 commit
       await client.session.revertStage({ path: { id: session.sessionId }, body: { messageID: boundary, files: true } })
-      await client.session.revertCommit({ path: { id: session.sessionId } })
     } catch (error) {
       try {
         await client.session.revertDiscard({ path: { id: session.sessionId } })
@@ -1844,9 +1847,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       }
       return `撤销失败：${toErrorMessage(error)}（引擎拒绝或快照缺失；会话内容未改动）`
     }
-    console.log(`[bridge] undo 已回滚 user=${userId.slice(0, 8)}… session=${shortId(session.sessionId)} boundary=${shortId(boundary)}`)
+    console.log(`[bridge] undo 已暂存回滚 user=${userId.slice(0, 8)}… session=${shortId(session.sessionId)} boundary=${shortId(boundary)}`)
     const box = removedText ? `被撤回的指令：「${removedText.length > 80 ? `${removedText.slice(0, 80)}…` : removedText}」\n改好后重新发送即可，或 /amend <修改点> 带修改重跑。` : "改好后重新发送即可。"
-    return `↩️ 已撤销上一回合（该回合改动的文件已一并恢复）。\n${box}`
+    return `↩️ 已撤销上一回合（该回合改动的文件已一并恢复，当前为暂存态）。\n${box}\n反悔发 /redo 恢复原样；直接发新消息即生效（引擎自动提交）。`
   }
 
   /**
@@ -1871,15 +1874,56 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   }
 
   /**
-   * 官方斜杠命令直通（owner 2026-11-23）：/goal /compact /redo /btw 经引擎
-   * POST /session/{id}/command 执行——与桌面端同一实现（goal 的 idle 审查器、
-   * 50 轮/停滞刹车全在引擎侧，咱们零重写=严格对齐）。引擎 <2.2.1 无内置 goal
-   * 时如实报错。
+   * 引擎命令路由（2026-12-06 ISSUE 重修）：TUI 斜杠动作 ≠ 服务端命令——
+   * /compact → POST /session/{id}/compact、/btw → POST /session/{id}/generate（专用端点）；
+   * /goal 等仅放行 GET /command 注册表内名字（POST /session/{id}/command），注册表外
+   * 直接明确报错，不再发请求靠 404 兜底。/redo 已在命令面下线（QQ 侧 /undo 一次性
+   * stage→commit 无暂存窗，无恢复对象）。
    */
+  let commandRegistryCache: { at: number; names: string[] } | null = null
+  async function listCommandRegistry(): Promise<string[]> {
+    if (commandRegistryCache && Date.now() - commandRegistryCache.at < 60_000) return commandRegistryCache.names
+    try {
+      const res = await client.command.list()
+      const names = (res?.data ?? [])
+        .map((c) => (typeof c === "string" ? c : (c as { name?: string })?.name))
+        .filter((n): n is string => typeof n === "string" && n.length > 0)
+      commandRegistryCache = { at: Date.now(), names }
+      return names
+    } catch {
+      // 注册表不可达：只放行已确证的 goal，其余按未知处理（不放大故障面）
+      return commandRegistryCache?.names ?? ["goal"]
+    }
+  }
+
   async function runEngineCommand(userId: string, name: string, text: string): Promise<string> {
     const session = sessions.getSession(userId)
     if (!session) return "没有绑定的会话；先在 QQ 里发一条消息建立会话"
+    const route = routeEngineCommand(name, await listCommandRegistry())
     try {
+      if (route === "compact") {
+        await client.session.compact({ path: { id: session.sessionId }, body: {} })
+        return "✅ 已请求压缩当前会话上下文（引擎无文本回执；完成后历史会被摘要替换）"
+      }
+      if (route === "generate") {
+        const q = text.trim()
+        if (!q) return ENGINE_COMMAND_USAGE.btw
+        const res = (await client.session.generate({
+          path: { id: session.sessionId },
+          body: { prompt: q },
+        })) as { data?: { text?: string }; text?: string }
+        const answer = (res?.data?.text ?? res?.text ?? "").trim()
+        return answer ? `💬 侧问（不写入会话历史）：\n${answer}` : "✅ 侧问已执行（引擎无文本回执）"
+      }
+      if (route === "revert-discard") {
+        // 官方 /redo=取消暂存回滚（DELETE /session/{id}/revert）；有无暂存由引擎判定——
+        // /undo 已回官方 stage 暂存模型（下条 prompt 引擎自动 commit），透传不预设结果。
+        await client.session.revertDiscard({ path: { id: session.sessionId } })
+        return "✅ 已恢复被撤销的内容（取消暂存回滚，文件回到撤销前状态）"
+      }
+      if (route === "unknown") {
+        return unknownEngineCommandText(name, await listCommandRegistry())
+      }
       const res = (await client.session.command({
         path: { id: session.sessionId },
         body: { name, text },
@@ -1916,8 +1960,10 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           if (parsed.state === "active") goalStates.set(session.sessionId, { state: "active", at: Date.now(), notified: false })
           return `📋 目标状态（goal）：\n${parsed.message}`
         }
+        return `引擎命令执行失败（/goal 需 OpenCode ≥ 2.2.1）：${msg}`
       }
-      return `引擎命令执行失败（/goal 需 OpenCode ≥ 2.2.1）：${msg}`
+      // 透传基准：失败如实呈现引擎错误（如 /redo 无暂存对象时引擎的拒绝），不包装成自家话术
+      return `/${name} 执行失败：${msg}`
     }
   }
 

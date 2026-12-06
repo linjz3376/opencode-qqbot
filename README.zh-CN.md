@@ -1,4 +1,4 @@
-﻿# OpenCode QQ Bot
+# OpenCode QQ Bot
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -177,7 +177,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `/undo` | 对齐官方：撤销上一回合，并恢复文件（回执带被撤指令，可改后重发） |
 | `/amend <补充>` | 忙时插话并入当前任务（官方 steer 语义）；也可 `/queue <文本>` 显式排队 |
 | `/goal <目标>` | 官方目标模式（引擎内置，v2.2.1+）：会话自主推进直到达成/卡住；`/goal` 查状态，`pause`/`resume`/`clear` 控制 |
-| `/compact` `/redo` `/btw` | 官方引擎命令直通：压缩会话 / 恢复撤销 / 侧问（不写会话上下文） |
+| `/compact` `/redo` `/btw` | 官方引擎端点直通：压缩会话 / 恢复撤销 / 侧问（不写会话上下文） |
 
 ## 环境变量（可选调优）
 

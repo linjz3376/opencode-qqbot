@@ -145,7 +145,7 @@ gateway 事件 → inbound-dedupe（K1/K2 幂等）→ 命令分流（commands.t
 | 媒体出站 | **主通道=`qq_send_file` 一等工具**（插件经官方 Tools API 注册，JSON Schema+精确错误）：插件宿主写 `~/.openqq/send-requests/` 请求文件，bot 消费器复用 sendLocalFile 全量安全链（白名单/拒识/20MB 上限）发送并回写结果；幂等 dedupeKey 跨重启不重复发；旧 `QQ_SEND_FILE:` 文本标记保留为降级通道（路径白名单同口径） |
 | 服务健康 | SSE 断线退避重连 + `/status` 服务探活；单进程单连接，无子进程看护面 |
 
-命令面（`commands.ts`）：/new /cancel（彻底复位：清队列+abort+杀后台等待+结清+drain）/status（驾驶舱：服务器/会话/模型/Agent/观察/镜像/队列/日志；观察与镜像开关唯一入口 `/status watch|mirror on|off`）/queue（支持 `all` 与裸页码；`/queue <文本>`=steer 默认下的显性入队动词，见 §3.4）/ledger（子命令 orphan/rejected/inflight/settled + 尾号详情 + check + settle confirm，支持页码）/progress /sessions（带目录切换）/models /agents（官方复数命名：列表或切换）/rename /history /send /goal（官方目标模式引擎直通 v2.2.1+：设定/查状态/pause/resume/clear；goal-watch 状态变化通知 + kickoff 🎯 归属标记随桥接层推送）/compact /redo /btw（官方引擎命令直通：压缩会话/恢复撤销/侧问）/undo（对齐官方：撤销上一回合并恢复文件，QQ 侧一次性 stage→commit 无暂存窗）/amend（忙时插话并入当前任务，官方 steer 语义）/help。命令门前置表情规范化（faceType 实体 + emoji 字符剥离，剥后形似命令以命令受理）。
+命令面（`commands.ts`）：/new /cancel（彻底复位：清队列+abort+杀后台等待+结清+drain）/status（驾驶舱：服务器/会话/模型/Agent/观察/镜像/队列/日志；观察与镜像开关唯一入口 `/status watch|mirror on|off`）/queue（支持 `all` 与裸页码；`/queue <文本>`=steer 默认下的显性入队动词，见 §3.4）/ledger（子命令 orphan/rejected/inflight/settled + 尾号详情 + check + settle confirm，支持页码）/progress /sessions（带目录切换）/models /agents（官方复数命名：列表或切换）/rename /history /send /goal（官方目标模式引擎直通 v2.2.1+：设定/查状态/pause/resume/clear；goal-watch 状态变化通知 + kickoff 🎯 归属标记随桥接层推送）/compact /redo /btw（引擎专用端点直通：压缩会话/取消暂存回滚/侧问；/undo 为官方 stage 暂存模型，下条 prompt 引擎自动 commit）/undo（对齐官方：撤销上一回合并恢复文件，QQ 侧一次性 stage→commit 无暂存窗）/amend（忙时插话并入当前任务，官方 steer 语义）/help。命令门前置表情规范化（faceType 实体 + emoji 字符剥离，剥后形似命令以命令受理）。
 
 ### 3.4 消息管道与队列
 

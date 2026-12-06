@@ -123,9 +123,14 @@ export interface OpencodeClient {
     /** 设置会话项目归属（POST /session/{id}/move；directory=绝对路径） */
     move(opts: { path: { id: string }; body: { directory: string } }): Promise<unknown>
     abort(opts: { path: { id: string } }): Promise<unknown>
-    /** 官方斜杠命令直通（/goal /compact /redo /btw，2026-11-23）：引擎内置实现，
-     *  POST /session/{id}/command——与桌面端同一语义（goal 审查器/轮数上限在引擎侧）。 */
+    /** 服务端命令直通（仅 GET /command 注册表内的名字，实测 2.4.4=init/review/goal/automation）：
+     *  POST /session/{id}/command——与桌面端同一语义（goal 审查器/轮数上限在引擎侧）。
+     *  注意：TUI 斜杠动作 ≠ 服务端命令——compact/btw 有专用端点（见下），redo 在 QQ 侧已下线。 */
     command(opts: { path: { id: string }; body: { name: string; text: string } }): Promise<unknown>
+    /** 压缩会话上下文（POST /session/{id}/compact，2.4.4 专用端点；body 可空，默认 steer） */
+    compact(opts: { path: { id: string }; body?: { id?: string; delivery?: "steer" | "queue" } }): Promise<unknown>
+    /** 侧问（POST /session/{id}/generate）：基于当前会话上下文生成一次性文本，不写入会话历史 */
+    generate(opts: { path: { id: string }; body: { prompt: string } }): Promise<unknown>
     /**
      * 会话回滚（官方 /undo 语义，opencode.ai/docs/snapshots 为准）：
      * stage=在指定消息处立可逆边界（files=true 恢复边界后 assistant 改动的文件）；
@@ -165,6 +170,10 @@ export interface OpencodeClient {
   }
   app: {
     agents(): Promise<{ data?: unknown[] }>
+  }
+  command: {
+    /** 服务端命令注册表（GET /command）：只有表内名字才能走 session.command 直通 */
+    list(): Promise<{ data?: unknown[] }>
   }
   config: {
     providers(): Promise<{ data?: unknown[] }>
@@ -440,6 +449,12 @@ export function createClient(baseUrl: string): OpencodeClient {
       async command(opts) {
         return json(await req(`/session/${opts.path.id}/command`, { method: "POST", body: JSON.stringify(opts.body) }))
       },
+      async compact(opts) {
+        return json(await req(`/session/${opts.path.id}/compact`, { method: "POST", body: JSON.stringify(opts.body ?? {}) }))
+      },
+      async generate(opts) {
+        return json(await req(`/session/${opts.path.id}/generate`, { method: "POST", body: JSON.stringify(opts.body) }))
+      },
       async revertStage(opts) {
         return json(await req(`/session/${opts.path.id}/revert/stage`, { method: "POST", body: JSON.stringify(opts.body) }))
       },
@@ -509,6 +524,12 @@ export function createClient(baseUrl: string): OpencodeClient {
     app: {
       async agents() {
         return json(await req("/agent"))
+      },
+    },
+
+    command: {
+      async list() {
+        return json(await req("/command"))
       },
     },
 
