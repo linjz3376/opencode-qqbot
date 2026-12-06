@@ -305,7 +305,7 @@ export function recordInflight(entry: Omit<InflightEntry, "state">, file?: strin
  * 销账：答复已送达（或已转入有接管的后台等待/已给用户终态反馈）。
  * 传入 attemptId 时必须 msgId + attemptId 双匹配才销账——settled 重新认领后，
  * 旧代次的迟到 settle 不得把新在途回合误销。返回是否实际销账。
- * reason 记录"为什么结束"，供 /bot-ledger 区分 answered 与 rejected。
+ * reason 记录"为什么结束"，供 /ledger 区分 answered 与 rejected。
  */
 export function settleInflight(msgId: string, attemptId?: string, reason: SettleReason = "answered", file?: string): boolean {
   return mutate(file, (entries) => {
@@ -326,7 +326,7 @@ export function pendingInflight(file?: string): InflightEntry[] {
   return load(file).filter((e) => e.state === "inflight")
 }
 
-/** 台账快照（/bot-queue 与 /bot-ledger 派生视图的数据源；不做用户过滤） */
+/** 台账快照（/queue 与 /ledger 派生视图的数据源；不做用户过滤） */
 export function listInflightView(file?: string): InflightView {
   const entries = load(file)
   return {

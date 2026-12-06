@@ -1,4 +1,4 @@
-// @input:  fs/path/crypto + ./storage (storageRoot) + ./bot-send-media (sendLocalFile/normalizeLocalPath)
+// @input:  fs/path/crypto + ./storage (storageRoot) + ./send-media (sendLocalFile/normalizeLocalPath)
 // @output: SendFileRequest, SendFileResult, sendRequestsDirFor, findQQBinding, dedupeKeyOf,
 //          writeSendRequest, awaitSendResult, startSendRequestConsumer
 // @pos:    core - AI→QQ 出站发送的文件队列协议（qq_send_file 工具化，owner 2026-11-23 批准）
@@ -240,7 +240,7 @@ export async function executeQQSendFile(
   writeSendRequest(dir, req)
   const result = await awaitSendResult(dir, req.id, { signal: context.signal })
   if (!result) {
-    return "请求已受理但 45s 内未获回执——发送结果未知（bot 可能忙或离线，恢复后仍会消费）。请勿盲目重试；可先 /bot-status 核查 bot 状态。"
+    return "请求已受理但 45s 内未获回执——发送结果未知（bot 可能忙或离线，恢复后仍会消费）。请勿盲目重试；可先 /status 核查 bot 状态。"
   }
   if (result.ok) return `已发送到 QQ：${result.detail ?? req.path}${result.deduped ? "（相同文件此前已发，本次去重未重复发送）" : ""}`
   return `发送失败：${result.error ?? "未知原因"}——请按原因修正后重试（若是白名单拒绝，可先把文件复制到允许的根目录内再发）。`

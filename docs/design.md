@@ -29,7 +29,7 @@
 ┌──────────────────────────── bot 独立进程 (openqq-bot.js) ─────────────────────────┐
 │ index.ts  启动编排：锁 → 心跳 → 连接检查 → 角色装配（1..N 个，QQ_BOTS）→ gateway   │
 │   ├─ bridge.ts        核心桥接（调度/队列/投递/审批/表单/镜像/对账），每角色一套     │
-│   ├─ commands.ts      / 命令面（/new /stop /bot-status /sessions /bot-queue /bot-ledger …）   │
+│   ├─ commands.ts      / 命令面（/new /stop /status /sessions /queue /ledger …）   │
 │   ├─ qq/              QQ 接入层（gateway 状态机 + REST API + 发送）               │
 │   ├─ opencode/        OpenCode 对接层（REST 客户端 + SSE + 回合运行器 + 会话映射）│
 │   └─ core/            领域核心（管道/台账/审批卡片/看门狗/启动器…）                 │
@@ -80,7 +80,7 @@
 - `per-session-peer`（缺省，owner 2026-11-14 裁定）：每 (对端,会话) 一条 lane 串行；同用户多会话可并行（引擎本就按会话实例路由、桌面端本就允许多会话并行）；僵尸/长回合只堵所在 lane；入队锚定 sessionId 快照、出站推送门按锚定判定。
 - `per-peer`（官方 SDK concurrencyGuard 同构）：每对端（C2C=用户）全局串行——busy 锁/draining/队列 lane 键全部退化为 per-peer；同用户第二个会话的消息排在第一会话回合之后；推送门语义不变（仍锚定=绑定）。供保守部署/对照实验用，不是缺省。
 
-**档位切换影响面清单**（实现 `QQ_LANE_SCOPE` 时逐点核对）：`laneKeyOf/userIdOfLane/sessionIdOfLane`（message-queue）、`busyUsers`/`draining` 键、MessageQueue lane 键与重启重建分 lane、zombie-reaper 的 lane 匹配、queue-view 展示与 `/bot-queue clear|drop` 语义。配置只改 lane **粒度**，不引入也不消除任何跨用户并行。
+**档位切换影响面清单**（实现 `QQ_LANE_SCOPE` 时逐点核对）：`laneKeyOf/userIdOfLane/sessionIdOfLane`（message-queue）、`busyUsers`/`draining` 键、MessageQueue lane 键与重启重建分 lane、zombie-reaper 的 lane 匹配、queue-view 展示与 `/queue clear|drop` 语义。配置只改 lane **粒度**，不引入也不消除任何跨用户并行。
 
 **不变量（任何档位、任何角色数都成立）**：
 
@@ -141,11 +141,11 @@ gateway 事件 → inbound-dedupe（K1/K2 幂等）→ 命令分流（commands.t
 | 错误救援 | error-rescue：provider 错误分类（402 余额/401 key 失效）+ 恢复路径话术（/models 切换/桌面更新 key），回合失败不甩原始错误 |
 | 审批 | SSE `permission.asked` **即时推送**（裁决前到达）→ 四键卡片（card-approval）→ REST permission reply 结算引擎 deferred（**reject 即 DeclinedError 释放回合，无需额外 cancel**）；真闸来自 steer 前台在场语义；无匹配裁决 fail-closed；拒绝后冲突即告警 |
 | 表单/提问 | REST form 端点 + SSE 事件（form-bridge 渲染/回执/台账；question-form 多题问答：跳过 vs 中止语义，30min TTL，旧挂起作废防串线） |
-| 观察/镜像 | 开关唯一入口=/bot-status 驾驶舱（`/bot-status watch on|off` / `/bot-status mirror on|off`，owner 2026-11-23 定案）：盯当前绑定会话的工具调用/完成摘要实时推送（≥2s 节流合并，主动消息日配额）；镜像订阅按当前绑定集合幂等对账，摘要带会话身份与回复锚点（§3.8）；/watch /mirror 独立命令已退役（仅留迁移提示），跨会话观察能力正式下线（owner 裁「不用」） |
-| 媒体出站 | **主通道=`qq_send_file` 一等工具**（插件经官方 Tools API 注册，JSON Schema+精确错误）：插件宿主写 `~/.openqq/bot-send-requests/` 请求文件，bot 消费器复用 sendLocalFile 全量安全链（白名单/拒识/20MB 上限）发送并回写结果；幂等 dedupeKey 跨重启不重复发；旧 `QQ_SEND_FILE:` 文本标记保留为降级通道（路径白名单同口径） |
-| 服务健康 | SSE 断线退避重连 + `/bot-status` 服务探活；单进程单连接，无子进程看护面 |
+| 观察/镜像 | 开关唯一入口=/status 驾驶舱（`/status watch on|off` / `/status mirror on|off`，owner 2026-11-23 定案）：盯当前绑定会话的工具调用/完成摘要实时推送（≥2s 节流合并，主动消息日配额）；镜像订阅按当前绑定集合幂等对账，摘要带会话身份与回复锚点（§3.8）；/watch /mirror 独立命令已退役（仅留迁移提示），跨会话观察能力正式下线（owner 裁「不用」） |
+| 媒体出站 | **主通道=`qq_send_file` 一等工具**（插件经官方 Tools API 注册，JSON Schema+精确错误）：插件宿主写 `~/.openqq/send-requests/` 请求文件，bot 消费器复用 sendLocalFile 全量安全链（白名单/拒识/20MB 上限）发送并回写结果；幂等 dedupeKey 跨重启不重复发；旧 `QQ_SEND_FILE:` 文本标记保留为降级通道（路径白名单同口径） |
+| 服务健康 | SSE 断线退避重连 + `/status` 服务探活；单进程单连接，无子进程看护面 |
 
-命令面（`commands.ts`）：/new /stop（彻底复位：清队列+abort+杀后台等待+结清+drain）/bot-status（驾驶舱：服务器/会话/模型/Agent/观察/镜像/队列/日志；观察与镜像开关唯一入口 `/bot-status watch|mirror on|off`）/bot-queue（支持 `all` 与裸页码；`/bot-queue <文本>`=steer 默认下的显性入队动词，见 §3.4）/bot-ledger（子命令 orphan/rejected/inflight/settled + 尾号详情 + check + settle confirm，支持页码）/bot-progress /sessions（带目录切换）/models /agents（官方复数命名：列表或切换）/rename /bot-history /bot-send /goal（官方目标模式引擎直通 v2.2.1+：设定/查状态/pause/resume/clear；goal-watch 状态变化通知 + kickoff 🎯 归属标记随桥接层推送）/compact /redo /btw（引擎专用端点直通：压缩会话/取消暂存回滚/侧问；/undo 为官方 stage 暂存模型，下条 prompt 引擎自动 commit）/undo（对齐官方：撤销上一回合并恢复文件，QQ 侧一次性 stage→commit 无暂存窗）/bot-amend（忙时插话并入当前任务，官方 steer 语义）/bot-help。命令门前置表情规范化（faceType 实体 + emoji 字符剥离，剥后形似命令以命令受理）。
+命令面（`commands.ts`）：/new /stop（彻底复位：清队列+abort+杀后台等待+结清+drain）/status（驾驶舱：服务器/会话/模型/Agent/观察/镜像/队列/日志；观察与镜像开关唯一入口 `/status watch|mirror on|off`）/queue（支持 `all` 与裸页码；`/queue <文本>`=steer 默认下的显性入队动词，见 §3.4）/ledger（子命令 orphan/rejected/inflight/settled + 尾号详情 + check + settle confirm，支持页码）/progress /sessions（带目录切换）/models /agents（官方复数命名：列表或切换）/rename /history /send /goal（官方目标模式引擎直通 v2.2.1+：设定/查状态/pause/resume/clear；goal-watch 状态变化通知 + kickoff 🎯 归属标记随桥接层推送）/compact /redo /btw（引擎专用端点直通：压缩会话/取消暂存回滚/侧问；/undo 为官方 stage 暂存模型，下条 prompt 引擎自动 commit）/undo（对齐官方：撤销上一回合并恢复文件，QQ 侧一次性 stage→commit 无暂存窗）/amend（忙时插话并入当前任务，官方 steer 语义）/help。命令门前置表情规范化（faceType 实体 + emoji 字符剥离，剥后形似命令以命令受理）。
 
 ### 3.4 消息管道与队列
 
@@ -156,7 +156,7 @@ gateway 事件 → inbound-dedupe（K1/K2 幂等）→ 命令分流（commands.t
 | K1 | msgId 原子认领（跨进程文件锁） | 同一 msgId 重复受理 → 静默拒（QQ 重推/重放不产生二次执行） |
 | K2 | 内容指纹（稳定尾段随机段） | 窗口内同内容 → 短提示拒；窗口外重投按重发处理 |
 
-**忙时语义（2026-11-23 owner 裁定）**：会话忙时新消息**默认 steer**——以官方 steer 语义并入当前在途回合（引擎注入，不打断执行），并回执「已并入当前任务」；`QQ_BUSY_DEFAULT=queue` 可切回客户端 FIFO 排队旧行为。steer 默认下的**显性入队动词**=`/bot-queue <文本>`：把文本显式排进 FIFO，当前任务跑完后按队列语义执行。附件消息不走 steer（回落排队）。
+**忙时语义（2026-11-23 owner 裁定）**：会话忙时新消息**默认 steer**——以官方 steer 语义并入当前在途回合（引擎注入，不打断执行），并回执「已并入当前任务」；`QQ_BUSY_DEFAULT=queue` 可切回客户端 FIFO 排队旧行为。steer 默认下的**显性入队动词**=`/queue <文本>`：把文本显式排进 FIFO，当前任务跑完后按队列语义执行。附件消息不走 steer（回落排队）。
 
 **队列（message-queue）**：每 lane 一条 FIFO（lane 粒度 = `QQ_LANE_SCOPE`，见 §2.3；owner 2026-11-14 裁定缺省 `per-session-peer` = 官方 per-peer 串行的会话级细腻化），每 lane 上限 20；僵尸/长回合只堵所在 lane。**入队即锚定 sessionId 快照，drain 按锚定会话派发**——排队期间绑定切走，消息仍回锚定会话执行（跟原会话，不跟漂移的绑定）；无绑定消息落 null lane，派发时经 getOrCreate 解析并按解析结果补锁。两条独立语义同时呈现——
 
@@ -165,7 +165,7 @@ gateway 事件 → inbound-dedupe（K1/K2 幂等）→ 命令分流（commands.t
 | 票号 `#N` | 该用户进程内入队序号，只增不减 | 永不复用（drop/日志/台账关联） |
 | 位置 `第M位` | 当前实际排队次序 | 出队/删除后前移 |
 
-入队回执：`已排队 #N（第M位，前面还有 X 条）`；拒绝回执（队列满）固定文案并指向 /bot-queue。
+入队回执：`已排队 #N（第M位，前面还有 X 条）`；拒绝回执（队列满）固定文案并指向 /queue。
 
 **出站推送门（persona 面单活绑定，owner 2026-11-14 裁定）**：QQ 窗只呈现用户**当前绑定会话**的对话流——一切出站（直答/队列回执/摘要镜像/milestone 观察/审批卡/保险网告警）在投递时校验「锚定会话 = 当前绑定」；绑定已切走 → 本条不推（`[push-gate]` 日志留痕），只能经历史对话/桌面端回读。锚定会话随消息/事件携带（`ctx.anchorSessionId`，入队/派发时快照），门在 deliver 单点实施；审批卡与 nudge 告警走同一门（切走后不推，回合由 30min TTL 自然收尾）。
 
@@ -207,7 +207,7 @@ gateway 事件 → inbound-dedupe（K1/K2 幂等）→ 命令分流（commands.t
 3. 其余 inflight → `classifyInflight`（查会话历史）：answered→补投并结清；running→重挂后台等待；lost→窗口内重派 / 超窗仅通知；
 4. 全部动作写日志 + updatedAt。
 
-**孤儿处置**：孤儿巡检每 60s 扫描；仅新增孤儿且距上次提醒 >10min 发汇总（不刷屏）；修复路径 = /bot-ledger check（自动分类）与 /bot-ledger settle（人工，二次确认）；**禁止静默删除**，所有结清带 settleReason 并留日志。
+**孤儿处置**：孤儿巡检每 60s 扫描；仅新增孤儿且距上次提醒 >10min 发汇总（不刷屏）；修复路径 = /ledger check（自动分类）与 /ledger settle（人工，二次确认）；**禁止静默删除**，所有结清带 settleReason 并留日志。
 
 **僵尸收割（zombie-reaper，DEF-qqbot-20261112-02 修法②，owner 2026-11-14 授权「修」）**：收割 busy lane 悬挂态——前台时限（30min 转后台）与 bgWait 自保（进度心跳/停滞提醒/24h giveup）双层都漏过的「lane 持有中、无 bgWait、无完成事件」（11-12 实证 busy 挂 27min）。独立 60s 巡检（`QQ_REAPER_SCAN_SECONDS`）；三级门全判别实验式、宁漏杀勿误杀：①**年龄门**——busy 持续 > `QQ_REAPER_MIN_AGE_MS`（缺省 40min=前台 30min+10min 宽限），台账 updatedAt 60s 内被碰过=有活人照看即跳过；②**引擎探针**——`turnStateOf` 核实（与 bgWait finish 同判据）：回合实已完成 → **L1 收割**：提取终稿补投（delivery 去重天然防双投）+ answered 结清（对齐 rescueThenSettle 语义；完成但无正文=被杀回合 → expired）；③**静默门**——回合未完且会话最后消息静默 > `QQ_REAPER_SILENCE_MS`（缺省 30min；真长任务消息持续落）→ **L2 收割**：单会话 `session.abort` + expired 结清。动作前重验 lane 仍忙+账仍 inflight+同 attemptId（防竞态杀新生回合）；单 tick 至多 1 收、per-lane 冷却 5min；结算幂等、释放 lane 并 drain、QQ 通知留痕。决策核 `core/zombie-reaper.ts` 纯函数可单测。账已不在但 lane 忙=纯悬挂标志（27min 实证形态），直接清锁放行。
 
@@ -236,22 +236,22 @@ gateway 事件 → inbound-dedupe（K1/K2 幂等）→ 命令分流（commands.t
 | enqueuedAt / updatedAt | 入队时刻 / 最后状态变更时刻 | 重建 FIFO；重启恢复排序 |
 | settleReason | 结清原因枚举 | 见下 |
 | ownerPid | 受理进程 pid | 跨进程归属诊断（对账判断"原执行进程是否已死"） |
-| lastError | 错误摘要（截 200 字） | /bot-ledger 详情与对账 |
+| lastError | 错误摘要（截 200 字） | /ledger 详情与对账 |
 
-**结清原因（settleReason）枚举**：`answered`（已答）/ `queue-full`（排队已满拒入）/ `duplicate-msgid` / `duplicate-intent`（K2 幂等拦截）/ `cancelled`（/stop 与 /bot-queue clear）/ `dropped`（/bot-queue drop）/ `expired`（超 24h 清账）/ `error`（派发/执行失败）/ `redispatch`（旧账结清、重派新账）/ `manual`（人工 /bot-ledger settle）/ `blocked`（安全门拦截未派发：审批挂起早退 / 摘要锚点冲突或未知）/ `superseded`（同会话新输入接管旧回合）。
+**结清原因（settleReason）枚举**：`answered`（已答）/ `queue-full`（排队已满拒入）/ `duplicate-msgid` / `duplicate-intent`（K2 幂等拦截）/ `cancelled`（/stop 与 /queue clear）/ `dropped`（/queue drop）/ `expired`（超 24h 清账）/ `error`（派发/执行失败）/ `redispatch`（旧账结清、重派新账）/ `manual`（人工 /ledger settle）/ `blocked`（安全门拦截未派发：审批挂起早退 / 摘要锚点冲突或未知）/ `superseded`（同会话新输入接管旧回合）。
 
 **台账操作**：落账（claim，含指纹与 attemptId）/ 阶段标记（markStage）/ 结清（settle：msgId + attemptId + 原因，文件锁原子读写）/ 视图导出（listView：派生视图输入）。
 
 **保留策略**：inflight 全留；settled 保留 24h 且最新 20 条；新增字段不参与裁剪。
 
-**结账纪律**：所有退出路径必须结账——/bot-queue drop→dropped；/bot-queue clear 与 /stop→cancelled（逐条）；drain 失败→error；排队空账（无 sessionId）→清账不重派；禁止静默删除，结清必留日志。
+**结账纪律**：所有退出路径必须结账——/queue drop→dropped；/queue clear 与 /stop→cancelled（逐条）；drain 失败→error；排队空账（无 sessionId）→清账不重派；禁止静默删除，结清必留日志。
 
 **对账回复契约**（命令路径零模型调用，单条 ≤1800 字符，超出分页）：
 
-- `/bot-queue`：头两行固定三要素（`当前任务：…` / `队列：N/20 · 台账在途：M 条`）；队列逐条 `#票号 · 第M位 · age · 预览 · 状态`；异常区（孤儿/幽灵/最近拒绝）默认各 ≤8 条（`/bot-queue all` 孤儿区放宽至页大小 20）；**空队列但有孤儿时禁止只回"队列：空"**。
-- `/bot-queue all`：全量按时间升序，附 msgId/attemptId 尾 6 位 + stage。
-- `/bot-ledger`：台账快照分页；子命令 orphan / rejected / `<尾号>` 详情（指纹+stage 时间线+lastError）/ check（逐条 classify 给修复建议）/ settle `<尾号>` confirm（人工结清）。
-- `/bot-status`：驾驶舱视图——服务器/会话/模型/Agent/观察/镜像/队列/日志分区；观察与镜像开关唯一入口 `/bot-status watch|mirror on|off`（独立 /watch /mirror 命令已退役，仅留迁移提示）；日志路径 + 最后写入秒数（>5min 显示"日志停滞"）。
+- `/queue`：头两行固定三要素（`当前任务：…` / `队列：N/20 · 台账在途：M 条`）；队列逐条 `#票号 · 第M位 · age · 预览 · 状态`；异常区（孤儿/幽灵/最近拒绝）默认各 ≤8 条（`/queue all` 孤儿区放宽至页大小 20）；**空队列但有孤儿时禁止只回"队列：空"**。
+- `/queue all`：全量按时间升序，附 msgId/attemptId 尾 6 位 + stage。
+- `/ledger`：台账快照分页；子命令 orphan / rejected / `<尾号>` 详情（指纹+stage 时间线+lastError）/ check（逐条 classify 给修复建议）/ settle `<尾号>` confirm（人工结清）。
+- `/status`：驾驶舱视图——服务器/会话/模型/Agent/观察/镜像/队列/日志分区；观察与镜像开关唯一入口 `/status watch|mirror on|off`（独立 /watch /mirror 命令已退役，仅留迁移提示）；日志路径 + 最后写入秒数（>5min 显示"日志停滞"）。
 - 数字口径固定：`N/20`、`N 条`、`Nm 前`；本地时区；禁用 QQ 不支持的 markdown 表格（`·` 分隔）。
 
 ### 3.6 审批与交互
@@ -288,7 +288,7 @@ actual  = mirrorUnsubs.keys()
 对账 = 取消 actual - desired，补齐 desired - actual；已存在的订阅保持不变
 ```
 
-- **物理去重**：一个用户至多一个绑定，但多个用户可绑定同一会话；物理监听按 sessionId 去重，投递时仍按 owners 逐用户判定。`/bot-status` 正常仅显示「摘要镜像：开/关」，不展示内部计数；仅期望与实际订阅不一致时追加「订阅对账异常（期望 N / 实际 M）」，完整计数仍在 `[mirror-reconcile]` 日志。
+- **物理去重**：一个用户至多一个绑定，但多个用户可绑定同一会话；物理监听按 sessionId 去重，投递时仍按 owners 逐用户判定。`/status` 正常仅显示「摘要镜像：开/关」，不展示内部计数；仅期望与实际订阅不一致时追加「订阅对账异常（期望 N / 实际 M）」，完整计数仍在 `[mirror-reconcile]` 日志。
 - **触发点**：启动、每次绑定新增/替换/驱逐、镜像开关切换后立即对账；60s 周期对账只作遗漏兜底，不替代绑定变更的同步触发。关闭镜像时 `desired=∅`，必须释放全部监听，而不是直接返回。
 - **并发与释放**：对账幂等，重复调用不得重复订阅；仅当某 sessionId 已无任何绑定用户时才取消该物理监听并释放其回调闭包。退订/重订不得立即清洗 `mirroredTurns`、`qqPromptIds` 等逻辑回合幂等与来源身份状态，否则会把已镜像或 QQ 已直答的回合再次推送；这些记录按独立 TTL/LRU 收口，而不是跟随订阅增删。角色停止时清对账定时器并退订全部监听。
 - **分层防线**：订阅对账只决定「可能收到哪些事件」；`mirrorTurn` 仍按当前 `sessions.all()` 重算 owners，`deliver` 的推送门再核对「锚定会话 = 当前绑定」。即使取消订阅前已有回调排队，也不会向已切绑用户投递。
@@ -312,7 +312,7 @@ actual  = mirrorUnsubs.keys()
 
 #### 3.8.3 入站锚点门：只允许当前绑定，禁止一次性跨会话写入
 
-摘要引用锚点门位于**命令/待选择项分流之后，忙时 steer、显性 `/bot-queue <文本>` 入队及普通 FIFO 入队之前**，确保任何执行路径都先过同一判定。摘要识别先查锚点；未命中时只检查 QQ 103 **内嵌被引正文**是否以受控摘要类型前缀开头，不能用用户本次新输入的文本来触发或绕过该判定。
+摘要引用锚点门位于**命令/待选择项分流之后，忙时 steer、显性 `/queue <文本>` 入队及普通 FIFO 入队之前**，确保任何执行路径都先过同一判定。摘要识别先查锚点；未命中时只检查 QQ 103 **内嵌被引正文**是否以受控摘要类型前缀开头，不能用用户本次新输入的文本来触发或绕过该判定。
 
 | 入站形态 | 判定与动作 |
 |---|---|
@@ -324,7 +324,7 @@ actual  = mirrorUnsubs.keys()
 
 这里的「当前绑定」专指**该消息入站开始时的 `anchorSid` 快照**，与队列跟随入队锚的既有语义一致；不得在排队后另读实时绑定覆盖此判定。无当前绑定的摘要引用同样拒绝。拒绝回执使用当前绑定锚或无会话锚的控制面上下文，严禁携带旧摘要锚，否则回执自身会被 push gate 拦截。
 
-拒绝时若已建立在途账，以 `blocked` 结清并记录 `lastError=anchor-conflict|anchor-unknown`；K1/K2 幂等仍覆盖平台重推。全局查询/控制命令与序号选择不被旧摘要引用劫持；`/bot-queue <文本>`、`/bot-amend` 等会向会话注入用户输入的入口必须执行同一锚点门。锚点门必须先于 `mirror.beginTurn`、busy lane 占用及任何引擎调用，拒绝后不得遗留 busy/draining/activeIntent 状态。
+拒绝时若已建立在途账，以 `blocked` 结清并记录 `lastError=anchor-conflict|anchor-unknown`；K1/K2 幂等仍覆盖平台重推。全局查询/控制命令与序号选择不被旧摘要引用劫持；`/queue <文本>`、`/amend` 等会向会话注入用户输入的入口必须执行同一锚点门。锚点门必须先于 `mirror.beginTurn`、busy lane 占用及任何引擎调用，拒绝后不得遗留 busy/draining/activeIntent 状态。
 
 **不做方案 A（一次性路由到旧摘要会话）**：它会绕过 persona 面单活绑定，且其结果仍会被出站推送门拦截，形成「旧会话已执行、QQ 看不到结果」的静默写操作。锚点门也不自动切换绑定、不引入 follow/旁听。普通消息、非摘要引用、队列锚定、忙时 steer 与出站推送门的既有语义不变。
 

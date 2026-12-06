@@ -8,7 +8,7 @@
 // 轮转：2026-11-20 起归 core/log-rotate.ts 统一管辖（20MB/保留 4 代/总预算 100MB，
 // env QQ_LOG_MAX_MB / QQ_LOG_KEEP / QQ_LOG_TOTAL_MB 可调）——与 watchdog 审计写同一
 // 文件 ~/.openqq/openqq.log，一个阈值管全部。
-// 2026-11-05：install 返回卸载函数不变；新增 fileLogStatus() 供 /bot-status 展示
+// 2026-11-05：install 返回卸载函数不变；新增 fileLogStatus() 供 /status 展示
 // 「日志最后写入时间」，堵住"日志 17:17 后无写入却无人发现"的观测缺口。
 import { appendFileSync, existsSync, mkdirSync, statSync } from "fs"
 import { join } from "path"

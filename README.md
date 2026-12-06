@@ -20,13 +20,13 @@ Built for production, not just message bridging: a self-healing watchdog, an aud
 |---|---|
 | Two-way chat | QQ messages reach the OpenCode session; AI replies are pushed back to QQ (markdown rendering, long answers auto-split with table atoms intact and code-fence repair) |
 | Desktop session mirror | 📋 Digest card: the latest Q&A round of a desktop session is mirrored to QQ in real time (full text by default) |
-| Status cockpit | `/bot-status` is the single dashboard — server/session/model/agent/observation/mirror/bot-queue/logs in one view; `/bot-status watch on|off` and `/bot-status mirror on|off` are the only switches (tool-call milestones 🔧 + desktop digest mirror) |
+| Status cockpit | `/status` is the single dashboard — server/session/model/agent/observation/mirror/queue/logs in one view; `/status watch on|off` and `/status mirror on|off` are the only switches (tool-call milestones 🔧 + desktop digest mirror) |
 | **Permission approval** | OpenCode permission requests arrive as 🔐 four-button cards (allow once / always allow / reject / ignore). Taps take effect silently (the tapped button shows ✓/✗ via native visited state). The card also shows exactly which rule "always allow" will save. Text replies ("允许/总是/拒绝") work too |
 | **Form prompt bridge** | OpenCode Forms (single-choice / multi-choice / boolean / text) render as 📝 QQ cards — answer by tapping buttons or replying with a letter (A/B/C). Requests and forms from desktop-side turns are pushed as well (always-on watcher, 12s poll) |
-| Remote commands | `/new /stop /bot-status /sessions /bot-history /models /agents /rename /bot-progress /bot-queue /bot-ledger /bot-send /undo /bot-amend /goal /compact /redo /btw` |
-| Busy-time steer | New messages while a turn is running merge into the current turn (official steer semantics — the default); enqueue explicitly with `/bot-queue <text>`; classic FIFO via `QQ_BUSY_DEFAULT=queue` |
+| Remote commands | `/new /stop /status /sessions /history /models /agents /rename /progress /queue /ledger /send /undo /amend /goal /compact /redo /btw` |
+| Busy-time steer | New messages while a turn is running merge into the current turn (official steer semantics — the default); enqueue explicitly with `/queue <text>`; classic FIFO via `QQ_BUSY_DEFAULT=queue` |
 | Goal mode | `/goal <objective>` passes through to the engine's goal mode with status-change notifications and kickoff attribution; `/goal` shows status, `pause|resume|clear` to control |
-| Rich media | Receive images (native attachments go to the AI for vision); **receive voice** (QQ's built-in ASR transcribes to text into the prompt for free); **receive text/PDF/Office documents** (txt/md/code inject directly, docx/xlsx/pptx extract text locally, PDF passes through; legacy doc/xls/ppt gets explicit conversion guidance); **send images/files** — the AI calls the native `qq_send_file` tool (path allowlist + idempotent dedupe + precise errors; `QQ_SEND_FILE:` marker retained as fallback) or you run `/bot-send <path>`; 20MB limit |
+| Rich media | Receive images (native attachments go to the AI for vision); **receive voice** (QQ's built-in ASR transcribes to text into the prompt for free); **receive text/PDF/Office documents** (txt/md/code inject directly, docx/xlsx/pptx extract text locally, PDF passes through; legacy doc/xls/ppt gets explicit conversion guidance); **send images/files** — the AI calls the native `qq_send_file` tool (path allowlist + idempotent dedupe + precise errors; `QQ_SEND_FILE:` marker retained as fallback) or you run `/send <path>`; 20MB limit |
 | Quote context | Long-press quote a message and ask — the AI sees the quoted content (our own replies are indexed too) |
 | Long tasks never lost | 30-min foreground timeout falls back to a background wait (SSE + polling, up to 24h); a 30-min stall triggers a proactive notice with status (stalled / unknown / finished-but-lost), the latest tool action, and how long there's been no progress |
 | Duplicate-proof delivery | Two-layer dedup: cross-process atomic msgId claim + same-content in-flight fingerprint; long identical replies deduped outbound for 24h; "received" ack bubble off by default (`QQ_ACK_RECEIPT=1` to enable) |
@@ -41,9 +41,9 @@ Built for production, not just message bridging: a self-healing watchdog, an aud
 - **v0.3.19 hotfix** — `bin/openqq.js` TDZ (temporal dead zone) broke every `openqq` subcommand on 0.3.16-0.3.18 with a module-eval `ReferenceError`; declaration order fixed and a bin smoke suite added to the test chain. Also fixes the supervisor lease `--once` self-deferral that diluted 5-min patrols to 10-min (channel-priority + timestamp lease, pid is diagnostics only).
 - **`qq_send_file` first-class tool** — the AI sends local files/images to QQ via a native tool with JSON-Schema contract and precise structured errors (allowlist roots on failure); the old `QQ_SEND_FILE:` text marker survives as a fallback. No more syntax guessing.
 - **System-level channel instructions** — QQ rendering/format rules are injected as session instructions (`<context key="qq">`), not appended to your prompt text. Session history stays clean on the desktop side.
-- **Status cockpit** — `/bot-status` becomes the single dashboard and the only switch entry for observation (`watch`) and digest mirror (`mirror`); standalone `/watch` `/mirror` commands retired.
+- **Status cockpit** — `/status` becomes the single dashboard and the only switch entry for observation (`watch`) and digest mirror (`mirror`); standalone `/watch` `/mirror` commands retired.
 - **Honest dead-turn resumption** — a dead background turn is judged by three signals (last-activity threshold + running-tool grace window + turn-unterminated), aborted with the outcome recorded, and resumed with a targeted dedupe hint naming the in-flight tool; if the abort is unconfirmed the model must verify processes/side effects before redoing any write.
-- **Busy-time steer by default** — messages arriving mid-turn merge into the running turn (official steer semantics); `/bot-queue <text>` enqueues explicitly.
+- **Busy-time steer by default** — messages arriving mid-turn merge into the running turn (official steer semantics); `/queue <text>` enqueues explicitly.
 - Engineering: 69 test suites on a parallel runner, state-store hardening, `deploy/` retired, design-doc reconciliation batch. Full details in the [v0.3.18 release notes](https://github.com/linjz3376/opencode-qqbot/releases/tag/v0.3.18).
 
 Why QQ instead of the official mobile app: the official OpenCode Mobile (TestFlight / Google Play) is a remote for the desktop app — install required, out-of-region store accounts needed in China, and pairing through tunnels. This bot closes the loop natively in QQ: no app, no QR pairing, approval cards delivered straight to your chat.
@@ -168,18 +168,18 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 |---|---|
 | `/new` | Start a new session |
 | `/stop` | Abort the current generation and clear the busy queue |
-| `/bot-status` | Cockpit: server / auth / session / model / agent / watch / mirror / queue / log; `watch` / `mirror` + `on`/`off` are the only switch entries |
+| `/status` | Cockpit: server / auth / session / model / agent / watch / mirror / queue / log; `watch` / `mirror` + `on`/`off` are the only switch entries |
 | `/sessions` | List sessions and switch by number |
-| `/bot-history [N]` | Last N rounds (default 3, max 10; newlines / code blocks / tables preserved) |
+| `/history [N]` | Last N rounds (default 3, max 10; newlines / code blocks / tables preserved) |
 | `/models` | View or switch the model (session-level) |
 | `/agents` | View or switch the agent |
 | `/rename <name>` | Rename the current session (local title only) |
-| `/bot-progress` | Manual progress query: tool/failure stats and in-flight status (local event source, zero model calls) |
-| `/bot-queue` | Busy queue: view / `clear` / `drop <n>` / `<text>` explicit enqueue (busy messages steer into the running turn by default; `QQ_BUSY_DEFAULT=queue` restores auto-queuing) |
-| `/bot-ledger` | Ledger view: snapshot / `check` reconcile / `settle <suffix> confirm` manual settle (orphans and in-flight traceable) |
-| `/bot-send <path>` | Send a file/image from an allowlisted directory to QQ |
+| `/progress` | Manual progress query: tool/failure stats and in-flight status (local event source, zero model calls) |
+| `/queue` | Busy queue: view / `clear` / `drop <n>` / `<text>` explicit enqueue (busy messages steer into the running turn by default; `QQ_BUSY_DEFAULT=queue` restores auto-queuing) |
+| `/ledger` | Ledger view: snapshot / `check` reconcile / `settle <suffix> confirm` manual settle (orphans and in-flight traceable) |
+| `/send <path>` | Send a file/image from an allowlisted directory to QQ |
 | `/undo` | Official semantics: revert the last turn and restore files (receipt carries the reverted prompt; re-send after edits) |
-| `/bot-amend <text>` | Steer a busy turn with supplementary instructions (official steer semantics); or `/bot-queue <text>` to explicitly enqueue |
+| `/amend <text>` | Steer a busy turn with supplementary instructions (official steer semantics); or `/queue <text>` to explicitly enqueue |
 | `/goal <objective>` | Official goal mode (engine built-in, v2.2.1+): the session drives itself until done or blocked; `/goal` for status, `pause`/`resume`/`clear` to control |
 | `/compact` `/redo` `/btw` | Official engine endpoints: compact session / discard a staged undo / side question (not written into session context) |
 
@@ -199,8 +199,8 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_EVENT_PROBE` | off | Plugin-side event probe (`true` dumps all event types to `~/.openqq/opencode-events.jsonl`, for diagnosis) |
 | `OPENCODE_TURN_TIMEOUT_MINUTES` | 30 | Foreground turn timeout (falls back to background wait) |
 | `QQ_DIGEST_ANSWER_MAX_CHARS` | 0 (full text) | Digest card answer truncation limit |
-| `QQ_HISTORY_USER_CLIP` / `QQ_HISTORY_TEXT_CLIP` | 500 / 1200 | /bot-history user/AI line truncation |
-| `QQ_SEND_EXTRA_ROOTS` | — | Extra allowed directories for `/bot-send` (comma-separated); default whitelist = QQ image cache + bot cwd + data dir `~/.openqq` (bot cwd drifts with plugin updates; the data dir is stable across forms) |
+| `QQ_HISTORY_USER_CLIP` / `QQ_HISTORY_TEXT_CLIP` | 500 / 1200 | /history user/AI line truncation |
+| `QQ_SEND_EXTRA_ROOTS` | — | Extra allowed directories for `/send` (comma-separated); default whitelist = QQ image cache + bot cwd + data dir `~/.openqq` (bot cwd drifts with plugin updates; the data dir is stable across forms) |
 | `QQ_ORPHAN_MS` | 90000 | Orphan threshold (accepted but silent beyond this; valid 5s–60min, invalid falls back) |
 | `QQ_WATCHDOG_INTERVAL_MS` | 300000 | Plugin bootstrap patrol interval (5min; the service-side autostart default is 10min) |
 | `QQ_PERM_DEFER_MS` | 500 | Approval card deferral window (0–10s): if the request is resolved elsewhere within the window, no QQ card — aligns with desktop silent handling |
@@ -263,7 +263,7 @@ Four layers (every file carries an `@input/@output/@pos` header):
 ```
 src/qq/        QQ transport (WS gateway / REST API / sender / media)
 src/opencode/  OpenCode V2 client (REST + SSE event stream / sessions / history rendering)
-src/core/      Business domains (approval/cards/form-bridge/delivery/mirror/link-watch/port-discovery/reply-limiter/context-buffer/bot-send-media, plus inbound-dedupe, gateway-state, inflight-journal, instance-lock, zombie-reaper, watchdog, notices)
+src/core/      Business domains (approval/cards/form-bridge/delivery/mirror/link-watch/port-discovery/reply-limiter/context-buffer/send-media, plus inbound-dedupe, gateway-state, inflight-journal, instance-lock, zombie-reaper, watchdog, notices)
 src/bridge.ts  Orchestration facade + commands.ts + entry index.ts
 ```
 

@@ -332,10 +332,10 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
       }
       return enabled
         ? "✅ 摘要镜像已开启：桌面会话轮次完成后推送问答摘要"
-        : "🔇 摘要镜像已关闭（/bot-status mirror on 重新开启）"
+        : "🔇 摘要镜像已关闭（/status mirror on 重新开启）"
     },
     status() {
-      if (!mirrorState.enabled) return "📋 摘要镜像：关（/bot-status mirror on 开启）"
+      if (!mirrorState.enabled) return "📋 摘要镜像：关（/status mirror on 开启）"
       const desired = new Set(sessions.all().map((binding) => binding.sessionId))
       const actual = mirrorUnsubs.size
       const aligned = desired.size === actual && [...desired].every((sessionId) => mirrorUnsubs.has(sessionId))

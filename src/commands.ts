@@ -1,6 +1,6 @@
 // @input:  ./config, ./qq/types, ./opencode/* (client, sessions)
 // @output: isCommand, handleCommand, handlePendingSelection, CommandContext, PendingSelection
-// @pos:    根层 - 命令系统: /new /stop /bot-status /sessions /bot-help /models /agents /rename /bot-history /bot-send /bot-progress /bot-queue /bot-ledger /goal /compact /redo /btw /undo /bot-amend
+// @pos:    根层 - 命令系统: /new /stop /status /sessions /help /models /agents /rename /history /send /progress /queue /ledger /goal /compact /redo /btw /undo /amend
 import type { Config } from "./config.js"
 import type { MessageContext } from "./qq/types.js"
 import type { OpencodeClient, SessionMessage } from "./opencode/client.js"
@@ -27,11 +27,11 @@ export interface MirrorApi {
 // Q1：忙碌队列 API（bridge 实现：FIFO + drain + 控制命令）
 export interface QueueApi {
   list: (userId: string) => string
-  /** 全量/分页视图（/bot-queue all [页码]） */
+  /** 全量/分页视图（/queue all [页码]） */
   listAll: (userId: string, page?: number) => string
-  /** /bot-status 摘要行（排队/在途/执行中/孤儿/最近拒绝） */
+  /** /status 摘要行（排队/在途/执行中/孤儿/最近拒绝） */
   summary: (userId: string) => string
-  /** 清空队列，返回清掉的条数（/stop 与 /bot-queue clear 共用；同时结清台账） */
+  /** 清空队列，返回清掉的条数（/stop 与 /queue clear 共用；同时结清台账） */
   clear: (userId: string) => number
   drop: (userId: string, id: number) => string
 }
@@ -61,11 +61,11 @@ export interface CommandContext {
   progress: ProgressApi
   /** P1 防线 B：/stop 彻底复位（清队列+abort+杀后台等待+结清在途账+drain） */
   stopAll: (userId: string) => Promise<{ cleared: number; title: string | undefined }>
-  /** steer 降级版：/bot-amend <补充> 打断当前任务并以「原 prompt+补充」续跑（2026-11-22，参考 Hermes update_prompt） */
+  /** steer 降级版：/amend <补充> 打断当前任务并以「原 prompt+补充」续跑（2026-11-22，参考 Hermes update_prompt） */
   amend: (userId: string, amendment: string) => Promise<string>
   /** 对齐官方 /undo：回滚上一回合并恢复文件，回执带被撤 prompt（2026-11-23，opencode.ai/docs/snapshots 为准） */
   undo: (userId: string) => Promise<string>
-  /** 显性入队（/bot-queue <文本>，owner 2026-11-23）：steer 默认下的显式排队动词——排进 FIFO，当前任务跑完才执行 */
+  /** 显性入队（/queue <文本>，owner 2026-11-23）：steer 默认下的显式排队动词——排进 FIFO，当前任务跑完才执行 */
   enqueue: (ctx: MessageContext, text: string) => Promise<string>
   /** 引擎命令路由（owner 2026-11-23；2026-12-06 重修）：/goal 走注册表命令直通，
    *  /compact /btw 走专用端点，与桌面端同语义 */
@@ -117,7 +117,7 @@ export async function handleCommand(ctx: MessageContext, cmdCtx: CommandContext)
       return handleNew(ctx, cmdCtx)
     case "stop": // 唯一中止命令（owner 2026-12-06 命名基准：TUI 无中止 slash → QQ 官方插件 /stop）
       return handleStop(ctx, cmdCtx)
-    case "bot-amend": // steer 降级版：忙时插话并入当前任务（参考 Hermes update_prompt）
+    case "amend": // steer 降级版：忙时插话并入当前任务（参考 Hermes update_prompt）
       return cmdCtx.amend(ctx.userId, parsed.args)
     case "undo": // 对齐官方 TUI /undo：回滚上一回合+恢复文件（prompt 回盒由回执承担）
       return cmdCtx.undo(ctx.userId)
@@ -129,21 +129,21 @@ export async function handleCommand(ctx: MessageContext, cmdCtx: CommandContext)
       return cmdCtx.engineCommand(ctx.userId, "redo", parsed.args)
     case "btw": // 官方专用端点：侧问（POST /session/{id}/generate，不写入会话历史）
       return cmdCtx.engineCommand(ctx.userId, "btw", parsed.args)
-    case "bot-queue":
+    case "queue":
       return handleQueue(ctx, parsed.args, cmdCtx)
-    case "bot-ledger":
+    case "ledger":
       return handleLedger(ctx, parsed.args, cmdCtx)
-    case "bot-progress":
+    case "progress":
       return cmdCtx.progress.query(ctx.userId)
-    case "bot-status":
+    case "status":
       return handleStatus(ctx, parsed.args, cmdCtx)
-    case "watch": // 已退役（owner 2026-11-23 定案）：开关迁入 /bot-status 驾驶舱
-      return "⌛ /watch 已退役：观察开关请用 /bot-status watch on|off（盯当前绑定会话）。原 /watch <会话ID> 跨会话观察能力已随命令下线（owner 2026-11-23 裁决不保留）"
-    case "mirror": // 已退役：迁入 /bot-status 驾驶舱
-      return "⌛ /mirror 已退役：镜像开关请用 /bot-status mirror on|off"
+    case "watch": // 已退役（owner 2026-11-23 定案）：开关迁入 /status 驾驶舱
+      return "⌛ /watch 已退役：观察开关请用 /status watch on|off（盯当前绑定会话）。原 /watch <会话ID> 跨会话观察能力已随命令下线（owner 2026-11-23 裁决不保留）"
+    case "mirror": // 已退役：迁入 /status 驾驶舱
+      return "⌛ /mirror 已退役：镜像开关请用 /status mirror on|off"
     case "sessions":
       return handleSessions(ctx, cmdCtx)
-    case "bot-help":
+    case "help":
       return buildHelpText()
     case "models": // 官方 TUI 同名（owner 2026-11-23：严格对齐官方，单数别名已收编不留负担）
       return handleModel(ctx, parsed.args, cmdCtx)
@@ -151,31 +151,15 @@ export async function handleCommand(ctx: MessageContext, cmdCtx: CommandContext)
       return handleAgent(ctx, parsed.args, cmdCtx)
     case "rename":
       return handleRename(ctx, parsed.args, cmdCtx)
-    case "bot-history":
-      return handleHistory(ctx, parsed.args, cmdCtx)
-    case "bot-send":
-      return handleSend(ctx, parsed.args, cmdCtx)
-    // ── 退役命令（2026-12-06 命名基准干净切换：TUI 优先 → QQ 官方 → 自拟 bot- 前缀）──
-    case "cancel":
-      return "⌛ /cancel 已退役：中止命令请用 /stop（TUI 无中止 slash，对齐 QQ 官方插件命名）"
-    case "status":
-      return "⌛ /status 已退役：请用 /bot-status（插件自创命令 bot- 前缀规范；开关用法不变：/bot-status watch|mirror on|off）"
-    case "help":
-      return "⌛ /help 已退役：请用 /bot-help（插件自创命令 bot- 前缀规范）"
     case "history":
-      return "⌛ /history 已退役：请用 /bot-history [N]（插件自创命令 bot- 前缀规范）"
-    case "queue":
-      return "⌛ /queue 已退役：请用 /bot-queue（用法不变：/bot-queue all [页码]、/bot-queue clear、/bot-queue drop <编号>、/bot-queue <文本>）"
-    case "ledger":
-      return "⌛ /ledger 已退役：请用 /bot-ledger（用法不变：/bot-ledger check、/bot-ledger settle <尾号> confirm）"
-    case "progress":
-      return "⌛ /progress 已退役：请用 /bot-progress（插件自创命令 bot- 前缀规范）"
+      return handleHistory(ctx, parsed.args, cmdCtx)
     case "send":
-      return "⌛ /send 已退役：请用 /bot-send <路径>（插件自创命令 bot- 前缀规范）"
-    case "amend":
-      return "⌛ /amend 已退役：请用 /bot-amend <补充指令>（插件自创命令 bot- 前缀规范）"
+      return handleSend(ctx, parsed.args, cmdCtx)
+    // ── 退役命令 ──
+    case "cancel": // 已退役（owner 2026-12-06 命名基准：TUI 无中止 slash → QQ 官方插件 /stop）
+      return "⌛ /cancel 已退役：中止命令请用 /stop（TUI 无中止 slash，对齐 QQ 官方插件命名）"
     default:
-      return `不支持的命令：/${parsed.name}\n发送 /bot-help 查看可用命令`
+      return `不支持的命令：/${parsed.name}\n发送 /help 查看可用命令`
   }
 }
 
@@ -239,11 +223,11 @@ async function handleNew(ctx: MessageContext, cmdCtx: CommandContext): Promise<s
   return ["已创建新会话", `ID：${sessionId}`].join("\n")
 }
 
-// 缺口 4：/bot-send <路径>——把本地文件/图片发到 QQ（路径白名单内）
+// 缺口 4：/send <路径>——把本地文件/图片发到 QQ（路径白名单内）
 async function handleSend(ctx: MessageContext, args: string, cmdCtx: CommandContext): Promise<string> {
   const path = args.trim()
   if (!path) {
-    return "用法：/bot-send <本地文件路径>（仅允许白名单目录：QQ 图片缓存、bot 工作目录与数据目录 ~/.openqq）"
+    return "用法：/send <本地文件路径>（仅允许白名单目录：QQ 图片缓存、bot 工作目录与数据目录 ~/.openqq）"
   }
   try {
     const done = await sendLocalFile(ctx, path, { getToken: cmdCtx.getAccessToken })
@@ -264,7 +248,7 @@ async function handleStop(ctx: MessageContext, cmdCtx: CommandContext): Promise<
   return `已发送停止请求：${target}${suffix}`
 }
 
-// Q1：/bot-queue 查看与管理忙碌队列（2026-11-05：默认视图 join 台账，不再只看内存）
+// Q1：/queue 查看与管理忙碌队列（2026-11-05：默认视图 join 台账，不再只看内存）
 function handleQueue(ctx: MessageContext, args: string, cmdCtx: CommandContext): string | Promise<string> {
   const parts = args.trim().split(/\s+/).filter(Boolean)
   const sub = parts[0]?.toLowerCase() ?? ""
@@ -274,7 +258,7 @@ function handleQueue(ctx: MessageContext, args: string, cmdCtx: CommandContext):
   }
   if (sub === "drop") {
     const id = Number(parts[1])
-    if (!Number.isInteger(id) || id <= 0) return "用法：/bot-queue drop <编号>"
+    if (!Number.isInteger(id) || id <= 0) return "用法：/queue drop <编号>"
     return cmdCtx.queue.drop(ctx.userId, id)
   }
   if (sub === "all") {
@@ -284,7 +268,7 @@ function handleQueue(ctx: MessageContext, args: string, cmdCtx: CommandContext):
   if (/^\d+$/.test(sub)) {
     return cmdCtx.queue.listAll(ctx.userId, Math.max(1, Number(sub)))
   }
-  // 显性入队动词（owner 2026-11-23）：steer 默认模式下，/bot-queue <文本>=把这条文本
+  // 显性入队动词（owner 2026-11-23）：steer 默认模式下，/queue <文本>=把这条文本
   // 排进 FIFO（当前任务跑完才执行），而不是默认的并入当前任务。
   if (args.trim()) {
     return cmdCtx.enqueue(ctx, args.trim())
@@ -292,7 +276,7 @@ function handleQueue(ctx: MessageContext, args: string, cmdCtx: CommandContext):
   return cmdCtx.queue.list(ctx.userId)
 }
 
-// 2026-11-05：/bot-ledger——台账诊断（快照 / 对账 / 人工结清）
+// 2026-11-05：/ledger——台账诊断（快照 / 对账 / 人工结清）
 async function handleLedger(ctx: MessageContext, args: string, cmdCtx: CommandContext): Promise<string> {
   const parts = args.trim().split(/\s+/).filter(Boolean)
   const sub = parts[0]?.toLowerCase() ?? ""
@@ -302,18 +286,18 @@ async function handleLedger(ctx: MessageContext, args: string, cmdCtx: CommandCo
   if (sub === "settle") {
     const key = parts[1] ?? ""
     const confirm = (parts[2] ?? "").toLowerCase() === "confirm"
-    if (!key) return "用法：/bot-ledger settle <msgId尾号> confirm"
+    if (!key) return "用法：/ledger settle <msgId尾号> confirm"
     return cmdCtx.ledger.settle(ctx.userId, key, confirm)
   }
   return cmdCtx.ledger.view(ctx.userId, args)
 }
 
 /**
- * /bot-status 会话行标题解析（2026-11-09 陈旧缓存显示缺陷修复）：
- * 实证「/bot-status 显示 QQBot开发、/sessions 显示 [当前]近三日任务与设计评估」——
+ * /status 会话行标题解析（2026-11-09 陈旧缓存显示缺陷修复）：
+ * 实证「/status 显示 QQBot开发、/sessions 显示 [当前]近三日任务与设计评估」——
  * 桌面端/TUI 改名后 sessions.json 缓存不跟随（SessionManager 只在创建与 /rename 时写 title）。
- * 修复：/bot-status 输出前用 session.get 取实时标题并回写缓存（同 id 不触发设置重放）；
- * OpenCode 不可达时回落缓存标题，不阻断 /bot-status。
+ * 修复：/status 输出前用 session.get 取实时标题并回写缓存（同 id 不触发设置重放）；
+ * OpenCode 不可达时回落缓存标题，不阻断 /status。
  */
 export async function resolveStatusSessionTitle(
   sessions: SessionManager,
@@ -336,8 +320,8 @@ export async function resolveStatusSessionTitle(
 }
 
 async function handleStatus(ctx: MessageContext, args: string, cmdCtx: CommandContext): Promise<string> {
-  // 驾驶舱开关（owner 2026-11-23 定案）：/bot-status watch|mirror on|off = 观察/镜像唯一开关
-  // 入口（/watch /mirror 命令已退役）；裸 /bot-status 保持纯读。
+  // 驾驶舱开关（owner 2026-11-23 定案）：/status watch|mirror on|off = 观察/镜像唯一开关
+  // 入口（/watch /mirror 命令已退役）；裸 /status 保持纯读。
   const parts = args.trim().split(/\s+/).filter(Boolean)
   if (parts.length > 0) {
     const target = parts[0].toLowerCase()
@@ -350,7 +334,7 @@ async function handleStatus(ctx: MessageContext, args: string, cmdCtx: CommandCo
       }
       return cmdCtx.watch.stop(ctx.userId)
     }
-    return "用法：/bot-status 查看状态｜/bot-status watch on|off 观察开关｜/bot-status mirror on|off 镜像开关"
+    return "用法：/status 查看状态｜/status watch on|off 观察开关｜/status mirror on|off 镜像开关"
   }
 
   const sessionInfo = await resolveStatusSessionTitle(cmdCtx.sessions, cmdCtx.client, ctx.userId)
@@ -707,27 +691,25 @@ export function buildHelpText(): string {
     "可用命令：",
     "/new - 创建新会话",
     "/stop - 中止当前生成并清空忙碌队列",
-    "/bot-status - 驾驶舱：服务器/会话/模型/Agent/观察/镜像/队列/日志；/bot-status watch on|off 观察开关；/bot-status mirror on|off 镜像开关",
+    "/status - 驾驶舱：服务器/会话/模型/Agent/观察/镜像/队列/日志；/status watch on|off 观察开关；/status mirror on|off 镜像开关",
     "/sessions - 列出历史会话并回复序号切换",
-    "/bot-help - 查看帮助",
+    "/help - 查看帮助",
     "/models - 列出可用模型｜/models <provider/model> 切换（session 级）",
     "/agents - 列出可用 Agent｜/agents <name> 切换",
     "/rename <name> - 重命名当前会话",
-    "/bot-history [N] - 查看当前会话最近 N 轮历史（默认 3，最多 10）",
-    "/bot-send <路径> - 把白名单目录内的文件/图片发到 QQ",
-    "/bot-progress - 手动进度查询（工具调用/失败统计、在途状态，本地事件源零模型调用）",
-    "/bot-queue - 队列与台账对账视图；/bot-queue all [页码] 全量；/bot-queue clear 清空；/bot-queue drop <编号> 定点删除；/bot-queue <文本> 显性入队（steer 默认下排进 FIFO）",
+    "/history [N] - 查看当前会话最近 N 轮历史（默认 3，最多 10）",
+    "/send <路径> - 把白名单目录内的文件/图片发到 QQ",
+    "/progress - 手动进度查询（工具调用/失败统计、在途状态，本地事件源零模型调用）",
+    "/queue - 队列与台账对账视图；/queue all [页码] 全量；/queue clear 清空；/queue drop <编号> 定点删除；/queue <文本> 显性入队（steer 默认下排进 FIFO）",
     "/goal <目标> - 官方目标模式（引擎内置 v2.2.1+）；/goal 查状态；pause/resume/clear 控制",
     "/compact /redo /btw - 官方引擎端点直通（压缩会话 / 恢复撤销 / 侧问不写入历史）",
-    "/bot-ledger - 台账快照（在途/孤儿/最近拒绝）；/bot-ledger check 对账会话历史；/bot-ledger settle <尾号> confirm 人工结清",
+    "/ledger - 台账快照（在途/孤儿/最近拒绝）；/ledger check 对账会话历史；/ledger settle <尾号> confirm 人工结清",
     "/undo - 对齐官方：撤销上一回合，并恢复文件",
-    "/bot-amend <补充> - 忙时插话并入当前任务（官方 steer 语义）",
+    "/amend <补充> - 忙时插话并入当前任务（官方 steer 语义）",
     "",
     "已退役命令（仍受理，给迁移提示）：",
-    "/watch /mirror 已退役 → 请用 /bot-status watch on|off、/bot-status mirror on|off",
-    "/cancel /status /help 已退役 → /stop、/bot-status、/bot-help",
-    "/history /queue /ledger 已退役 → /bot-history、/bot-queue、/bot-ledger",
-    "/progress /send /amend 已退役 → /bot-progress、/bot-send、/bot-amend",
+    "/watch /mirror 已退役 → 请用 /status watch on|off、/status mirror on|off",
+    "/cancel 已退役 → /stop（TUI 无中止 slash，对齐 QQ 官方插件命名）",
     "",
     "权限审批（AI 请求权限时）：",
     "点卡片按钮（允许一次/总是允许/拒绝/忽略），或回复「允许」= 本次允许｜「总是」= 总是允许｜「拒绝」= 拒绝",

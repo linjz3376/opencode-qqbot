@@ -3,7 +3,7 @@
 // @pos:    core - 回合修正域纯决策（2026-11-23 bridge 拆分切片：原散于 bridge.ts 顶部的
 //          纯函数收敛于此，bridge 再导出保测试导入路径兼容——测试纪律「保持导入路径兼容」）
 //
-// 归属：undo/bot-amend/steer 的判定与构造——无副作用、可单测、bridge 闭包函数只做编排。
+// 归属：undo/amend/steer 的判定与构造——无副作用、可单测、bridge 闭包函数只做编排。
 
 /** 并入 prompt 构造：原 prompt + 补充指令块，模型读历史接着做。 */
 export function buildAmendPrompt(original: string, amendment: string): string {
