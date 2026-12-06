@@ -1,4 +1,4 @@
-﻿# opencode-qqbot 项目总则（AGENTS.md）
+# opencode-qqbot 项目总则（AGENTS.md）
 
 > 本文件对**所有在本仓库工作的开发者**（含多个 AI 会话并行作业）与**通过 npm/插件安装的应用者**同效。
 > 红线违反即返工；发版类操作必须 owner **当轮明示同意**，无历史豁免。
@@ -87,7 +87,7 @@ owner 当轮的开发/测试/部署指令 = 该轮内**本地 commit** 的授权
 1. **部署 ≠ 激活**：bundle 拷贝随时可做（零影响）；**激活重启要攒批**——一轮工作至多一次；
    多个修复合并部署、一次激活。
 2. **默认等空闲重启**：激活用 `openqq restart`（非 force，等空闲自动停拉）；执行前查在途台账
-   （`~/.openqq/inflight.json` 或 `/queue`），有在途回合宁可等它完成。
+   （`~/.openqq/inflight.json` 或 `/bot-queue`），有在途回合宁可等它完成。
 3. **`--force` 仅限安全类紧急修复**，且必须在 commit message 或当轮记录里注明理由。
    教训：频繁 force 激活小修复会打断在途回合，制造僵尸等待与工作稿误投。
 
@@ -130,7 +130,7 @@ openqq watchdog --loop --interval-min 10      # 或注册自启：openqq service
 - 运行时数据（台账/日志/锁/心跳）全部在 `~/.openqq/`，可整目录备份/迁移，跨机复制即迁移。
 
 ### 4.4 应用者排障入口
-`/status`（服务器/鉴权/会话/队列/日志新鲜度）→ `/queue` `/ledger` → 日志
+`/bot-status`（服务器/鉴权/会话/队列/日志新鲜度）→ `/bot-queue` `/bot-ledger` → 日志
 统一日志 `~/.openqq/openqq.log`（bot 输出与看门狗审计同文件：`主动杀`/`验尸拉新`/`装配`/`Gateway 就绪` 一条时间线归因；滚动 20MB×4 代、总预算 100MB）；
 杀戮决策专线 `~/.openqq/kills.log`（JSONL 机器可解析，审计三问：判据快照/动作升级链/后果强度账——诛杀归因免在全域日志里捞沙，同口径轮转）。
 
@@ -183,7 +183,7 @@ openqq watchdog --loop --interval-min 10      # 或注册自启：openqq service
   会话，进程无窗、输入被静默吞掉。机理与唤窗规程见 AEE 文档 win-native 档案。
 - **发送前三件套**：经 135 向 bot 发任何测试消息前——①probe 确认 QQ 窗口 ②截图确认当前
   绑定会话=专用测试会话 ③核 `~/.openqq/inflight.json` 在途。**缺一不发**；有在途宁可等待
-  或 /new 换会话，不注入、不即兴 /cancel（机理见指挥官文档异常分支）。
+  或 /new 换会话，不注入、不即兴 /stop（机理见指挥官文档异常分支）。
 
 ### 7.2 判定与深挖
 

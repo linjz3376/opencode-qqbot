@@ -10,7 +10,7 @@
 import type { MessagePart, SessionMessage } from "./client.js"
 import { labelBlock } from "../core/markdown.js"
 
-// H1（2026-10-30，/history 格式化重做）：默认上限放宽——/history 的目的是"回看
+// H1（2026-10-30，/bot-history 格式化重做）：默认上限放宽——/bot-history 的目的是"回看
 // 内容"，旧 400 字/160 字无意义；保留 env 逃生门。按字符计（投递层管字节）。
 const TOOL_CLIP = 140
 
@@ -20,7 +20,7 @@ function historyLimit(envKey: string, fallback: number): number {
 }
 
 // 块级截断：保留换行与 markdown 结构（旧 clip 折叠 \s+ 会把代码块/表格压成一行，
-// 是 "/history 没格式化" 的核心病根），仅超长在尾部截断+提示。
+// 是 "/bot-history 没格式化" 的核心病根），仅超长在尾部截断+提示。
 function clipBlock(text: string, max: number): string {
   if (text.length <= max) return text
   return `${text.slice(0, max)}\n…（共 ${text.length} 字，已截断，回桌面看全文）`

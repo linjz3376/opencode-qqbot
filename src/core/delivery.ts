@@ -1,4 +1,4 @@
-﻿// @input:  ../config, ../qq/types, ../qq/api, ../qq/sender, fs/path/os
+// @input:  ../config, ../qq/types, ../qq/api, ../qq/sender, fs/path/os
 // @output: createDelivery
 // @pos:    根层/core - 投递域（O7c 2026-10-15 自 bridge.ts 拆出：统一投递
 //          被动→主动降级、日配额记账与落盘、观察推送节流队列、主动/被动通道发送）
@@ -68,7 +68,7 @@ function saveQuotaMap(file: string, m: ReadonlyMap<string, { day: string; count:
 // 记"有未送达消息"，下一次成功投递时前缀贴条告知用户（导出供测试）。
 export const UNDELIVERED_NOTICE = "（此前有未能送达的消息）\n"
 export const PARTIAL_DELIVERY_NOTICE =
-  "⚠️ 本轮消息仅部分送达。为避免重复，已阻止自动全文重发；完整结果请发 /history 查看，或重新提问。"
+  "⚠️ 本轮消息仅部分送达。为避免重复，已阻止自动全文重发；完整结果请发 /bot-history 查看，或重新提问。"
 
 // QQ 渲染适配（2026-11-03 用户双端截图实证）：QQ 官方 markdown 渲染器把跨
 // 段落的有序列表续接编号（原文 1./2. 渲染成 3./4.），与桌面端所见不一致。

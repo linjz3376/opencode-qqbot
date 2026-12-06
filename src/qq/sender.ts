@@ -18,7 +18,7 @@ import { stripInteractionTags } from "../core/notices.js"
 import { stripScaffolding } from "../core/outbound-sanitize.js"
 
 // QQ 按 CommonMark 语义渲染：`\`+ASCII标点 被当作转义、反斜杠被吃掉
-//（2026-11-20 /status 实证：C:\Users\linjz\.openqq 被渲染成 linjz.openqq——
+//（2026-11-20 /bot-status 实证：C:\Users\linjz\.openqq 被渲染成 linjz.openqq——
 // 路径里 `\U`、`\l` 等「反斜杠+字母」不是标点不受影响，唯独 `\.` 中招）。
 // 围栏代码块与行内代码内 QQ 按字面渲染、不做转义——故仅对围栏外、行内代码外的
 // 反斜杠双写（`\.` → `\\.` → QQ 渲染还原 `\.`）。

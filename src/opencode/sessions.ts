@@ -1,4 +1,4 @@
-﻿// @input:  ./client (OpencodeClient)
+// @input:  ./client (OpencodeClient)
 // @output: SessionManager, UserSession
 // @pos:    opencode层 - QQ用户<->OpenCode Session 映射管理（持久化到 ~/.openqq/sessions.json）
 import { storageFile } from "../core/storage.js"
@@ -25,7 +25,7 @@ export class SessionManager {
   private client: OpencodeClient
   private readonly bindingListeners = new Set<SessionBindingListener>()
   /** DEF-qqbot-20261112-7：持久化路径可注入——单测必须写临时文件，禁写生产映射
-   *  （2026-11-12 实证：session-model/status-title 套件直写 ~/.openqq/sessions.json，
+   *  （2026-11-12 实证：session-model/bot-status-title 套件直写 ~/.openqq/sessions.json，
    *    夹具 u1-u4/sid2-4 垃圾入库；多管理器陈旧整图回写还把 owner 绑定顶回去） */
   private readonly storeFile: string
 
@@ -158,7 +158,7 @@ export class SessionManager {
     this.saveSessions()
     // 2026-11-09 owner 裁定（反转 2026-10-29 设计）：切换**不继承**——模型/Agent
     // 是会话级状态（桌面端同语义），不得用本用户在此前会话的偏好覆盖目标会话；
-    // 反向从目标会话回读真实设置写回映射（/status 与后续 /model 以目标为准）。
+    // 反向从目标会话回读真实设置写回映射（/bot-status 与后续 /model 以目标为准）。
     if (changed) {
       this.emitBindingChange(userId, sessionId)
       void this.refreshSettingsFromServer(userId)

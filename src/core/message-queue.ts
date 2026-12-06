@@ -3,8 +3,8 @@
 // @pos:    core - 忙碌消息队列（Q1 学习自 pi-qqbot queue.ts 的 UX 语义）
 //
 // 旧行为：忙碌时直接拒绝"上一条消息还在处理中"。新行为（学习竞品）：
-// 忙时消息 FIFO 排队并回执，当前回合结束自动 drain 下一条；/cancel 清队。
-// 控制面（/queue、审批作答、表单作答）永远即时处理，不进队列。
+// 忙时消息 FIFO 排队并回执，当前回合结束自动 drain 下一条；/stop 清队。
+// 控制面（/bot-queue、审批作答、表单作答）永远即时处理，不进队列。
 //
 // 会话隔离（owner 2026-11-14 裁定，DEF-qqbot-20261112-01 修法①）：
 // 队列按 (userId, sessionId) 分 lane——官方 per-peer 串行的会话级细腻化。
@@ -166,7 +166,7 @@ export class MessageQueue {
     return [...this.jobs.keys()].filter((laneKey) => userIdOfLane(laneKey) === userId)
   }
 
-  /** 按队列编号查单条（跨 lane 搜索；/queue drop 与 /ledger 对账用） */
+  /** 按队列编号查单条（跨 lane 搜索；/bot-queue drop 与 /bot-ledger 对账用） */
   find(userId: string, id: number): QueuedJob | undefined {
     return this.listUser(userId).find((job) => job.id === id)
   }
@@ -203,7 +203,7 @@ export class MessageQueue {
     return restored
   }
 
-  /** 按票号跨 lane 删除（/queue drop） */
+  /** 按票号跨 lane 删除（/bot-queue drop） */
   drop(userId: string, id: number): boolean {
     for (const [laneKey, list] of this.jobs) {
       if (userIdOfLane(laneKey) !== userId) continue

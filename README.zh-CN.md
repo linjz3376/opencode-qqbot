@@ -18,13 +18,13 @@
 |---|---|
 | 双向对话 | QQ 消息直达 opencode 会话，AI 回复推回 QQ（markdown 渲染、长文自动结构化分条：表格不拆散、代码块围栏自动修补） |
 | 桌面会话镜像 | 📋 摘要卡：桌面会话的最近一轮问答实时推送到 QQ（默认全文） |
-| 驾驶舱 | `/status` 单点总控——服务器/会话/模型/Agent/观察/镜像/队列/日志一屏尽收；`/status watch on|off` 与 `/status mirror on|off` 是观察与桌面摘要镜像的唯一开关（工具里程碑 🔧 推送） |
+| 驾驶舱 | `/bot-status` 单点总控——服务器/会话/模型/Agent/观察/镜像/队列/日志一屏尽收；`/bot-status watch on|off` 与 `/bot-status mirror on|off` 是观察与桌面摘要镜像的唯一开关（工具里程碑 🔧 推送） |
 | **权限审批** | opencode 发起权限请求 → QQ 收 🔐 四键卡片（允许一次/总是允许/拒绝/忽略），点按钮静默生效（点击后该按钮回显 ✓/✗，其余按钮保持原样），也可文字回复"允许/总是/拒绝" |
 | **选择弹窗桥接** | opencode 的 Form（选择/多选/布尔/文本）→ QQ 📝 卡片，点按钮或回字母（A/B/C）作答；桌面端回合发起的审批/表单**同样**推送（常驻监听，12s 轮询，bot 空闲也收得到） |
-| 远程指令 | `/new /cancel /status /sessions /history /models /agents /rename /progress /queue /ledger /send /undo /amend /goal /compact /redo /btw` |
-| 忙时 steer | 回合进行中收到新消息默认并入当前回合（官方 steer 语义）；`/queue <文本>` 显式排队；`QQ_BUSY_DEFAULT=queue` 切回经典 FIFO |
+| 远程指令 | `/new /stop /bot-status /sessions /bot-history /models /agents /rename /bot-progress /bot-queue /bot-ledger /bot-send /undo /bot-amend /goal /compact /redo /btw` |
+| 忙时 steer | 回合进行中收到新消息默认并入当前回合（官方 steer 语义）；`/bot-queue <文本>` 显式排队；`QQ_BUSY_DEFAULT=queue` 切回经典 FIFO |
 | goal 模式 | `/goal <目标>` 直通引擎目标模式——状态变化通知 + kickoff 🎯 归属；`/goal` 查状态，pause/resume/clear 控制 |
-| 富媒体 | 收图（原生附件给 AI 看图）；**收语音**（QQ 内置 ASR 免费转文字进 prompt）；**收文本/PDF/Office 文档**（txt/md/代码等直接注入，docx/xlsx/pptx 本地提取文本，PDF 原样注入；旧版 doc/xls/ppt 明确指引转换）；**发图/发文件**——AI 调原生 `qq_send_file` 工具（路径白名单+幂等去重+精确错误，失败会告诉你可以发哪些根目录；`QQ_SEND_FILE:` 标记保留为降级通道）或 `/send <路径>`，20MB 上限 |
+| 富媒体 | 收图（原生附件给 AI 看图）；**收语音**（QQ 内置 ASR 免费转文字进 prompt）；**收文本/PDF/Office 文档**（txt/md/代码等直接注入，docx/xlsx/pptx 本地提取文本，PDF 原样注入；旧版 doc/xls/ppt 明确指引转换）；**发图/发文件**——AI 调原生 `qq_send_file` 工具（路径白名单+幂等去重+精确错误，失败会告诉你可以发哪些根目录；`QQ_SEND_FILE:` 标记保留为降级通道）或 `/bot-send <路径>`，20MB 上限 |
 | 引用上下文 | 长按引用某条消息提问，AI 能感知被引用的内容（我方回复也会入索引缓存） |
 | 长任务不丢 | 前台 30min 超时 → 后台等待（SSE + 轮询，最长 24h）；停滞 30min 主动提醒（带「已停滞/状态不明/已终结未回传」状态位 + 最近工具动作 + 无进展时长） |
 | 投递幂等 | 双层去重：同 msgId 跨进程原子占位 + 同内容在途指纹（窗口=并发在途；已完成消息的重发按重发处理）；同文长回复 24h 出站去重；「已收到」受理回执默认关（`QQ_ACK_RECEIPT=1` 调试召回） |
@@ -38,9 +38,9 @@
 - **v0.3.19 热修**：`bin/openqq.js` 的 TDZ（暂时性死区）曾致 0.3.16-0.3.18 全部 `openqq` 子命令启动即 `ReferenceError`——声明顺序已修并补 bin 冒烟套件入测试链；同批修复监督租约 `--once` 自相让贤（5min 巡检被稀释成 10min，改 channel 优先级+时间戳租约，pid 仅诊断）。
 - **`qq_send_file` 一等工具**：AI 经原生工具发本机文件/图片到 QQ——JSON Schema 契约+结构化精确错误（白名单拒绝时直接列出可用根目录）；旧 `QQ_SEND_FILE:` 文本标记保留为降级。不再猜标记。
 - **系统级通道指令**：QQ 渲染/格式规则以会话指令注入（`<context key="qq">`），不再拼接进 prompt 正文——桌面端会话历史零污染。
-- **驾驶舱**：`/status` 升为单点总控，观察（`watch`）与桌面摘要镜像（`mirror`）的唯一开关入口；独立 `/watch` `/mirror` 命令退役。
+- **驾驶舱**：`/bot-status` 升为单点总控，观察（`watch`）与桌面摘要镜像（`mirror`）的唯一开关入口；独立 `/watch` `/mirror` 命令退役。
 - **死回合诚实续作**：三信号判死（末活动阈值+工具在飞豁免窗+回合未终结）→ abort 结果留痕（判据/动作/后果三段）→ 续作 prompt 点名在飞工具去重；abort 未确认时强制模型先核进程/副作用再重做写操作。
-- **忙时默认 steer**：回合进行中收到消息默认并入当前回合（官方 steer 语义）；`/queue <文本>` 显式排队。
+- **忙时默认 steer**：回合进行中收到消息默认并入当前回合（官方 steer 语义）；`/bot-queue <文本>` 显式排队。
 - 工程面：69 套件并发测试链、state 存储加固、`deploy/` 退役、设计文档双向对账。详见 [v0.3.18 Release](https://github.com/linjz3376/opencode-qqbot/releases/tag/v0.3.18)。
 
 ## 快速开始
@@ -163,19 +163,19 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | 指令 | 说明 |
 |---|---|
 | `/new` | 开新会话 |
-| `/cancel` | 中止当前生成并清空忙碌队列 |
-| `/status` | 驾驶舱：服务器/鉴权/会话/模型/Agent/观察/镜像/队列/日志；`watch` / `mirror` + `on`/`off` 为唯一开关入口 |
+| `/stop` | 中止当前生成并清空忙碌队列 |
+| `/bot-status` | 驾驶舱：服务器/鉴权/会话/模型/Agent/观察/镜像/队列/日志；`watch` / `mirror` + `on`/`off` 为唯一开关入口 |
 | `/sessions` | 列出会话并可选择切换 |
-| `/history [N]` | 最近 N 轮历史（默认 3，上限 10；换行/代码块/表格完整保留） |
+| `/bot-history [N]` | 最近 N 轮历史（默认 3，上限 10；换行/代码块/表格完整保留） |
 | `/models` | 查看或切换模型（session 级） |
 | `/agents` | 查看或切换 Agent |
 | `/rename <名>` | 重命名当前会话（仅本地会话标题，不改服务端标题） |
-| `/progress` | 手动进度查询：工具调用/失败统计、当前在途状态（本地事件源，零模型调用） |
-| `/queue` | 忙碌队列：查看 / `clear` 清空 / `drop <编号>` 定点删除 / `<文本>` 显性入队（忙碌时消息默认 steer 并入当前任务，`QQ_BUSY_DEFAULT=queue` 可改回自动排队） |
-| `/ledger` | 台账视图：快照 / `check` 对账会话历史 / `settle <尾号> confirm` 人工结清（孤儿与在途可追溯） |
-| `/send <路径>` | 把白名单目录内的文件/图片发到 QQ |
+| `/bot-progress` | 手动进度查询：工具调用/失败统计、当前在途状态（本地事件源，零模型调用） |
+| `/bot-queue` | 忙碌队列：查看 / `clear` 清空 / `drop <编号>` 定点删除 / `<文本>` 显性入队（忙碌时消息默认 steer 并入当前任务，`QQ_BUSY_DEFAULT=queue` 可改回自动排队） |
+| `/bot-ledger` | 台账视图：快照 / `check` 对账会话历史 / `settle <尾号> confirm` 人工结清（孤儿与在途可追溯） |
+| `/bot-send <路径>` | 把白名单目录内的文件/图片发到 QQ |
 | `/undo` | 对齐官方：撤销上一回合，并恢复文件（回执带被撤指令，可改后重发） |
-| `/amend <补充>` | 忙时插话并入当前任务（官方 steer 语义）；也可 `/queue <文本>` 显式排队 |
+| `/bot-amend <补充>` | 忙时插话并入当前任务（官方 steer 语义）；也可 `/bot-queue <文本>` 显式排队 |
 | `/goal <目标>` | 官方目标模式（引擎内置，v2.2.1+）：会话自主推进直到达成/卡住；`/goal` 查状态，`pause`/`resume`/`clear` 控制 |
 | `/compact` `/redo` `/btw` | 官方引擎端点直通：压缩会话 / 恢复撤销 / 侧问（不写会话上下文） |
 
@@ -195,8 +195,8 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_EVENT_PROBE` | 关 | 插件侧事件探针（`true` 时全量事件类型落 `~/.openqq/opencode-events.jsonl`，诊断用） |
 | `OPENCODE_TURN_TIMEOUT_MINUTES` | 30 | 前台回合时限（超时转后台等待） |
 | `QQ_DIGEST_ANSWER_MAX_CHARS` | 0（全文） | 摘要卡答案截断上限 |
-| `QQ_HISTORY_USER_CLIP` / `QQ_HISTORY_TEXT_CLIP` | 500 / 1200 | /history 用户/AI 行截断 |
-| `QQ_SEND_EXTRA_ROOTS` | — | `/send` 额外允许目录（逗号分隔）；默认白名单=QQ 图片缓存 + bot 工作目录 + 数据目录 `~/.openqq`（插件形态下 bot cwd 随更新漂移，数据目录跨形态稳定） |
+| `QQ_HISTORY_USER_CLIP` / `QQ_HISTORY_TEXT_CLIP` | 500 / 1200 | /bot-history 用户/AI 行截断 |
+| `QQ_SEND_EXTRA_ROOTS` | — | `/bot-send` 额外允许目录（逗号分隔）；默认白名单=QQ 图片缓存 + bot 工作目录 + 数据目录 `~/.openqq`（插件形态下 bot cwd 随更新漂移，数据目录跨形态稳定） |
 | `QQ_ORPHAN_MS` | 90000 | 孤儿判定阈值（受理后无下文超此时长记孤儿；合法 5s 至 60min，非法回退默认） |
 | `QQ_WATCHDOG_INTERVAL_MS` | 300000 | 插件引导器巡检间隔（5min；计划任务侧由 service install 注册，默认 10min） |
 | `QQ_PERM_DEFER_MS` | 500 | 审批弹卡延迟判定窗（0 至 10s）：窗口内 ask 已被其他端处置则不推 QQ 卡，与桌面静默放行对齐 |
@@ -290,7 +290,7 @@ openqq service install|uninstall|status   # 自启注册：win32=schtasks / linu
 | QQ 无响应 | 统一日志 `~/.openqq/openqq.log`（bot 输出与看门狗审计同文件，滚动 20MB×4 代、总预算 100MB） |
 | 进程疑似僵死 | `openqq watchdog --once` —— 一次判定并自愈（先杀残留再拉起） |
 | ECONNREFUSED | 桌面服务端口漂移——重启 bot 会自动发现新端口（`~/.openqq/last-discovered.json` 留痕） |
-| 桌面弹窗卡住任务 | 后台等待会发带任务的停滞通告（含最近动作与无进展时长）；`/cancel` 可终止 |
+| 桌面弹窗卡住任务 | 后台等待会发带任务的停滞通告（含最近动作与无进展时长）；`/stop` 可终止 |
 | 日志见「已有实例待命」 | 单实例锁生效中——另一实例持锁（60s 自检会在锁异动时收敛双活，正常无需处理） |
 
 ## 平台注意事项

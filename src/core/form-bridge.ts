@@ -1,4 +1,4 @@
-﻿// @input:  ../opencode/client (FormInfo/FormField/FormOption), ../qq/types (MessageContext), ./form-journal
+// @input:  ../opencode/client (FormInfo/FormField/FormOption), ../qq/types (MessageContext), ./form-journal
 // @output: renderFormPrompt, parseFormAnswer, createFormBridge, FORM_PROMPT_TTL_MS
 // @pos:    core - 表单桥接：QQ 同步、作答回传、跨重启恢复与服务端对账。
 //
@@ -282,7 +282,7 @@ export interface FormBridge {
   restore: () => string[]
   /** 查询指定会话；列表失败 fail-closed 保留本地，成功才清理或续交。 */
   reconcile: (sessionID: string) => Promise<boolean>
-  /** 等待所有已跟踪 reply/cancel/通知完成；超时返回 false。 */
+  /** 等待所有已跟踪 reply/stop/通知完成；超时返回 false。 */
   drainInteractions: (timeoutMs?: number) => Promise<boolean>
   /** 停止接受新交互并清 TTL 定时器；在途 Promise 仍可由 drainInteractions 等待。 */
   stopAccepting: () => void

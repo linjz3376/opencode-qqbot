@@ -4,7 +4,7 @@
 //
 // 背景（0.3.26 实证）：忙时 steer 先收「已并入当前任务」，旧回合 SupersededError 又收
 // 「被打断未产出请重发」——两条矛盾提示诱导用户重发，造成重复回合与 token 消耗。
-// 口径：bot 自己发起的 steer（含 /amend）→ 接管提示已由 ACK 覆盖，SupersededError 不再发；
+// 口径：bot 自己发起的 steer（含 /bot-amend）→ 接管提示已由 ACK 覆盖，SupersededError 不再发；
 // 外部接管（桌面端/他端直注）→ 保留「未产出可重发」提示。
 
 export const OWN_STEER_NOTICE =

@@ -122,11 +122,11 @@ export function isMirrorDigestText(text: string | null | undefined): boolean {
 }
 
 export function commandNeedsMirrorAnchorGate(content: string): boolean {
-  const match = content.trim().match(/^\/(queue|amend|goal|btw)\b([\s\S]*)$/i)
+  const match = content.trim().match(/^\/(bot-queue|bot-amend|goal|btw)\b([\s\S]*)$/i)
   if (!match) return false
   const args = (match[2] ?? "").trim()
   if (!args) return false
-  if (match[1]?.toLowerCase() === "queue" && /^(?:all(?:\s+\d+)?|clear|drop\s+\d+|\d+)$/i.test(args)) {
+  if (match[1]?.toLowerCase() === "bot-queue" && /^(?:all(?:\s+\d+)?|clear|drop\s+\d+|\d+)$/i.test(args)) {
     return false
   }
   return true
@@ -154,7 +154,7 @@ export function decideMirrorAnchorGate(input: {
 }
 
 // E 闲置回收纯函数（导出供测试，2026-10-29）：返回应回收的闲置会话 id——
-// 超过 idleMs 无活动且未被观察（/status watch on）显式盯住的会话。
+// 超过 idleMs 无活动且未被观察（/bot-status watch on）显式盯住的会话。
 export function evictableIdleSessions(
   lastActivity: ReadonlyMap<string, number>,
   watched: ReadonlySet<string>,
@@ -187,7 +187,7 @@ export function stallNudgeText(
         ? "已停滞（回合尚未终结，可能被桌面端审批/选择弹窗阻塞）"
         : "已终结但未回传（异常）"
   const action = s.lastAction ? `｜最近动作：${s.lastAction}` : ""
-  return `⚠️ 后台任务执行超过 ${minsExec} 分钟｜状态：${status}｜已 ${s.idleMin} 分钟无进展${action}\n桌面端确实空闲请忽略本提醒；或回复 /cancel 中止该回合后重发。`
+  return `⚠️ 后台任务执行超过 ${minsExec} 分钟｜状态：${status}｜已 ${s.idleMin} 分钟无进展${action}\n桌面端确实空闲请忽略本提醒；或回复 /stop 中止该回合后重发。`
 }
 
 // H2 停滞提醒决策（导出供测试，2026-10-30）：bgWait 零进展时提醒用户处置桌面弹窗。
@@ -237,7 +237,7 @@ export function heartbeatDecision(lastHeartbeatAt: number, now: number, interval
 /** 心跳文案：进行中 + 已运行 + 最近动作 + 内联停滞自检（idle≥30min 明示疑似停滞）。纯函数供测试。 */
 export function heartbeatText(execMin: number, idleMin: number, lastAction?: string): string {
   const action = lastAction ? `，刚才在处理【${lastAction}】` : ""
-  const stale = idleMin >= 30 ? `。⚠️ 注意：已 ${idleMin} 分钟没有任何动静，疑似卡住——可发 /cancel 中止后重发` : ""
+  const stale = idleMin >= 30 ? `。⚠️ 注意：已 ${idleMin} 分钟没有任何动静，疑似卡住——可发 /stop 中止后重发` : ""
   return `⏳ 你的任务还在后台执行：已用时 ${execMin} 分钟${action}${stale}。完成后我会自动把结果发给你。`
 }
 
@@ -322,7 +322,7 @@ export function resumeDecision(resumeCount: number, max: number): "resume" | "gi
   return max > 0 && resumeCount < max ? "resume" : "giveup"
 }
 
-// ===== /amend（steer 降级版，2026-11-22 owner 裁定参考 Hermes update_prompt）=====
+// ===== /bot-amend（steer 降级版，2026-11-22 owner 裁定参考 Hermes update_prompt）=====
 
 // 2026-11-23 拆分切片：本域纯决策函数收敛于 core/turn-correction.ts（bridge 再导出，
 // 测试导入路径兼容）。下方仅保留域注释。
@@ -484,7 +484,7 @@ export function createBridge(
   // 自 steer 的接管提示已由 ACK 覆盖，不再发第二条矛盾提示。
   const steerMarks = new SteerMarks()
   const laneOf = (userId: string, sessionId: string | null | undefined): string => laneKeyOf(userId, sessionId)
-  /** 该用户是否有任一 lane 在忙（/status 展示用） */
+  /** 该用户是否有任一 lane 在忙（/bot-status 展示用） */
   const anyLaneBusy = (userId: string): boolean => {
     for (const k of busyUsers) if (userIdOfLane(k) === userId) return true
     return false
@@ -523,7 +523,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   const lastCtx = new Map<string, MessageContext>()    // userId -> 最近消息 ctx（推送通道选择依据）
   const bgWaits = new Map<string, { cancel: () => void }>() // 会话 -> 后台等待
   const callCache = new Map<string, string>()              // callID -> 命令摘要（⚠️ 上下文用）
-  // Q2：会话工具统计（/progress 手动查询用，本地事件源，零模型成本）
+  // Q2：会话工具统计（/bot-progress 手动查询用，本地事件源，零模型成本）
   const turnStats = new Map<string, { tools: number; failed: number; lastTool: string; lastAt: number }>()
 
   // E（2026-10-29 同步升级，参考 dsh session/idle-evictor）：闲置会话回收——
@@ -571,7 +571,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
 
   function onSessionEvent(sessionID: string, ev: V2Event): void {
     sessionLastActivity.set(sessionID, Date.now())
-    // Q2：本地工具统计（/progress 查询数据源，动作类才计——文件类不算进度）
+    // Q2：本地工具统计（/bot-progress 查询数据源，动作类才计——文件类不算进度）
     const d = (ev.data ?? {}) as Record<string, any>
     if (ev.type === "session.tool.called" || ev.type === "session.tool.success") {
       const cmd = typeof d.input === "string" ? d.input : d.input?.command
@@ -608,7 +608,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
 
   // H2（2026-10-30，昨晚卡死事故复盘）：桌面审批/选择弹窗对 bot 无通道（V2 无
   // question API，C 项已证伪）——共享会话会被"桌面弹窗挂起"传导性卡死，且静默。
-  // bgWait 期间检测"零进展停滞"，主动提醒用户：去桌面端处理弹窗，或用 /cancel 终止。
+  // bgWait 期间检测"零进展停滞"，主动提醒用户：去桌面端处理弹窗，或用 /stop 终止。
   const STALL_FIRST_NUDGE_MS = 30 * 60 * 1000
   const STALL_NUDGE_INTERVAL_MS = 30 * 60 * 1000
   const STALL_NUDGE_MAX = 3
@@ -730,7 +730,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         return
       }
       if (kind === "giveup") {
-        await safeDeliver(ctx, "⚠️ 后台任务 24 小时仍未完成，停止自动跟进；结果可随时用 /history 查询")
+        await safeDeliver(ctx, "⚠️ 后台任务 24 小时仍未完成，停止自动跟进；结果可随时用 /bot-history 查询")
         return
       }
       // SSE 完成事件后给最终消息落库留 2 秒余量，避免读到半截
@@ -744,7 +744,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           ctx,
           text
             ? `📤 后台任务完成，结果如下：\n\n${text}`
-            : "📤 后台任务完成（无文本产出），详情可用 /history 查看",
+            : "📤 后台任务完成（无文本产出），详情可用 /bot-history 查看",
         ).catch((error) => console.error("[bridge] 后台完成结果投递失败（账已结清）:", error))
         console.log(`[bridge] 会话 ${sessionId} 后台等待已交付`)
       } catch (error) {
@@ -916,7 +916,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           unreachableAlerted = true
           void safeDeliver(
             ctx,
-            "⚠️ OpenCode 服务连续不可达：后台任务状态未知（可能仍在执行）。服务恢复后自动继续跟踪；也可用 /history 查看会话进展。",
+            "⚠️ OpenCode 服务连续不可达：后台任务状态未知（可能仍在执行）。服务恢复后自动继续跟踪；也可用 /bot-history 查看会话进展。",
           ).catch(() => {})
         }
       }
@@ -942,7 +942,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       saveWatchedMap(activeWatches, storageAppId ? roleFile("watch.json") : undefined) // R2-P1-3：落盘，重启恢复
       return [
         `👁 已开启观察：${sessionID}`,
-        "该会话的工具调用/执行完成会实时推送摘要，/status watch off 停止。",
+        "该会话的工具调用/执行完成会实时推送摘要，/bot-status watch off 停止。",
         "（≥2 秒节流合并；QQ 主动消息有日配额，被动窗口内不受限）",
       ].join("\n")
     },
@@ -1398,7 +1398,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     })
   }
 
-  // Q1：队列命令实现（2026-11-05：/queue 默认 join 台账，不再只看内存）
+  // Q1：队列命令实现（2026-11-05：/bot-queue 默认 join 台账，不再只看内存）
   const queueApi = {
     list: (userId: string): string => formatQueueReply(queueViewFor(userId), { limit: QUEUE_MAX }),
     listAll: (userId: string, page = 1): string =>
@@ -1423,7 +1423,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     },
   }
 
-  // DEF-qqbot-20261105-P1 防线 B（2026-11-07）：/cancel 彻底复位。abort 只杀
+  // DEF-qqbot-20261105-P1 防线 B（2026-11-07）：/stop 彻底复位。abort 只杀
   // opencode 侧回合；bot 侧悬挂的前台等待与残留台账账仍冻结 drain（11-06
   // 复现：cancel 后队列死锁 12 分钟直至重启）。此处统一：清队列 + abort +
   // 杀后台等待 + 结清该用户全部在途账 + 立即 drain 拉起。
@@ -1455,7 +1455,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     return { cleared, title: session?.title }
   }
 
-  // 台账诊断命令实现（/ledger /ledger check /ledger settle）
+  // 台账诊断命令实现（/bot-ledger /bot-ledger check /bot-ledger settle）
   const ledgerApi: LedgerApi = {
     view: async (userId: string, args: string): Promise<string> => {
       const view = queueViewFor(userId)
@@ -1478,7 +1478,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       if (sub && sub !== "all") {
         const pool = [...view.inflightEntries, ...view.settledRecent]
         const hit = pool.find((e) => e.msgId === sub || e.msgId.endsWith(sub) || shortId(e.msgId) === sub)
-        if (!hit) return `台账里没有匹配「${sub}」的条目（发 /ledger 查看尾号）`
+        if (!hit) return `台账里没有匹配「${sub}」的条目（发 /bot-ledger 查看尾号）`
         return formatLedgerReply(view, { detail: hit })
       }
       return formatLedgerReply(view)
@@ -1495,7 +1495,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         const label = `${shortId(e.msgId)}「${previewText(e.text, 20)}」`
         if (!e.sessionId) {
           lost++
-          lines.push(` · ${label} → lost（从未进入会话；可 /ledger settle ${shortId(e.msgId)} confirm 结清）`)
+          lines.push(` · ${label} → lost（从未进入会话；可 /bot-ledger settle ${shortId(e.msgId)} confirm 结清）`)
           continue
         }
         try {
@@ -1518,7 +1518,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       }
       if (view.inflightEntries.length > 20) lines.push(` …其余 ${view.inflightEntries.length - 20} 条未展开`)
       lines.push(`汇总：answered ${answered} · running ${running} · lost ${lost}${failed ? ` · 失败 ${failed}` : ""}`)
-      lines.push("修复：/ledger settle <尾号> confirm 人工结清；重启对账会自动补投/重挂")
+      lines.push("修复：/bot-ledger settle <尾号> confirm 人工结清；重启对账会自动补投/重挂")
       console.log(
         `[journal] check user=${userId.slice(0, 8)}… inflight=${view.inflightEntries.length} answered=${answered} running=${running} lost=${lost} failed=${failed}`,
       )
@@ -1540,7 +1540,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       const hit = hits[0]
       if (!hit) return `台账在途里没有匹配「${key}」的条目`
       if (!confirm) {
-        return `将结清：${shortId(hit.msgId)}「${previewText(hit.text, 30)}」\n确认请发 /ledger settle ${key} confirm`
+        return `将结清：${shortId(hit.msgId)}「${previewText(hit.text, 30)}」\n确认请发 /bot-ledger settle ${key} confirm`
       }
       const ok = inflight.settle(hit.msgId, undefined, "manual")
       const job = msgQueue.listUser(userId).find((j) => j.ctx.msgId === hit.msgId)
@@ -1576,7 +1576,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           console.log(`[queue] orphan-scan user=${uid.slice(0, 8)}… count=${view.counts.orphan}`)
           void safeDeliver(
             ctxForUser(uid),
-            `⚠️ 台账发现 ${view.counts.orphan} 条孤儿消息（受理后未入队/未派发）。发 /queue 查看；/ledger settle <尾号> confirm 可人工结清。`,
+            `⚠️ 台账发现 ${view.counts.orphan} 条孤儿消息（受理后未入队/未派发）。发 /bot-queue 查看；/bot-ledger settle <尾号> confirm 可人工结清。`,
           ).catch(() => {})
         }
       } catch (error) {
@@ -1736,7 +1736,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   }
 
   /**
-   * /amend：steer 降级版「并入当前任务」（owner 2026-11-22 裁定，参考 Hermes update_prompt:y/n）。
+   * /bot-amend：steer 降级版「并入当前任务」（owner 2026-11-22 裁定，参考 Hermes update_prompt:y/n）。
    * 引擎无在途注入能力（openapi 139 端点实证），落地形态=打断并以「原 prompt+补充」同会话续跑
    * （模型读历史接着做，与死回合自动续作同语义）。abort 顺序复用 stopAll 证毕的
    * cancel→abort 链：先杀后台监督再 abort，杜绝「判死→自动续作」race 双跑。
@@ -1744,13 +1744,13 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   async function amendCurrentTurn(userId: string, amendment: string): Promise<string> {
     const add = amendment.trim()
     if (!add) {
-      return "用法：/amend <补充指令>——打断当前任务，把你的补充并入原指令一起续跑（模型从历史接着做）"
+      return "用法：/bot-amend <补充指令>——打断当前任务，把你的补充并入原指令一起续跑（模型从历史接着做）"
     }
     const session = sessions.getSession(userId)
     // 活动 lane=该用户名下仍 busy 的 lane（stopAll 同款口径，不依赖队列条目存在）
     const activeLane = [...busyUsers].find((k) => userIdOfLane(k) === userId)
     if (!session || !activeLane) return "当前没有进行中的任务，直接发消息即可"
-    // —— /amend v3：真 steer（2026-11-23 对齐官方 TUI「忙时 Enter steers」语义）——
+    // —— /bot-amend v3：真 steer（2026-11-23 对齐官方 TUI「忙时 Enter steers」语义）——
     // 订正：steer 不在独立端点上，藏在 prompt body 的 delivery 枚举（Session.Inbox
     // .Delivery=steer|queue）——此前「引擎无 steer」结论系关键词检索漏判（教训同
     // form 命名空间事件，已入技能纪律）。steer=补充直达在途回合：无 abort、无 token
@@ -1771,7 +1771,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     // 或 dispatched——只要 state=inflight 且有 promptId 即本回合；取最新一条）
     const entry = selectAmendEntry(inflight.pending(), userId, session.sessionId)
     if (!entry) {
-      return "找不到可并入的原任务（可能由桌面端发起或已被结清）；请用 /cancel 后重发完整指令"
+      return "找不到可并入的原任务（可能由桌面端发起或已被结清）；请用 /stop 后重发完整指令"
     }
     // 1) 先杀后台监督（bgWait cancel=监督循环退出，resumeDead 不可能再触发）
     bgWaits.get(session.sessionId)?.cancel()
@@ -1781,7 +1781,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     } catch {
       /* 同 stopAll：abort 失败不阻断复位 */
     }
-    // 3) 结清被并入回合的账（cancelled=用户主动中止语义，与 /cancel 同口径）
+    // 3) 结清被并入回合的账（cancelled=用户主动中止语义，与 /stop 同口径）
     inflight.settle(entry.msgId, entry.attemptId, "cancelled")
     // 3.5) 官方 /undo 语义对齐（snapshots 文档）：abort 后会话不再 running——尝试把
     // 死回合连同原 prompt 一起 revert 出上下文（files:true=死回合改过的文件一并恢复），
@@ -1817,14 +1817,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
    * /undo：对齐官方 TUI /undo（owner 2026-12-06 透传基准：stage 暂存模型，不再一次性 commit）——
    * stage 到最后一条 user 消息边界（files:true 恢复该回合改动的文件）后停手：
    * /redo（DELETE /revert）可取消暂存恢复原样；下一条 prompt 由引擎自动 commit（官方语义）。
-   * 回执带被撤 prompt（QQ 版「prompt 回盒」：用户改后可重发，或 /amend <补充> 带修改续跑）。
+   * 回执带被撤 prompt（QQ 版「prompt 回盒」：用户改后可重发，或 /bot-amend <补充> 带修改续跑）。
    * 运行中拒绝（官方语义：OpenCode rejects rollback while the session is running）。
    */
   async function undoLastTurn(userId: string): Promise<string> {
     const session = sessions.getSession(userId)
     if (!session) return "没有绑定的会话，无事可撤销"
     if ([...busyUsers].some((k) => userIdOfLane(k) === userId)) {
-      return "当前有任务在跑——官方语义运行中不可回滚；请先等它完成，或 /cancel 后再 /undo"
+      return "当前有任务在跑——官方语义运行中不可回滚；请先等它完成，或 /stop 后再 /undo"
     }
     let msgs: Awaited<ReturnType<typeof client.session.messages>>["data"] = []
     try {
@@ -1848,12 +1848,12 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       return `撤销失败：${toErrorMessage(error)}（引擎拒绝或快照缺失；会话内容未改动）`
     }
     console.log(`[bridge] undo 已暂存回滚 user=${userId.slice(0, 8)}… session=${shortId(session.sessionId)} boundary=${shortId(boundary)}`)
-    const box = removedText ? `被撤回的指令：「${removedText.length > 80 ? `${removedText.slice(0, 80)}…` : removedText}」\n改好后重新发送即可，或 /amend <修改点> 带修改重跑。` : "改好后重新发送即可。"
+    const box = removedText ? `被撤回的指令：「${removedText.length > 80 ? `${removedText.slice(0, 80)}…` : removedText}」\n改好后重新发送即可，或 /bot-amend <修改点> 带修改重跑。` : "改好后重新发送即可。"
     return `↩️ 已撤销上一回合（该回合改动的文件已一并恢复，当前为暂存态）。\n${box}\n反悔发 /redo 恢复原样；直接发新消息即生效（引擎自动提交）。`
   }
 
   /**
-   * 显性入队（/queue <文本>，owner 2026-11-23）：steer 默认模式下把文本显式排进
+   * 显性入队（/bot-queue <文本>，owner 2026-11-23）：steer 默认模式下把文本显式排进
    * FIFO（而非并入当前任务）。合成 ctx（msgId 空=主动通道投递，同恢复重派先例），
    * 走既有 msgQueue/drain 全链（单飞/台账/去重全继承）；当前空闲则入队即执行。
    */
@@ -1864,7 +1864,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     const lane = laneKeyOf(ctx.userId, sid)
     const actx: MessageContext = { ...ctx, msgId: "", content: text }
     const queued = msgQueue.push(lane, ctx.userId, sid, actx)
-    if (!queued) return "队列已满，请等当前任务完成或 /queue clear 后重试"
+    if (!queued) return "队列已满，请等当前任务完成或 /bot-queue clear 后重试"
     console.log(`[queue] 显性入队 user=${ctx.userId.slice(0, 8)}… qid=${queued.job.id} ahead=${queued.ahead}`)
     void drainQueue(ctx.userId, sid)
     if (queued.ahead === 0 && !busyUsers.has(lane)) {
@@ -2059,8 +2059,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       // 记录最近消息上下文：观察/过程推送的通道选择（被动优先）
       lastCtx.set(ctx.userId, ctx)
 
-      // 首条消息问候：跳过命令消息——/help 与问候语同源（buildHelpText），
-      // 不跳过会双发相同内容（2026-11-02 用户实证：首次 /help 回复两次）。
+      // 首条消息问候：跳过命令消息——/bot-help 与问候语同源（buildHelpText），
+      // 不跳过会双发相同内容（2026-11-02 用户实证：首次 /bot-help 回复两次）。
       if (!greeted.has(ctx.userId) && !isCommand(content)) {
         greeted.add(ctx.userId)
         saveGreetedSet(greeted, storageAppId ? roleFile("greeted.json") : undefined)
@@ -2078,7 +2078,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       }
 
       // L 项：表单作答消费（选择弹窗 A/B/C/D）。命令一律放行——表单挂起期间
-      // /queue /cancel 等管理命令不得被表单吞掉（DEF-qqbot-20261106-P3：表单
+      // /bot-queue /stop 等管理命令不得被表单吞掉（DEF-qqbot-20261106-P3：表单
       // pending 曾把全部命令当答案消费，统一回「没看懂」且会话失能数分钟）。
       // 文字"允许"与表单答案的歧义：parsePermissionDecision 先行且要求存在
       // 待审权限才会消费；表单槽只消费非命令输入，互不串线。
@@ -2087,7 +2087,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         return
       }
 
-      // 2026-11-10 夜间 UAT 实证修复（135 实测「😀/status」落入聊天分支）：命令门判定
+      // 2026-11-10 夜间 UAT 实证修复（135 实测「😀/bot-status」落入聊天分支）：命令门判定
       // 前先经表情规范化——faceType 实体 + emoji 字符都剥，剥后形似命令则以命令受理。
       const gateContent = normalizeForCommandGate(content)
       if (isCommand(gateContent)) {
@@ -2222,7 +2222,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         // 入队前已由 claimInflight 落账；drain 重入时回填 sessionId，不重复写账。
         await notifyUser(
           ctx,
-          `已排队 #${queued.job.id}（第 ${queued.ahead + 1} 位${queued.ahead > 0 ? `，前面还有 ${queued.ahead} 条` : ""}），当前任务结束后自动执行。\n发 /queue 查看队列，/cancel 可中止当前任务并清空队列；想立刻把新消息并进当前任务：/amend <补充>（打断并以原指令+补充续跑）。`,
+          `已排队 #${queued.job.id}（第 ${queued.ahead + 1} 位${queued.ahead > 0 ? `，前面还有 ${queued.ahead} 条` : ""}），当前任务结束后自动执行。\n发 /bot-queue 查看队列，/stop 可中止当前任务并清空队列；想立刻把新消息并进当前任务：/bot-amend <补充>（打断并以原指令+补充续跑）。`,
         )
         return
       }
@@ -2432,7 +2432,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             await safeDeliver(ctx, `📤 你发来新消息前，上一回合已完成，结果如下：\n\n${rescuedText}`).catch(() => {})
             inflight.settle(trackId, undefined, "answered")
           } else {
-            // ISSUE-4：自 steer（忙时 steer / /amend）接管时 ACK 已交代「新消息已接管」，
+            // ISSUE-4：自 steer（忙时 steer / /bot-amend）接管时 ACK 已交代「新消息已接管」，
             // 不再发第二条「未产出请重发」的矛盾提示；外部接管才保留重发建议。
             const notice = supersedeNoticeFor(steerMarks.consume(sessionId) ? "own-steer" : "external")
             console.log(`[bridge] 回合被同会话新输入接管（superseded）msg=${shortId(trackId)} sid=${shortId(sessionId)} notice=${notice ? "external" : "own-steer-silent"}`)
@@ -2445,7 +2445,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           // R 项：不销账——bgWait 完成投递时才销（完成前死亡由启动对账接管）。
           await safeDeliver(
             ctx,
-            "⏳ 回合超过前台时限，已转后台等待：任务继续执行，完成即回传结果（最长 24 小时）。期间可用 /history 查看进展。",
+            "⏳ 回合超过前台时限，已转后台等待：任务继续执行，完成即回传结果（最长 24 小时）。期间可用 /bot-history 查看进展。",
           )
           startBackgroundWait(sessionId, ctx, turnStart, trackId, promptId, turnStart, anchorDirectory)
         } else if (isSessionBusyError(error)) {
@@ -2454,7 +2454,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           console.error(`[bridge] 会话被占用（active prompt）sid=${shortId(sessionId)}: ${toErrorMessage(error)}`)
           await safeDeliver(
             ctx,
-            "⏳ 该会话正有回合在执行（可能是桌面端在跑，或上一轮尚未结束），本轮未重复发起。\n发 /cancel 可中止当前回合后重试。",
+            "⏳ 该会话正有回合在执行（可能是桌面端在跑，或上一轮尚未结束），本轮未重复发起。\n发 /stop 可中止当前回合后重试。",
           )
           inflight.settle(trackId, undefined, "error")
         } else {
@@ -2555,7 +2555,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           )
           await deliver(
             ctxForUser(uid),
-            `🔄 重启恢复：${restored} 条排队消息已恢复（发 /queue 查看；/queue clear 可清空）`,
+            `🔄 重启恢复：${restored} 条排队消息已恢复（发 /bot-queue 查看；/bot-queue clear 可清空）`,
           )
         }
       }
@@ -2577,7 +2577,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         const preview = first.text.length > 50 ? `${first.text.slice(0, 50)}…` : first.text
         await deliver(
           ctxForUser(uid),
-          `🔄 重启恢复：${list.length} 条排队消息因队列已满（上限 ${QUEUE_MAX} 条）未恢复（如「${preview}」）。等队列消化后再发，或 /queue clear 后重发`,
+          `🔄 重启恢复：${list.length} 条排队消息因队列已满（上限 ${QUEUE_MAX} 条）未恢复（如「${preview}」）。等队列消化后再发，或 /bot-queue clear 后重发`,
         )
       }
       for (const e of capacityRejected) {
@@ -2832,7 +2832,7 @@ export function formatMilestone(ev: V2Event, calls?: Map<string, string>): strin
       }
       // 2026-10-14 用户反馈：纯文件类工具（read/edit/write/grep…）推送裸路径没有
       // 意义——只保留动作类里程碑（input.command 的 shell 命令，或 input 即命令串）；
-      // 文件类静默，过程内容由摘要镜像 /history 承载。⚠️失败行不受影响（走 calls 缓存）。
+      // 文件类静默，过程内容由摘要镜像 /bot-history 承载。⚠️失败行不受影响（走 calls 缓存）。
       const cmd = typeof d.input === "string" ? d.input : d.input?.command
       if (!(typeof cmd === "string" && cmd.trim())) return null
       return `🔧 ${line}`
@@ -2856,7 +2856,7 @@ export function formatMilestone(ev: V2Event, calls?: Map<string, string>): strin
 
 // 里程碑投递目标（纯函数，供单测）：只认 /watch 显式订阅（activeWatches）。
 // 2026-10-14 拍板：推不推完全由用户显式控制；sessionSubs（自身回合/镜像等
-// 来源）不再隐式携带里程碑，避免"没开观察（/status watch on）却在收"的噪声。
+// 来源）不再隐式携带里程碑，避免"没开观察（/bot-status watch on）却在收"的噪声。
 export function milestoneTargets(
   activeWatches: ReadonlyMap<string, string>,
   sessionID: string,

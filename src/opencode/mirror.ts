@@ -1,4 +1,4 @@
-// @input:  ./client (SessionMessage), ./history (redactSecrets)
+// @input:  ./client (SessionMessage), ./bot-history (redactSecrets)
 // @output: buildDigest
 // @pos:    opencode层 - 摘要镜像（桌面轮次完成 → QQ 摘要卡）
 //
@@ -147,7 +147,7 @@ export function buildDigest(
   const clipLimit = answerClipLimit()
   if (clipLimit > 0) {
     lines.push(`🤖 ${clip(answer, clipLimit)}`)
-    if (answer.length > clipLimit) lines.push(`（答案共 ${answer.length} 字，回 /history 看更多）`)
+    if (answer.length > clipLimit) lines.push(`（答案共 ${answer.length} 字，回 /bot-history 看更多）`)
   } else {
     // 全文模式：保留原文换行/排版（clip 的空白折叠只用于截断模式）。
     // 标签必须走 labelBlock：正文以 ```/标题/列表等块级语法开头时独占一行，

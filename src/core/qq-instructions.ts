@@ -1,4 +1,4 @@
-// @input:  fs/path + ./storage (storageRoot) + ./send-requests (findQQBinding)
+// @input:  fs/path + ./storage (storageRoot) + ./bot-send-requests (findQQBinding)
 // @output: QQ_INSTRUCTION_KEY, QQ_INSTRUCTION_TEXT, listQQBindings, qqInstructionStateFile, syncQQInstructions
 // @pos:    core - QQ 会话系统级指令注入（owner 2026-11-24 批准）：治显性注入污染
 //

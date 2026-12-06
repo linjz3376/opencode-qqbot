@@ -4,7 +4,7 @@
 // @pos:    core - 队列/台账可观测性派生视图（纯函数：同一输入必得同一状态与文案）
 //
 // 背景（2026-11-05 队列测试1–20）：内存队列只回答"谁在等"，磁盘台账只回答"谁没答"，
-// 两者失联时用户从 /queue 只能看到"队列：空"。本模块把三源（队列/台账/运行态）
+// 两者失联时用户从 /bot-queue 只能看到"队列：空"。本模块把三源（队列/台账/运行态）
 // join 成 9 个对外状态，并给出可复算的回复文案。
 import type { InflightEntry, InflightStage, SettleReason } from "./inflight-journal.js"
 import { agoLabel, intentKeyOf, laneKeyOf, previewText, type QueuedJob } from "./message-queue.js"
@@ -39,7 +39,7 @@ export interface ViewEntry {
   /** 入队时刻（队列 job.enqueuedAt；未入队回落到 at） */
   enqueuedAt?: number
   stage: ViewStage
-  /** 票号（只增不复用；drop/ledger 的引用键） */
+  /** 票号（只增不复用；drop/bot-ledger 的引用键） */
   queueId?: number
   /** 排队位置（1-based，仅 queued 有；完成一条后其余前移） */
   position?: number
@@ -50,7 +50,7 @@ export interface ViewEntry {
   settleReason?: SettleReason
   updatedAt?: number
   lastError?: string
-  /** K2 内容指纹（design §3.5：/ledger 详情须含） */
+  /** K2 内容指纹（design §3.5：/bot-ledger 详情须含） */
   fingerprint?: string
 }
 
@@ -74,7 +74,7 @@ export interface QueueView {
   ghost: ViewEntry[]
   /** 最近拒绝/作废（settled 且 reason != answered） */
   rejected: ViewEntry[]
-  /** 最近已答（供 /ledger 展示） */
+  /** 最近已答（供 /bot-ledger 展示） */
   settledRecent: ViewEntry[]
   /** 全部在途（含上述分类，按受理时间升序） */
   inflightEntries: ViewEntry[]
@@ -286,7 +286,7 @@ export function deriveQueueView(input: DeriveQueueViewInput): QueueView {
       continue
     }
     // 孤儿门槛：只有「从未进过派发」（claimed/queued 级）的超龄空账才算孤儿——
-    // 当初 19 条孤儿正是这种；真卡死的已派发票由 /queue 可见 + 重启恢复兜底。
+    // 当初 19 条孤儿正是这种；真卡死的已派发票由 /bot-queue 可见 + 重启恢复兜底。
     if (now - entry.at > orphanMs) {
       orphan.push(toViewEntry(entry, "orphan"))
       continue
@@ -424,9 +424,9 @@ function clampReply(lines: string[], maxChars: number, hint: string): string {
   return out
 }
 
-/** 队列满拒绝回执（固定文案，design §3.4：指向 /queue）。 */
+/** 队列满拒绝回执（固定文案，design §3.4：指向 /bot-queue）。 */
 export function formatQueueFullReceipt(max: number): string {
-  return `排队已满（${max} 条），本条未入队；请稍候再试，发 /queue 查看队列或 /cancel 中止当前任务`
+  return `排队已满（${max} 条），本条未入队；请稍候再试，发 /bot-queue 查看队列或 /stop 中止当前任务`
 }
 
 /** design §3.4/§5：孤儿阈值可调（QQ_ORPHAN_MS），非法值回退默认 90s。纯函数便于单测。 */
@@ -437,7 +437,7 @@ export function resolveOrphanMs(envValue: string | undefined): number {
 }
 
 /**
- * /ledger 数字参数歧义消解（DEF-qqbot-20261110-8，2026-11-10 回归实证）：
+ * /bot-ledger 数字参数歧义消解（DEF-qqbot-20261110-8，2026-11-10 回归实证）：
  * 纯数字参数既是合法 msgId 尾号（design §3.5 详情查询）也是合法页码（后增功能）——
  * 旧实现数字一律当页码，尾号详情永不可达。口径：尾号唯一命中→详情；
  * 多条命中→歧义提示；零命中→按页码。
@@ -517,7 +517,7 @@ export function formatQueueReply(view: QueueView, opts: QueueReplyOptions = {}):
       )
     }
     const remain = view.counts.queued - (start + slice.length)
-    if (remain > 0) lines.push(`  …还有 ${remain} 条（/queue all ${page + 1}）`)
+    if (remain > 0) lines.push(`  …还有 ${remain} 条（/bot-queue all ${page + 1}）`)
   } else if (view.counts.inflight === 0 && view.counts.rejected === 0) {
     lines.push(`队列：空（0/${limit}）`)
   }
@@ -547,7 +547,7 @@ export function formatQueueReply(view: QueueView, opts: QueueReplyOptions = {}):
     for (const e of shown) {
       lines.push(`  · ${previewText(e.text, PREVIEW)} · ${agoLabel(e.at, view.now)} · msg ${shortId(e.msgId)}`)
     }
-    if (view.orphan.length > shown.length) lines.push(`  …还有 ${view.orphan.length - shown.length} 条（/queue all 或 /ledger orphan）`)
+    if (view.orphan.length > shown.length) lines.push(`  …还有 ${view.orphan.length - shown.length} 条（/bot-queue all 或 /bot-ledger orphan）`)
   }
 
   if (view.counts.ghost > 0) {
@@ -568,9 +568,9 @@ export function formatQueueReply(view: QueueView, opts: QueueReplyOptions = {}):
     if (w.startsWith("队列编号")) lines.push(`⚠️ ${w}`)
   }
 
-  lines.push("发 /queue all 看全部 · /ledger 看台账明细 · /queue clear 清空")
+  lines.push("发 /bot-queue all 看全部 · /bot-ledger 看台账明细 · /bot-queue clear 清空")
 
-  return clampReply(lines, opts.maxChars ?? QUEUE_REPLY_MAX_CHARS, "内容过长，发 /queue all 分页查看")
+  return clampReply(lines, opts.maxChars ?? QUEUE_REPLY_MAX_CHARS, "内容过长，发 /bot-queue all 分页查看")
 }
 
 export interface LedgerReplyOptions {
@@ -613,7 +613,7 @@ export function formatLedgerReply(view: QueueView, opts: LedgerReplyOptions = {}
         )
       })
       const remain = list.length - (start + slice.length)
-      if (remain > 0) lines.push(` …还有 ${remain} 条（/ledger ${page + 1}）`)
+      if (remain > 0) lines.push(` …还有 ${remain} 条（/bot-ledger ${page + 1}）`)
     }
   }
 
@@ -633,8 +633,8 @@ export function formatLedgerReply(view: QueueView, opts: LedgerReplyOptions = {}
     lines.push(`⚠️ ${view.warnings.join("；")}`)
   }
 
-  lines.push("发 /ledger check 对账会话历史 · /ledger settle <尾号> confirm 人工结清")
-  return clampReply(lines, opts.maxChars ?? QUEUE_REPLY_MAX_CHARS, "内容过长，发 /ledger <页码> 分页查看")
+  lines.push("发 /bot-ledger check 对账会话历史 · /bot-ledger settle <尾号> confirm 人工结清")
+  return clampReply(lines, opts.maxChars ?? QUEUE_REPLY_MAX_CHARS, "内容过长，发 /bot-ledger <页码> 分页查看")
 }
 
 function formatLedgerDetail(entry: ViewEntry, maxChars: number): string {
@@ -656,7 +656,7 @@ function formatLedgerDetail(entry: ViewEntry, maxChars: number): string {
   return clampReply(lines, maxChars, "详情过长")
 }
 
-/** /status 摘要行：五个数字回答"队列/台账是否健康"。 */
+/** /bot-status 摘要行：五个数字回答"队列/台账是否健康"。 */
 export function formatStatusLine(view: QueueView): string {
   return `队列/台账：排队 ${view.counts.queued} · 在途 ${view.counts.inflight} · 执行中 ${view.counts.running} · 孤儿 ${view.counts.orphan} · 最近拒绝 ${view.counts.rejected}`
 }

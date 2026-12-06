@@ -133,7 +133,7 @@ export default Plugin.define({
 
     // qq_send_file 工具注册（2026-11-23 owner 批准）：AI 出站发文件从「QQ_SEND_FILE 魔法标记」
     // 升级为一等工具——模型在工具清单读到 schema 与精确错误，不再猜标记/猜路径。
-    // 传输=文件队列（core/send-requests），bot 进程消费并回执；权威白名单校验在 bot 侧。
+    // 传输=文件队列（core/bot-send-requests），bot 进程消费并回执；权威白名单校验在 bot 侧。
     // 特性探测：旧引擎无 ctx.tool.transform 时静默降级（标记通道仍可用），不阻断宿主。
     const toolApi = (_ctx as unknown as {
       tool?: {

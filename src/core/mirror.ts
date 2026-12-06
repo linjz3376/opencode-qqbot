@@ -1,4 +1,4 @@
-﻿// @input:  ../opencode/{client, eventstream, mirror, sessions}, ../qq/types, ../commands, fs/path/os
+// @input:  ../opencode/{client, eventstream, mirror, sessions}, ../qq/types, ../commands, fs/path/os
 // @output: createMirror
 // @pos:    根层/core - 摘要镜像域（O7d 2026-10-15 自 bridge.ts 拆出：会话订阅、
 //          QQ 回合标记与延迟解锁、回合完成摘要投递、开关持久化）
@@ -332,10 +332,10 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
       }
       return enabled
         ? "✅ 摘要镜像已开启：桌面会话轮次完成后推送问答摘要"
-        : "🔇 摘要镜像已关闭（/status mirror on 重新开启）"
+        : "🔇 摘要镜像已关闭（/bot-status mirror on 重新开启）"
     },
     status() {
-      if (!mirrorState.enabled) return "📋 摘要镜像：关（/status mirror on 开启）"
+      if (!mirrorState.enabled) return "📋 摘要镜像：关（/bot-status mirror on 开启）"
       const desired = new Set(sessions.all().map((binding) => binding.sessionId))
       const actual = mirrorUnsubs.size
       const aligned = desired.size === actual && [...desired].every((sessionId) => mirrorUnsubs.has(sessionId))
