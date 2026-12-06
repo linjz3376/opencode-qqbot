@@ -174,10 +174,12 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `/queue` | 忙碌队列：查看 / `clear` 清空 / `drop <编号>` 定点删除 / `<文本>` 显性入队（忙碌时消息默认 steer 并入当前任务，`QQ_BUSY_DEFAULT=queue` 可改回自动排队） |
 | `/ledger` | 台账视图：快照 / `check` 对账会话历史 / `settle <尾号> confirm` 人工结清（孤儿与在途可追溯） |
 | `/send <路径>` | 把白名单目录内的文件/图片发到 QQ |
-| `/undo` | 对齐官方：撤销上一回合，并恢复文件（回执带被撤指令，可改后重发） |
+| `/undo` | 官方暂存模型：撤销上一回合并恢复文件（暂存态；`/redo` 可反悔，发新消息引擎自动提交；回执带被撤指令） |
 | `/amend <补充>` | 忙时插话并入当前任务（官方 steer 语义）；也可 `/queue <文本>` 显式排队 |
 | `/goal <目标>` | 官方目标模式（引擎内置，v2.2.1+）：会话自主推进直到达成/卡住；`/goal` 查状态，`pause`/`resume`/`clear` 控制 |
 | `/compact` `/redo` `/btw` | 官方引擎端点直通：压缩会话 / 恢复撤销 / 侧问（不写会话上下文） |
+
+> 更名与退役（v0.3.28 起）：`/cancel` 已退役 → 中止请用 `/stop`（TUI 无中止 slash，对齐 QQ 官方插件命名）；`/watch` `/mirror` 已退役 → 开关用 `/status watch|mirror on|off`。旧名照发仍会收到迁移提示，不静默失效。
 
 ## 环境变量（可选调优）
 
