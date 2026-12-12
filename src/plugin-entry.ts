@@ -13,7 +13,8 @@ import { homedir } from "os"
 import { appendFileSync, existsSync, renameSync, statSync } from "fs"
 import { fileURLToPath } from "url"
 import { botWatchdogPaths, superviseOnce, appendWatchdogLog } from "./core/watchdog.js"
-import { startBot, pluginEntryGone } from "./core/bot-control.js"
+import { startBot, pluginEntryGone, countInflight } from "./core/bot-control.js"
+import { readPackageVersion } from "./core/version-upgrade.js"
 import { runNotifyCli } from "./cli/notify.js"
 import { readDotEnvField } from "./core/bot-launcher.js"
 import { electSupervisor } from "./core/supervisor-election.js"
@@ -107,6 +108,8 @@ export default Plugin.define({
           // （Windows 盘符被 URL 当 scheme c:），patrol 拉起 100% 失败。与 watchdog-main 对齐直传 URL。
           spawn: () => startBot(import.meta.url, (line) => console.log(line)),
           log: (line) => console.log(line),
+          installedVersion: readPackageVersion(import.meta.url),
+          isIdle: () => countInflight() === 0,
           alert: (message) => {
             console.warn(message)
             void runNotifyCli(["--text", message, "--id", `supervisor-giveup-${Date.now()}`]).catch(() => {})

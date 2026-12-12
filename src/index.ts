@@ -19,6 +19,7 @@ import { startGateway } from "./qq/gateway.js"
 import { startBackgroundTokenRefresh, stopBackgroundTokenRefresh } from "./qq/api.js"
 import { createBridge, type Bridge } from "./bridge.js"
 import { waitInstanceLock, acquireInstanceLock, INSTANCE_LOCK_DISABLED_ENV, type InstanceLock } from "./core/instance-lock.js"
+import { readPackageVersion, writeRuntimeVersion } from "./core/version-upgrade.js"
 
 // O1（2026-10-15）：开机竞态退避等待——桌面服务未就绪时 20s 重试、15 分钟
 // 上限。今晨实证（09:04–09:31）：fail-fast 秒退 → 看门狗 10 分钟粒度空转 4 次；
@@ -165,6 +166,8 @@ async function main(): Promise<void> {
     }
   }
   touchHeartbeat()
+  const pkgVersion = readPackageVersion(import.meta.url)
+  if (pkgVersion) writeRuntimeVersion(pkgVersion)
   const heartbeatTimer = setInterval(touchHeartbeat, 60_000)
   heartbeatTimer.unref?.()
   // 事件循环漂移遥测（2026-11-09 心跳停滞事故）：预期每 30s 触发一次，

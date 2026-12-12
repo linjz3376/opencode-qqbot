@@ -12,6 +12,7 @@ import { dirname, join } from "path"
 import { homedir } from "os"
 import { enforceLogBudget, logLimitsFromEnv, rotateLogIfNeeded } from "./log-rotate.js"
 import { releaseLocksOfPid } from "./instance-lock.js"
+import { readRuntimeVersion, shouldUpgradeRestart } from "./version-upgrade.js"
 
 /** 心跳超过 5 分钟未刷新 = 事件循环僵死（与既有看门狗阈值一致） */
 export const HEARTBEAT_STALE_MS = 5 * 60_000
@@ -385,6 +386,14 @@ export interface SuperviseDeps {
    *（fake spawn 返回假 pid、锁不落盘，生产复核在测试环境必判死，旧用例语义不变）。
    */
   livenessCheck?: boolean
+  /**
+   * 磁盘已安装插件版本号（用于检测「新版已下载但旧进程未换班」）；缺省不启用版本升级检查。
+   */
+  installedVersion?: string | null
+  /** 运行版本记录文件路径（测试注入临时文件；缺省 ~/.openqq/runtime-version.json） */
+  runtimeVersionPath?: string
+  /** 空闲判据（版本升级平滑替换前检查，有在途回合则延后；缺省视为 true） */
+  isIdle?: () => boolean
 }
 
 export interface SuperviseResult {
@@ -518,6 +527,43 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
     }
 
     let action = decideSupervise(health, state, now, policy)
+    let isVersionUpgrade = false
+
+    // 版本升级自动平滑替换（2026-12-12）：磁盘版本严格高于运行版本（或旧进程无版本记录），
+    // 且当前在途空闲时，在常规 health-check 中优雅停旧拉新；有在途回合直接延后不打断。
+    if (
+      (!deps.request || deps.request === "health-check") &&
+      action.kind === "ok" &&
+      deps.installedVersion &&
+      health.lockPid !== null &&
+      health.pidAlive !== false
+    ) {
+      const running = readRuntimeVersion(deps.runtimeVersionPath)
+      const upgrade = shouldUpgradeRestart(deps.installedVersion, running, health.lockPid)
+      if (upgrade.needed) {
+        const windowStart = now - policy.windowMs
+        const recentRestarts = state.restartLog.filter((t) => t > windowStart).length
+        const last = state.restartLog[state.restartLog.length - 1] ?? null
+        if (recentRestarts >= policy.maxRestarts) {
+          return {
+            action: "give-up",
+            detail: `15 分钟内已重启 ${recentRestarts} 次（监督强度上限），版本升级替换暂缓`,
+            killedPid: null,
+            spawnedPid: null,
+          }
+        }
+        if (last !== null && now - last < policy.cooldownMs) {
+          return { action: "cooldown", detail: "冷却期跳过版本升级替换", killedPid: null, spawnedPid: null }
+        }
+        const idle = deps.isIdle ? deps.isIdle() : true
+        if (!idle) {
+          log(`[supervisor] ${upgrade.reason}：当前有在途回合，延后至下次空闲巡检`)
+          return { action: "ok", detail: "有新版待替换（在途忙碌，延后）", killedPid: null, spawnedPid: null }
+        }
+        isVersionUpgrade = true
+        action = { kind: "grace-kill-spawn", killPid: health.lockPid, reason: upgrade.reason }
+      }
+    }
 
     // 人工请求停止（design §3.9.1 生命周期入口）：停止是用户显式意图，必须可执行——
     // 不被重启强度/冷却拦截（give-up 场景恰恰需要能停下来）；bot 未运行/已死则只清锁不拉起。
@@ -589,8 +635,14 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
       // 复核前先给 bot 的心跳写入一个短暂到达窗口（300ms）：读健康度与动刀之间
       // 若有心跳落盘必须被看见；随后重读一次，转新鲜即改判 ok、放弃本轮，全程审计留痕。
       // 心跳「缺失」不豁免（语义同 decide：缺失视为未恢复，维持原判）。——
-      // 例外：manual-restart（人工意图即权威，不存在"误杀"）。——
-      if (deps.request !== "manual-restart" && deps.request !== "manual-stop") {
+      // 例外：manual-restart / manual-stop（人工意图即权威）；
+      // version-upgrade（目标进程本身健康，跳过心跳复核，改为复核在途仍空闲）。
+      if (isVersionUpgrade) {
+        if (deps.isIdle && !deps.isIdle()) {
+          log(`[supervisor] 版本升级替换杀前复核：在途已非空，放弃本轮替换 pid=${pid}`)
+          return { action: "ok", detail: "版本升级杀前复核：在途已非空，延后", killedPid: null, spawnedPid: null }
+        }
+      } else if (deps.request !== "manual-restart" && deps.request !== "manual-stop") {
         await sleep(300)
         const recheck = readBotHealth(deps.paths, Date.now())
         const recheckFresh =

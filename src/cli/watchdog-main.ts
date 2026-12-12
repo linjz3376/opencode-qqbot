@@ -11,7 +11,8 @@
 // 2026-11-09 重构：裸 healOnce 升级为 superviseOnce——优雅杀（TERM→宽限→KILL）、
 // 冷却（防互踢）、重启强度（超限 give-up 并告警，不当永动机）、监督者认领互斥。
 import { botWatchdogPaths, appendWatchdogLog, superviseOnce, readBotHealth, isBotDown } from "../core/watchdog.js"
-import { readAppId, startBot } from "../core/bot-control.js"
+import { readAppId, startBot, countInflight } from "../core/bot-control.js"
+import { readPackageVersion } from "../core/version-upgrade.js"
 import { electSupervisor } from "../core/supervisor-election.js"
 import { runNotifyCli } from "./notify.js"
 
@@ -54,6 +55,8 @@ async function tick(appId: string): Promise<void> {
     paths,
     spawn: () => startBot(import.meta.url, (line) => console.log(line)),
     log: (line) => console.log(line),
+    installedVersion: readPackageVersion(import.meta.url),
+    isIdle: () => countInflight() === 0,
     alert,
   })
   console.log(`[supervisor] ${result.action}：${result.detail}`)
