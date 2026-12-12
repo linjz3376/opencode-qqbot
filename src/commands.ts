@@ -532,7 +532,9 @@ async function getQQStatus(cmdCtx: CommandContext): Promise<string> {
 }
 
 async function listSessions(client: OpencodeClient): Promise<ListedSession[]> {
-  const result = await client.session.list()
+  // 默认隐藏已归档与子代理会话：服务端传 archived=false 避免归档刷新 updated 占满分页，
+  // 客户端再兜底过滤 time.archived 与 parentID（兼容未过滤的旧端/活跃子代理）。
+  const result = await client.session.list({ archived: false })
   const rawItems = extractArray(result)
   const items = rawItems.length > 0 ? rawItems : extractArray(extractProperty(result, "data"))
 
@@ -540,6 +542,14 @@ async function listSessions(client: OpencodeClient): Promise<ListedSession[]> {
     .map((item) => {
       const id = getString(item, "id")
       if (!id) {
+        return null
+      }
+      if (getString(item, "parentID")) {
+        return null
+      }
+      const time = extractProperty(item, "time")
+      const archivedAt = time && typeof time === "object" ? (time as Record<string, unknown>).archived : undefined
+      if (typeof archivedAt === "number" && archivedAt > 0) {
         return null
       }
       const location = extractProperty(item, "location")

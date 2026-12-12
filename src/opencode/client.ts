@@ -109,7 +109,7 @@ export interface OpencodeClient {
   rebase(url: string): void
   session: {
     create(body?: Record<string, unknown>): Promise<{ data?: { id: string; title?: string } }>
-    list(): Promise<{ data?: unknown[] }>
+    list(opts?: { archived?: boolean }): Promise<{ data?: unknown[] }>
     /** 会话详情（location.directory=项目归属；model/agent=会话级设置，切换回读/显示锚点用） */
     get(opts: { path: { id: string } }): Promise<{
       data?: {
@@ -434,8 +434,9 @@ export function createClient(baseUrl: string): OpencodeClient {
       async create(body = {}) {
         return json(await req("/session", { method: "POST", body: JSON.stringify(body) }))
       },
-      async list() {
-        return json(await req("/session"))
+      async list(opts) {
+        const suffix = opts?.archived !== undefined ? `?archived=${opts.archived}` : ""
+        return json(await req(`/session${suffix}`))
       },
       async get(opts) {
         return json(await req(`/session/${opts.path.id}`))
