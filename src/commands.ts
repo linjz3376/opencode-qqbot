@@ -59,8 +59,17 @@ export interface CommandContext {
   queue: QueueApi
   ledger: LedgerApi
   progress: ProgressApi
-  /** P1 防线 B：/stop 彻底复位（清队列+abort+杀后台等待+结清在途账+drain） */
-  stopAll: (userId: string) => Promise<{ cleared: number; title: string | undefined }>
+  /**
+   * /stop 彻底复位（清队列+abort+杀后台等待+结清在途账+drain）；被停的是 QQ 派发的
+   * 在途回合时一并撤销（官方 /undo 暂存语义）。
+   * 返回 stopUndo=撤销结果（null=没有可撤销的 QQ 派发在途回回合）；running=是否确有回合在运行。
+   */
+  stopAll: (userId: string) => Promise<{
+    cleared: number
+    title: string | undefined
+    stopUndo?: { ok: boolean; stillBusy: boolean; text: string } | null
+    running?: boolean
+  }>
   /** steer 降级版：/amend <补充> 打断当前任务并以「原 prompt+补充」续跑（2026-11-22，参考 Hermes update_prompt） */
   amend: (userId: string, amendment: string) => Promise<string>
   /** 对齐官方 /undo：回滚上一回合并恢复文件，回执带被撤 prompt（2026-11-23，opencode.ai/docs/snapshots 为准） */
@@ -239,13 +248,35 @@ async function handleSend(ctx: MessageContext, args: string, cmdCtx: CommandCont
 
 async function handleStop(ctx: MessageContext, cmdCtx: CommandContext): Promise<string> {
   const hadSession = !!cmdCtx.sessions.getSession(ctx.userId)
-  const { cleared, title } = await cmdCtx.stopAll(ctx.userId)
+  const { cleared, title, stopUndo, running } = await cmdCtx.stopAll(ctx.userId)
   const suffix = cleared > 0 ? `，队列中的 ${cleared} 条已清空` : ""
+  const queueNote = cleared > 0 ? `\n队列中的 ${cleared} 条已清空。` : ""
   if (!hadSession && !title) {
     return cleared > 0 ? `当前没有会话可停止${suffix}` : "当前还没有会话可停止"
   }
   const target = title?.trim() ? title : cmdCtx.sessions.getSession(ctx.userId)?.sessionId ?? ""
-  return `已发送停止请求：${target}${suffix}`
+  if (stopUndo?.ok) {
+    // 停止 + 撤销：官方 /undo 暂存语义——会话与该回合改动的文件回到任务发出前，
+    // 服务端与桌面端同步撤回；/redo 可恢复现场，发新消息即提交
+    const box = stopUndo.text
+      ? `被撤回的指令：「${stopUndo.text.length > 80 ? `${stopUndo.text.slice(0, 80)}…` : stopUndo.text}」\n改好后重新发送即可，或 /amend <修改点> 带修改重跑。`
+      : "改好后重新发送即可。"
+    return `⏹️ 已停止并撤销「${target}」上的任务：会话与该回合改动的文件已回到任务发出前（暂存态，桌面端同步撤回）。\n${box}\n想保留现场发 /redo 恢复；直接发新消息即生效（引擎自动提交）。${queueNote}`
+  }
+  if (stopUndo) {
+    return stopUndo.stillBusy
+      ? `任务已停止，但撤销未完成：会话随后仍在忙（可能是桌面端的新回合已开始），会话内容未回滚。稍后可发 /undo。${queueNote}`
+      : `任务已停止，但撤销失败（引擎拒绝或快照缺失），会话内容未回滚。稍后可发 /undo。${queueNote}`
+  }
+  if (running === false) {
+    // 没有 QQ 派发的在途回回合、引擎也无运行中的执行：只清了队列，未撤销任何回合
+    return cleared > 0
+      ? `当前没有正在执行的任务，队列中的 ${cleared} 条已清空。要撤销上一回合请发 /undo`
+      : "当前没有正在执行的任务。要撤销上一回合请发 /undo"
+  }
+  // 桌面端发起的回合：只停止，不替用户撤销别人的消息
+  const originNote = running === true ? "（该回合不是从 QQ 发起的，未撤销；要撤销请发 /undo）" : ""
+  return `已发送停止请求：${target}${suffix}${originNote}`
 }
 
 // Q1：/queue 查看与管理忙碌队列（2026-11-05：默认视图 join 台账，不再只看内存）
@@ -700,7 +731,7 @@ export function buildHelpText(): string {
   return [
     "可用命令：",
     "/new - 创建新会话",
-    "/stop - 中止当前生成并清空忙碌队列",
+    "/stop - 停止当前任务并撤销该回合（清空忙碌队列；/redo 可恢复现场）",
     "/status - 驾驶舱：服务器/会话/模型/Agent/观察/镜像/队列/日志；/status watch on|off 观察开关；/status mirror on|off 镜像开关",
     "/sessions - 列出历史会话并回复序号切换",
     "/help - 查看帮助",

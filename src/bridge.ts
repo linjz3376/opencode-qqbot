@@ -1428,36 +1428,58 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     },
   }
 
-  // DEF-qqbot-20261105-P1 防线 B（2026-11-07）：/stop 彻底复位。abort 只杀
-  // opencode 侧回合；bot 侧悬挂的前台等待与残留台账账仍冻结 drain（11-06
-  // 复现：cancel 后队列死锁 12 分钟直至重启）。此处统一：清队列 + abort +
-  // 杀后台等待 + 结清该用户全部在途账 + 立即 drain 拉起。
-  async function stopAllForUser(userId: string): Promise<{ cleared: number; title: string | undefined }> {
+  // /stop：停止 + 撤销（owner 2026-12-17：QQ 机器人停止时 OpenCode 服务端与桌面端同步撤回）。
+  // 清队列 → 中止绑定会话的在途回合 → 被停的是 QQ 派发且仍在途的回合时，对它暂存回滚
+  //（官方 /undo 语义：会话与文件回到该回合发出前；/redo 可恢复现场，发新消息即提交）。
+  // 桌面端发起的回合或空闲时只停止、不撤销。abort 之外还须复位 bot 侧悬挂的前台等待与
+  // 残留台账（11-06 复现：cancel 后队列死锁 12 分钟直至重启）。
+  async function stopAllForUser(userId: string): Promise<{
+    cleared: number
+    title: string | undefined
+    /** 是否确有回合在运行（QQ 派发的在途回回合，或引擎回报 interrupted） */
+    running: boolean
+    /** 撤销结果；null=没有可撤销的 QQ 派发在途回回合（只停止，不动会话内容） */
+    stopUndo: { ok: boolean; stillBusy: boolean; text: string } | null
+  }> {
     const cleared = queueApi.clear(userId)
     const session = sessions.getSession(userId)
+    let running = false
+    let stopUndo: { ok: boolean; stillBusy: boolean; text: string } | null = null
     if (session) {
-      bgWaits.get(session.sessionId)?.cancel()
-      try {
-        await client.session.abort({ path: { id: session.sessionId } })
-      } catch {
-        /* 悬挂回合可能已自行终结，abort 失败不阻断复位 */
+      const sid = session.sessionId
+      const { turns, interrupted } = await abortOwnedTurns(userId, sid, "stop")
+      running = turns.length > 0 || interrupted === true
+      let settled = 0
+      for (const e of inflight.pending()) {
+        if (e.userId !== userId) continue
+        inflight.settle(e.msgId, undefined, "cancelled")
+        settled++
       }
+      // 内存忙标志复位：清该用户全部 lane，并逐 lane 续排
+      for (const k of [...busyUsers]) if (userIdOfLane(k) === userId) busyUsers.delete(k)
+      for (const k of [...draining]) if (userIdOfLane(k) === userId) draining.delete(k)
+      if (settled > 0) console.log(`[bridge] stopAll 结清在途账 user=${userId.slice(0, 8)}… count=${settled}`)
+      // 撤销对象=该会话上最新一条 QQ 派发且已落 prompt 的在途回回合，边界取其 promptId
+      const target = turns.find((e) => e.promptId)
+      if (target?.promptId) {
+        const { outcome } = await revertTurn(userId, sid, target.promptId, "stop")
+        const stillBusy = !outcome.ok && outcome.stillBusy
+        console.log(
+          `[bridge] stop 撤销 user=${userId.slice(0, 8)}… session=${shortId(sid)} boundary=${shortId(target.promptId)} ok=${outcome.ok} stillBusy=${stillBusy} attempts=${outcome.attempts}`,
+        )
+        if (!outcome.ok && !stillBusy) {
+          // 非忙碌失败：清掉可能留下的半截暂存（409 路径未 stage，无需清）
+          try {
+            await client.session.revertDiscard({ path: { id: sid } })
+          } catch {
+            /* 无暂存可弃 */
+          }
+        }
+        stopUndo = { ok: outcome.ok, stillBusy, text: target.text }
+      }
+      for (const lk of msgQueue.laneKeysOf(userId)) void drainQueue(userId, sessionIdOfLane(lk))
     }
-    let settled = 0
-    for (const e of inflight.pending()) {
-      if (e.userId !== userId) continue
-      inflight.settle(e.msgId, undefined, "cancelled")
-      settled++
-    }
-    // 内存忙标志复位：悬挂的前台等待不退出时 busyUsers/draining 永久挡 drain
-    // （11-06 实证 cancel 后死锁 12 分钟）。复位后 opencode 会话串行约束仍在
-    // （服务端排队），bot 侧账幂等，不会出现重复投递。
-    // 会话隔离：清该用户全部 lane，并逐 lane 续排。
-    for (const k of [...busyUsers]) if (userIdOfLane(k) === userId) busyUsers.delete(k)
-    for (const k of [...draining]) if (userIdOfLane(k) === userId) draining.delete(k)
-    if (settled > 0) console.log(`[bridge] stopAll 结清在途账 user=${userId.slice(0, 8)}… count=${settled}`)
-    for (const lk of msgQueue.laneKeysOf(userId)) void drainQueue(userId, sessionIdOfLane(lk))
-    return { cleared, title: session?.title }
+    return { cleared, title: session?.title, running, stopUndo }
   }
 
   // 台账诊断命令实现（/ledger /ledger check /ledger settle）
@@ -1819,13 +1841,90 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   }
 
   /**
+   * 中止该用户在指定会话上由 QQ 派发、仍在途的回合（/stop 与运行中 /undo 共用）：
+   * 标记册先于中止（等待方收尾时不补发空回执）→ 杀后台等待 → 台账结清 cancelled →
+   * interrupt → 等待方自行收尾（轮询间隔 1s 内）→ 仍未退出才复位忙标志（等待方卡在
+   * 别处，典型：审批裁决——避免 lane 长期占忙挡住后续消息）。
+   * 只认已派发/运行中/后台等待的回合；排队中的条目不动。turns 按派发时间新→旧。
+   */
+  async function abortOwnedTurns(
+    userId: string,
+    sid: string,
+    by: "stop" | "undo",
+  ): Promise<{ turns: ReturnType<typeof inflight.pending>; interrupted: boolean | null }> {
+    const lane = laneOf(userId, sid)
+    const turns = inflight
+      .pending()
+      .filter(
+        (e) =>
+          e.userId === userId &&
+          e.sessionId === sid &&
+          (e.stage === "running" || e.stage === "dispatched" || e.stage === "background"),
+      )
+      .sort((a, b) => b.at - a.at)
+    abortMarks.mark(sid, turns.map((e) => e.msgId))
+    bgWaits.get(sid)?.cancel()
+    for (const e of turns) inflight.settle(e.msgId, e.attemptId, "cancelled")
+    let interrupted: boolean | null = null
+    try {
+      const r = (await client.session.abort({ path: { id: sid } })) as unknown as {
+        data?: { interrupted?: boolean }
+        interrupted?: boolean
+      } | null
+      interrupted = r?.data?.interrupted ?? r?.interrupted ?? null
+      console.log(`[bridge] 中止在途回合 by=${by} sid=${shortId(sid)} interrupted=${interrupted ?? "?"} owned=${turns.length}`)
+    } catch (error) {
+      // 回合可能恰好已自行结束：中止调用失败不阻断后续处置
+      console.log(`[bridge] 中止调用失败 by=${by}（回合可能已结束）: ${toErrorMessage(error)}`)
+    }
+    const graceUntil = Date.now() + 1500
+    while (Date.now() < graceUntil && (busyUsers.has(lane) || draining.has(lane))) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    busyUsers.delete(lane)
+    draining.delete(lane)
+    return { turns, interrupted }
+  }
+
+  /**
+   * 暂存回滚到指定消息边界（官方暂存模型：只 stage 不 commit——/redo 有恢复对象，
+   * 下条 prompt 引擎自动 commit）。撤销期间持有该 lane 不出队，完成后续排。
+   * 引擎回报会话仍忙时先中止再退避重试（编排见 core/undo-flow）。
+   */
+  async function revertTurn(
+    userId: string,
+    sid: string,
+    boundary: string,
+    by: "stop" | "undo",
+  ): Promise<{ outcome: StageRevertOutcome; queued: number }> {
+    const lane = laneOf(userId, sid)
+    undoHolds.add(lane)
+    try {
+      const outcome = await stageRevertWithAbort({
+        stage: async () => {
+          await client.session.revertStage({ path: { id: sid }, body: { messageID: boundary, files: true } })
+        },
+        onAbort: async () => {
+          await abortOwnedTurns(userId, sid, by)
+        },
+        log: (line) => console.log(line),
+      })
+      return { outcome, queued: msgQueue.size(lane) }
+    } finally {
+      // 先读队列长度再放行 drain：放行后下一条即被取走
+      const queued = msgQueue.size(lane)
+      undoHolds.delete(lane)
+      if (queued > 0 && !bgWaits.has(sid)) void drainQueue(userId, sid)
+    }
+  }
+
+  /**
    * /undo：对齐官方端撤销（owner 2026-12-06 透传基准：stage 暂存模型，不再一次性 commit）——
    * stage 到最后一条 user 消息边界（files:true 恢复该回合改动的文件）后停手：
    * /redo（DELETE /revert）可取消暂存恢复原样；下一条 prompt 由引擎自动 commit（官方语义）。
    * 回执带被撤 prompt（QQ 版「prompt 回盒」：用户改后可重发，或 /amend <补充> 带修改续跑）。
    * 运行中不再拒绝：引擎对运行中会话的 stage 返回 409 SessionBusyError，官方端撤销的
    * 语义是先中止再回滚——编排见 core/undo-flow（仅首次 409 中止、退避重试、有界失败）。
-   * 撤销期间持有该 lane 不出队：队列下一条一旦开始即占用会话并提交暂存。
    */
   async function undoLastTurn(userId: string): Promise<string> {
     const session = sessions.getSession(userId)
@@ -1841,56 +1940,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     if (!boundary) return "会话里没有可撤销的用户消息"
     const removed = msgs.find((m) => m.id === boundary)
     const removedText = messageTextOf(removed ?? {}).trim()
-    const lane = laneOf(userId, sid)
-    undoHolds.add(lane)
-    let outcome: StageRevertOutcome
-    let queued = 0
-    try {
-      // 官方暂存模型：只 stage 不 commit——/redo 有恢复对象，下条 prompt 引擎自动 commit
-      outcome = await stageRevertWithAbort({
-        stage: async () => {
-          await client.session.revertStage({ path: { id: sid }, body: { messageID: boundary, files: true } })
-        },
-        onAbort: async () => {
-          // 标记册先于中止：等待方随时可能收尾，先登记才能拦住空回执。
-          // 只认已派发/运行中/后台等待的回合；排队中的条目不动，留给撤销完成后续排。
-          const mine = inflight.pending().filter(
-            (e) =>
-              e.userId === userId &&
-              e.sessionId === sid &&
-              (e.stage === "running" || e.stage === "dispatched" || e.stage === "background"),
-          )
-          abortMarks.mark(sid, mine.map((e) => e.msgId))
-          bgWaits.get(sid)?.cancel()
-          for (const e of mine) inflight.settle(e.msgId, e.attemptId, "cancelled")
-          try {
-            const r = (await client.session.abort({ path: { id: sid } })) as unknown as {
-              data?: { interrupted?: boolean }
-              interrupted?: boolean
-            } | null
-            console.log(`[bridge] undo 中止在途回合 sid=${shortId(sid)} interrupted=${r?.data?.interrupted ?? r?.interrupted ?? "?"}`)
-          } catch (error) {
-            // 回合可能恰好已自行结束：中止调用失败不阻断重试
-            console.log(`[bridge] undo 中止调用失败（继续重试暂存）: ${toErrorMessage(error)}`)
-          }
-          // 等等待方自行收尾（轮询间隔 1s 内：消费标记、不投递、释放 lane）；
-          // 仍未退出=等待方卡在别处（典型：审批裁决）——与 /stop 同口径复位忙标志，
-          // 避免 lane 长期占忙挡住后续消息。
-          const graceUntil = Date.now() + 1500
-          while (Date.now() < graceUntil && (busyUsers.has(lane) || draining.has(lane))) {
-            await new Promise((resolve) => setTimeout(resolve, 50))
-          }
-          busyUsers.delete(lane)
-          draining.delete(lane)
-        },
-        log: (line) => console.log(line),
-      })
-    } finally {
-      // 先读队列长度再放行 drain：放行后下一条即被取走
-      queued = msgQueue.size(lane)
-      undoHolds.delete(lane)
-      if (queued > 0 && !bgWaits.has(sid)) void drainQueue(userId, sid)
-    }
+    const { outcome, queued } = await revertTurn(userId, sid, boundary, "undo")
     const box = removedText ? `被撤回的指令：「${removedText.length > 80 ? `${removedText.slice(0, 80)}…` : removedText}」\n改好后重新发送即可，或 /amend <修改点> 带修改重跑。` : "改好后重新发送即可。"
     // 排队中的下一条开始时即提交本次撤销（引擎语义：下一条 prompt 自动 commit）
     const queueNote = queued > 0 ? `\n队列中还有 ${queued} 条，下一条开始时撤销即生效（提交），届时不能再 /redo。` : ""

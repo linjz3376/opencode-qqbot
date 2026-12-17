@@ -163,7 +163,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | 指令 | 说明 |
 |---|---|
 | `/new` | 开新会话 |
-| `/stop` | 中止当前生成并清空忙碌队列 |
+| `/stop` | 停止当前任务并撤销该回合（会话与文件回到该回合发出前，清空忙碌队列；`/redo` 可恢复现场）。桌面端发起的回合或空闲时只停止、不撤销 |
 | `/status` | 驾驶舱：服务器/鉴权/会话/模型/Agent/观察/镜像/队列/日志；`watch` / `mirror` + `on`/`off` 为唯一开关入口 |
 | `/sessions` | 列出会话并可选择切换 |
 | `/history [N]` | 最近 N 轮历史（默认 3，上限 10；换行/代码块/表格完整保留） |

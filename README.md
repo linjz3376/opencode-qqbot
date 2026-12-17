@@ -167,7 +167,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | Command | What it does |
 |---|---|
 | `/new` | Start a new session |
-| `/stop` | Abort the current generation and clear the busy queue |
+| `/stop` | Stop the running task and revert that turn (conversation and files return to before it; clears the busy queue; `/redo` restores). Turns started from the desktop, or an idle session, are stopped without a revert |
 | `/status` | Cockpit: server / auth / session / model / agent / watch / mirror / queue / log; `watch` / `mirror` + `on`/`off` are the only switch entries |
 | `/sessions` | List sessions and switch by number |
 | `/history [N]` | Last N rounds (default 3, max 10; newlines / code blocks / tables preserved) |
