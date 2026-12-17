@@ -29,13 +29,15 @@ export function lastUserMessageId(msgs: Array<{ id?: string; type?: string }>): 
   return null
 }
 
-/** 从消息体提取可读文本（user 消息 content 可能为字符串或 text 块数组）。 */
-export function messageTextOf(m: { content?: unknown }): string {
+/** 从消息体提取可读文本：兼容两种形状——content 为字符串或 text 块数组（assistant 消息、
+ *  旧引擎 user 消息），或顶层 text 字符串（2.5.x user 消息：content 为空、正文在 text）。 */
+export function messageTextOf(m: { content?: unknown; text?: unknown }): string {
   const c = m.content
   if (typeof c === "string") return c
   if (Array.isArray(c)) {
     return c.map((p) => (typeof p === "object" && p !== null && "text" in p ? String((p as { text?: unknown }).text ?? "") : "")).join("")
   }
+  if (typeof m.text === "string") return m.text
   return ""
 }
 

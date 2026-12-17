@@ -714,7 +714,7 @@ export function buildHelpText(): string {
     "/goal <目标> - 官方目标模式（引擎内置 v2.2.1+）；/goal 查状态；pause/resume/clear 控制",
     "/compact /redo /btw - 官方引擎端点直通（压缩会话 / 恢复撤销 / 侧问不写入历史）",
     "/ledger - 台账快照（在途/孤儿/最近拒绝）；/ledger check 对账会话历史；/ledger settle <尾号> confirm 人工结清",
-    "/undo - 对齐官方：撤销上一回合，并恢复文件",
+    "/undo - 对齐官方：撤销上一回合并恢复文件（运行中先中止）",
     "/amend <补充> - 忙时插话并入当前任务（官方 steer 语义）",
     "",
     "已退役命令（仍受理，给迁移提示）：",

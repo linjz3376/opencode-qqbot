@@ -1,9 +1,10 @@
-// @input:  ws, ./api (getAccessToken, getGatewayUrl, acknowledgeInteraction), ./types (MessageContext, InteractionEvent)
-// @output: startGateway, MessageHandler
+// @input:  ws, ./api (getAccessToken, getGatewayUrl, acknowledgeInteraction), ./types (MessageContext, InteractionEvent), ../core/gateway-unhandled
+// @output: startGateway, handleDispatchEvent, MessageHandler
 // @pos:    qq层 - QQ Bot WebSocket Gateway 状态机 (心跳/重连/消息分发)
 import WebSocket from "ws"
 import { acknowledgeInteraction, clearTokenCache, getAccessToken, getGatewayUrl } from "./api.js"
 import { clearGatewayState, loadGatewayState, saveGatewayState, GATEWAY_STATE_FILE } from "../core/gateway-state.js"
+import { UnhandledEventLog } from "../core/gateway-unhandled.js"
 import type {
   C2CMessageEvent,
   GatewayHelloData,
@@ -58,6 +59,8 @@ quickCloses: number[]
   activeMsgIds: Set<string>
   /** 多角色：RESUME 状态文件（每角色隔离） */
   stateFile: string
+  /** 未处理分发事件的节流日志（同类型 10 分钟一条） */
+  unhandledLog: UnhandledEventLog
 }
 
 interface GatewayControl {
@@ -79,6 +82,7 @@ function createInitialState(stateFile: string): GatewayState {
     heartbeatAcked: true,
     activeMsgIds: new Set(),
     stateFile,
+    unhandledLog: new UnhandledEventLog(),
   }
   // 修复②：从磁盘恢复 session/seq——重启优先 RESUME（服务端只补断线窗口的
   // 事件），不再 IDENTIFY 从零重放 backlog。超龄/缺损/RESUME 被拒（op9）时
@@ -337,7 +341,8 @@ function sendResume(ws: WebSocket, accessToken: string, sessionId: string, seq: 
   ws.send(JSON.stringify(payload))
 }
 
-async function handleDispatchEvent(
+/** op=0 分发入口（导出供单测直接驱动）：按事件类型路由到就绪/消息/互动处理器。 */
+export async function handleDispatchEvent(
   payload: WSPayload,
   options: GatewayOptions,
   state: GatewayState,
@@ -451,8 +456,13 @@ async function handleDispatchEvent(
       return
     }
 
-    default:
+    default: {
+      // 未识别事件不静默丢弃（2026-12-17 复盘）：留一行类型+字段名日志，
+      // 事后能判别「平台没发」还是「我方丢弃」；字段值不入日志。
+      const line = state.unhandledLog.lineFor(payload.t, payload.s, payload.d)
+      if (line) console.log(line)
       return
+    }
   }
 }
 
