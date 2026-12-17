@@ -125,7 +125,7 @@ export interface OpencodeClient {
     abort(opts: { path: { id: string } }): Promise<unknown>
     /** 服务端命令直通（仅 GET /command 注册表内的名字，实测 2.4.4=init/review/goal/automation）：
      *  POST /session/{id}/command——与桌面端同一语义（goal 审查器/轮数上限在引擎侧）。
-     *  注意：TUI 斜杠动作 ≠ 服务端命令——compact/btw 有专用端点（见下），redo 在 QQ 侧已下线。 */
+     *  注意：TUI 斜杠动作 ≠ 服务端命令——compact/btw/redo 各有专用端点（见下）。 */
     command(opts: { path: { id: string }; body: { name: string; text: string } }): Promise<unknown>
     /** 压缩会话上下文（POST /session/{id}/compact，2.4.4 专用端点；body 可空，默认 steer） */
     compact(opts: { path: { id: string }; body?: { id?: string; delivery?: "steer" | "queue" } }): Promise<unknown>
@@ -134,7 +134,7 @@ export interface OpencodeClient {
     /**
      * 会话回滚（官方 /undo 语义，opencode.ai/docs/snapshots 为准）：
      * stage=在指定消息处立可逆边界（files=true 恢复边界后 assistant 改动的文件）；
-     * commit=提交暂存回滚；delete=取消暂存。会话运行中拒绝（须先 abort）。
+     * commit=提交暂存回滚；delete=取消暂存。会话运行中引擎拒绝（409 SessionBusyError，须先中止）。
      */
     revertStage(opts: { path: { id: string }; body: { messageID: string; files?: boolean } }): Promise<unknown>
     revertCommit(opts: { path: { id: string } }): Promise<unknown>

@@ -329,11 +329,10 @@ export function resumeDecision(resumeCount: number, max: number): "resume" | "gi
 // 2026-11-23 拆分切片：本域纯决策函数收敛于 core/turn-correction.ts（bridge 再导出，
 // 测试导入路径兼容）。下方仅保留域注释。
 
-// ===== 会话回滚（官方 /undo 对齐批，2026-11-23 owner 令「对上opencode桌面端，开工」）=====
-// 基准=opencode.ai/docs/snapshots：/undo=stage 边界→恢复文件→prompt 回盒，提交编辑后
-// prompt 时才 commit；/redo=取消暂存；会话运行中拒绝 revert。
-// 2026-12-06 owner 透传基准：QQ 侧回到官方暂存模型——/undo 只 stage，/redo 接
-// DELETE /revert 取消暂存，下条 prompt 引擎自动 commit（取代一次性 stage→commit）。
+// ===== 会话回滚（对齐官方 /undo，opencode.ai/docs/snapshots 为准）=====
+// /undo=stage 回滚边界→恢复该回合改动的文件→下一条 prompt 时 commit；/redo=DELETE
+// /revert 取消暂存。引擎对运行中的会话拒绝 stage（409 SessionBusyError）——QQ 侧
+// /undo 先中止在途回合再暂存（编排见 core/undo-flow）。
 
 /**
  * 流活性判定（纯函数供测试）。msgs=同一次后台探知的拉取结果；
@@ -1947,8 +1946,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
    * 引擎命令路由（2026-12-06 ISSUE 重修）：TUI 斜杠动作 ≠ 服务端命令——
    * /compact → POST /session/{id}/compact、/btw → POST /session/{id}/generate（专用端点）；
    * /goal 等仅放行 GET /command 注册表内名字（POST /session/{id}/command），注册表外
-   * 直接明确报错，不再发请求靠 404 兜底。/redo 已在命令面下线（QQ 侧 /undo 一次性
-   * stage→commit 无暂存窗，无恢复对象）。
+   * 直接明确报错，不再发请求靠 404 兜底。/redo → DELETE /session/{id}/revert
+   * （取消暂存回滚；有无暂存由引擎判定，bot 不预设结果）。
    */
   let commandRegistryCache: { at: number; names: string[] } | null = null
   async function listCommandRegistry(): Promise<string[]> {
