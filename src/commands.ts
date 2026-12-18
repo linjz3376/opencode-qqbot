@@ -684,6 +684,15 @@ async function getDefaultModel(client: OpencodeClient): Promise<{ providerID: st
 }
 
 export async function resolveEffectiveModel(cmdCtx: CommandContext, userId: string): Promise<EffectiveModel | null> {
+  // 2026-12-01（owner 需求：当前模型实时查引擎）：绑定台账是快照——模型可在桌面端/
+  // 引擎侧被切换而绑定不跟新（135 实证：/status 报 kimi、引擎实际 opencode-go/deepseek）。
+  // 先回读引擎会话级设置（model 缺失时回退 assistant 消息元数据）再读绑定；
+  // 引擎不可达 → 回落绑定快照 → 全局默认。
+  try {
+    await cmdCtx.sessions.refreshSettingsFromServer?.(userId)
+  } catch {
+    /* 回读失败回落快照 */
+  }
   const local = cmdCtx.sessions.getModel(userId)
   if (local.providerId && local.modelId) return { id: `${local.providerId}/${local.modelId}`, source: "session" }
   const def = await getDefaultModel(cmdCtx.client)

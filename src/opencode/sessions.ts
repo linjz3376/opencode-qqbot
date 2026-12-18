@@ -168,8 +168,11 @@ export class SessionManager {
   /** 切换后回读目标会话的会话级设置（model/agent）写回映射。
    *  v2.4.4 的 GET /session/{id} 不返回 model/agent 字段（ISSUE-2 实证）——字段缺失
    *  不当成「会话没有模型」：改从最近 assistant 消息的 model 元数据回填（桌面端显式
-   *  设置的模型在消息元数据可见）；仍无则保持清空，显示层回退全局默认。 */
-  private async refreshSettingsFromServer(userId: string): Promise<void> {
+   *  设置的模型在消息元数据可见）；仍无则保持清空，显示层回退全局默认。
+   *  2026-12-01 起公开：resolveEffectiveModel（/status、/models）也走本回读——
+   *  绑定快照会因桌面端切模型而陈旧（135 实证：/status 报 kimi、引擎实际
+   *  opencode-go/deepseek-v4.1-flash），当前模型必须以引擎为准。 */
+  async refreshSettingsFromServer(userId: string): Promise<void> {
     const s = this.sessions.get(userId)
     if (!s) return
     try {
