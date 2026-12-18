@@ -178,7 +178,9 @@ openqq watchdog --loop --interval-min 10      # 或注册自启：openqq service
 
 - 驱动链路=项目侧资产（exec135.ps1→uat-driver.ps1，随验收轮存 `tests/reports/<轮次>/tooling/`，仅放本轮实例脚本与驱动器快照）；
   **跨轮复用的操作规程/SOP=常驻文档层 `docs/playbooks/`**（入仓须 owner 当轮授权，见 §3.2）；
-  凭据 `%TEMP%\opencode\cred-135.xml` 只读使用、不得回显外带。
+  凭据 `~/.openqq/cred-135.xml`（DPAPI 加密，Export-Clixml；TEMP 镜像 `%TEMP%\opencode\cred-135.xml`
+  供旧 exec135u.ps1 引用）只读使用、不得回显外带；丢失时从 `pcqq-venv/pcqq/r135.py` 内置账密重新
+  Export-Clixml 再生成（提取 auth=("linjz","…") → PSCredential → Export-Clixml）。
 - **WinRM 红线**：对 135 的一切输入与 GUI 拉起必须经 /it 计划任务链——WinRM 直发落非交互
   会话，进程无窗、输入被静默吞掉。机理与唤窗规程见 AEE 文档 win-native 档案。
 - **发送前三件套**：经 135 向 bot 发任何测试消息前——①probe 确认 QQ 窗口 ②截图确认当前
