@@ -123,6 +123,16 @@ export function startSendRequestConsumer(opts: SendRequestConsumerOptions): () =
   const intervalMs = opts.intervalMs ?? 1500
   const log = opts.log ?? (() => {})
   const seen = new Map<string, SendFileResult>()
+  // 去重账保留窗（P3，2026-12-01）：与 result 文件 24h 保留同口径——超窗条目修剪，
+  // 同键重试将真实重发（文件重发语义合理）；防长 uptime 下 seen 账无上限增长。
+  const DEDUPE_RETENTION_MS = 24 * 60 * 60_000
+  let lastSeenPruneAt = Date.now()
+  function pruneSeen(): void {
+    const cutoff = Date.now() - DEDUPE_RETENTION_MS
+    for (const [key, r] of seen) {
+      if ((r.at ?? 0) <= cutoff) seen.delete(key)
+    }
+  }
   mkdirSync(dir, { recursive: true })
   // 启动重建去重账 + 清理 24h 前结果文件（先读后删，重启不重复发）
   for (const f of readdirSync(dir)) {
@@ -137,6 +147,7 @@ export function startSendRequestConsumer(opts: SendRequestConsumerOptions): () =
       // 单文件损坏忽略
     }
   }
+  pruneSeen()
   // 崩溃恢复（2026-11-30 原子认领配套）：上次消费中途进程死亡的 .processing 归队重试——
   // 已有 result 的由 seen 去重不重复发；无 result 的重走发送（认领语义下进程死亡即发送未完成）。
   for (const f of readdirSync(dir)) {
@@ -195,6 +206,11 @@ export function startSendRequestConsumer(opts: SendRequestConsumerOptions): () =
   }
 
   const timer = setInterval(() => {
+    // 去重账定期修剪（10min 一次，O(账) 便宜）：超保留窗的旧键释放，同键重试会真实重发
+    if (Date.now() - lastSeenPruneAt > 600_000) {
+      lastSeenPruneAt = Date.now()
+      pruneSeen()
+    }
     let files: string[]
     try {
       files = readdirSync(dir).filter((f) => f.endsWith(".json") && !f.endsWith(".result.json") && !f.endsWith(".bad.json") && !f.endsWith(".done"))
