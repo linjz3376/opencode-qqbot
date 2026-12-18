@@ -185,6 +185,8 @@ export interface PendingForm extends FormJournalEntry {
 interface InternalPendingForm extends PendingForm {
   replying: boolean
   cancelling: boolean
+  /** 服务端取消失败的重试计数（cancelRetryMax 内自动重试；超限释放条目防入站锁死） */
+  retryCount?: number
 }
 
 // ── 表单按钮：兼容旧 t/form/f/k/v 协议，可选 i 为交互回调 id ──
@@ -270,6 +272,10 @@ export interface FormBridgeDeps {
   /** 以下时钟/TTL 参数供可控测试使用，生产无需传入。 */
   now?: () => number
   ttlMs?: number
+  /** 服务端取消失败的自动重试间隔（默认 60s；测试注入小值） */
+  cancelRetryDelayMs?: number
+  /** 服务端取消失败的最大重试次数（默认 2；超限释放本地条目防入站锁死） */
+  cancelRetryMax?: number
 }
 
 export interface FormBridge {
@@ -293,6 +299,8 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
   const journal = deps.journal ?? createFormJournal(deps.journalPath)
   const now = deps.now ?? Date.now
   const ttlMs = deps.ttlMs ?? FORM_PROMPT_TTL_MS
+  const cancelRetryDelayMs = deps.cancelRetryDelayMs ?? 60_000
+  const cancelRetryMax = deps.cancelRetryMax ?? 2
   const operations = new Set<Promise<unknown>>()
   let accepting = true
 
@@ -438,7 +446,20 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
     } catch (error) {
       entry.cancelling = false
       const msg = error instanceof Error ? error.message : String(error)
-      await deliver(entry.ctx, `⚠️ 选择请求已到期，但服务端取消失败（${msg.length > 120 ? `${msg.slice(0, 120)}…` : msg}）；本地已保留恢复记录，请回桌面确认`)
+      // G-gap（2026-11-30 135 实战 P0）：取消失败不得让 expired 条目永驻 pending——
+      // 每个后续消息都会被「已失效」消费、AI 完全失联。改为有界重试（默认 60s ×2），
+      // 仍失败则释放本地条目：后续消息恢复正常管线，引擎侧表单按自身 TTL 结算。
+      entry.retryCount = (entry.retryCount ?? 0) + 1
+      if (entry.retryCount <= cancelRetryMax) {
+        await deliver(entry.ctx, `⚠️ 选择已到期，服务端取消失败（第 ${entry.retryCount}/${cancelRetryMax} 次，${msg.length > 80 ? `${msg.slice(0, 80)}…` : msg}）——${Math.round(cancelRetryDelayMs / 1000)}s 后自动重试；期间回复可能提示已失效`)
+        entry.timer = setTimeout(() => {
+          void track(expireEntry(userId, entry))
+        }, cancelRetryDelayMs)
+        entry.timer.unref?.()
+        return
+      }
+      if (isCurrent(userId, entry)) clearEntry(userId, entry)
+      await deliver(entry.ctx, "⚠️ 选择已到期且服务端取消持续失败——本地条目已释放，后续消息恢复正常处理；该表单请回桌面处理")
       return
     }
     entry.cancelling = false
