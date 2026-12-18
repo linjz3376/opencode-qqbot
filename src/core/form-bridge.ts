@@ -292,6 +292,10 @@ export interface FormBridge {
   drainInteractions: (timeoutMs?: number) => Promise<boolean>
   /** 停止接受新交互并清 TTL 定时器；在途 Promise 仍可由 drainInteractions 等待。 */
   stopAccepting: () => void
+  /** 用户级取消（2026-12-01 /stop 任务级终止闭环）：清挂起表单条目。
+   *  引擎侧表单已随回合 abort 终结，本地条目不清会吞该用户后续消息。不发通知
+   *  （/stop 回执统一说明）。返回 true=确有清除。 */
+  cancelForUser: (userId: string) => boolean
 }
 
 export function createFormBridge(deps: FormBridgeDeps): FormBridge {
@@ -753,12 +757,24 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
     }
   }
 
+  /** /stop 任务级终止闭环（2026-12-01）：清该用户挂起表单。引擎侧表单已随
+   *  回合 abort 终结，本地条目不清会吞后续消息（"四种能停模式是啥？"被表单提示吞吃的实战）。
+   *  复用 clearEntry（定时器+台账同一清理路径）；不发通知——/stop 回执统一携带
+   *  「挂起物已随停取消」说明，避免双通知刷屏。 */
+  function cancelForUser(userId: string): boolean {
+    const entry = pending.get(userId)
+    if (!entry) return false
+    clearEntry(userId, entry)
+    return true
+  }
+
   return {
     pushForm,
     tryResolveText,
     handleButton,
     hasPending: (userId) => pending.has(userId),
     getPending: (userId) => pending.get(userId),
+    cancelForUser,
     restore,
     reconcile,
     drainInteractions,

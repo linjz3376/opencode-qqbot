@@ -1440,8 +1440,17 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     running: boolean
     /** 撤销结果；null=没有可撤销的 QQ 派发在途回回合（只停止，不动会话内容） */
     stopUndo: { ok: boolean; stillBusy: boolean; text: string } | null
+    /** 任务级挂起物清理计数（2026-12-01 /stop 全量闭环）：审核挂起槽 + 表单桥挂起条目 + 序号选择槽 */
+    stoppedPending: number
   }> {
     const cleared = queueApi.clear(userId)
+    // /stop 是任务级显式终止（owner 2026-12-01「清理当前任务全部内容」）：QQ 侧挂起物随停全清——
+    // 审核挂起槽（abort 已终结引擎侧权限，本地槽残留会吞后续消息）、表单桥挂起条目（同理）、
+    // /sessions /models 序号选择槽（60s 内吞纯数字消息）。
+    const permCleared = perm.clearUserSlot(userId)
+    const formCleared = formBridge.cancelForUser(userId)
+    const selectionCleared = pendingSelections.delete(userId)
+    const stoppedPending = (permCleared ? 1 : 0) + (formCleared ? 1 : 0) + (selectionCleared ? 1 : 0)
     const session = sessions.getSession(userId)
     let running = false
     let stopUndo: { ok: boolean; stillBusy: boolean; text: string } | null = null
@@ -1479,7 +1488,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       }
       for (const lk of msgQueue.laneKeysOf(userId)) void drainQueue(userId, sessionIdOfLane(lk))
     }
-    return { cleared, title: session?.title, running, stopUndo }
+    return { cleared, title: session?.title, running, stopUndo, stoppedPending }
   }
 
   // 台账诊断命令实现（/ledger /ledger check /ledger settle）
