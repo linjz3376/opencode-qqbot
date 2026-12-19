@@ -1181,14 +1181,15 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     safeDeliver,
     // 多角色：表单日志按角色分文件（缺省 legacy 全局）
     journalPath: storageAppId ? roleFile("forms.json") : undefined,
-    sendFormCard: async (ctx, form, keyboard) => {
+    // 第四参 text：多题逐题发卡时是该题文案；缺省按单字段表单渲染
+    sendFormCard: async (ctx, form, keyboard, text) => {
       try {
         const token = await getAccessToken(config.qq.appId, config.qq.clientSecret)
-        const text = renderFormPrompt(form)
+        const body = text ?? renderFormPrompt(form)
         if (ctx.type === "group" && ctx.groupId) {
-          await sendGroupMessage(token, ctx.groupId, text, ctx.msgId || undefined, undefined, true, keyboard)
+          await sendGroupMessage(token, ctx.groupId, body, ctx.msgId || undefined, undefined, true, keyboard)
         } else {
-          await sendC2CMessage(token, ctx.userId, text, ctx.msgId || undefined, undefined, true, keyboard)
+          await sendC2CMessage(token, ctx.userId, body, ctx.msgId || undefined, undefined, true, keyboard)
         }
         return true
       } catch (error) {

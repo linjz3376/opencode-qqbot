@@ -1,11 +1,13 @@
 // @input:  ../opencode/client (FormInfo/FormField/FormOption), ../qq/types (MessageContext), ./form-journal
-// @output: renderFormPrompt, parseFormAnswer, createFormBridge, FORM_PROMPT_TTL_MS
+// @output: renderFormPrompt, parseFormAnswer, buildFieldKeyboard, createFormBridge, FORM_PROMPT_TTL_MS
 // @pos:    core - 表单桥接：QQ 同步、作答回传、跨重启恢复与服务端对账。
 //
 // 单字段表单：选择/多选/布尔/自由文本完整支持（按钮卡+文字双通道）。
-// 多字段表单（ISSUE-3，2026-12-06）：逐题文字作答状态机——每题选项字母化推送，
-// 答完一题推进一题，全部答完一次 form.reply 写回；超时按 question-form 既定语义
-// （必填题缺失才 cancel，否则 accept 已答部分）；进度落盘可跨重启续答。
+// 多字段表单：逐题作答状态机——答完一题推进一题，全部答完一次 form.reply 写回。
+// 单选题每题发按钮卡（对齐腾讯官方参考实现 dsh-qqbot 的 question-channel）：点选或
+// 文字均可作答，按钮发不出降级文字；多选与无选项题走文字（官方同口径）；旧题按钮按
+// 题键拒识。超时按 question-form 既定语义（必填题缺失才 cancel，否则 accept 已答
+// 部分）；进度落盘可跨重启续答。
 // 所有服务端成功状态才允许清槽；点击 ACK、submitting 与取消失败均同步落盘，重启后可续交。
 import type { FormInfo, OpencodeClient } from "../opencode/client.js"
 import type { MessageContext } from "../qq/types.js"
@@ -80,8 +82,8 @@ export function renderFormPrompt(form: FormInfo): string {
   return lines.join("\n")
 }
 
-/** 渲染多题表单的一道题（逐题文字作答，ISSUE-3）。 */
-export function renderFieldPrompt(form: FormInfo, field: FieldLike, index: number, total: number): string {
+/** 渲染多题表单的一道题；withButtons=true 表示该题随按钮卡发出，引导改为点选优先。 */
+export function renderFieldPrompt(form: FormInfo, field: FieldLike, index: number, total: number, withButtons = false): string {
   const lines = [`📝 需要你的选择（第 ${index + 1}/${total} 题）：${redactSecrets(form.title)}`]
   if (field.title) lines.push(redactSecrets(field.title))
   if (field.description) lines.push(redactSecrets(field.description))
@@ -89,7 +91,13 @@ export function renderFieldPrompt(form: FormInfo, field: FieldLike, index: numbe
     field.options.slice(0, LETTERS.length).forEach((opt, i) => {
       lines.push(`${LETTERS[i]}) ${redactSecrets(opt.label)}`)
     })
-    lines.push(field.type === "multiselect" ? '回复字母（多选用逗号，如 "A,C"）' : "回复字母/序号或选项文字；也可以直接输入自定义答案")
+    lines.push(
+      field.type === "multiselect"
+        ? '回复字母（多选用逗号，如 "A,C"）'
+        : withButtons
+          ? "👇 点下方按钮，或回复字母/选项文字；也可以直接输入自定义答案"
+          : "回复字母/序号或选项文字；也可以直接输入自定义答案",
+    )
   } else if (field.type === "boolean") {
     lines.push("回复 是 / 否")
   } else if (field.type === "number" || field.type === "integer") {
@@ -228,10 +236,14 @@ function clipButtonLabel(text: string): string {
 }
 
 /** 单选直接提交字符串；多选按钮与文字路径一致，提交单值数组。 */
-export function buildFormKeyboard(form: FormInfo, _ownerOpenid: string): InlineKeyboard | null {
+export function buildFormKeyboard(form: FormInfo, ownerOpenid: string): InlineKeyboard | null {
   const visible = form.fields.filter((f) => !(f as FieldLike).hidden)
   if (visible.length !== 1) return null
-  const field = visible[0] as FieldLike
+  return buildFieldKeyboard(form, visible[0] as FieldLike, ownerOpenid)
+}
+
+/** 为一道题建键盘：有选项且为单选/多选才建。按钮数据带表单 id 与题键，多题逐题推进时旧题按钮据此拒识。 */
+export function buildFieldKeyboard(form: FormInfo, field: FieldLike, _ownerOpenid: string): InlineKeyboard | null {
   const opts = field.options
   if (!opts?.length) return null
   if (field.type !== "string" && field.type !== "multiselect") return null
@@ -265,7 +277,8 @@ export interface FormBridgeDeps {
   client: OpencodeClient
   sendReply: (ctx: MessageContext, text: string) => Promise<void>
   safeDeliver: (ctx: MessageContext, text: string) => Promise<boolean>
-  sendFormCard?: (ctx: MessageContext, form: FormInfo, keyboard: InlineKeyboard) => Promise<boolean>
+  /** text 缺省按单字段表单渲染；多题逐题发卡时由调用方给出该题文案。 */
+  sendFormCard?: (ctx: MessageContext, form: FormInfo, keyboard: InlineKeyboard, text?: string) => Promise<boolean>
   /** 测试/嵌入方可显式指定台账；生产默认 ~/.openqq/forms.json 或 QQ_FORM_JOURNAL_FILE。 */
   journalPath?: string
   journal?: FormJournal
@@ -590,7 +603,7 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
     console.log(`[form-bridge] 表单已推送 user=${userId.slice(0, 8)}… form=${form.id} title=${form.title.slice(0, 40)}${entry.multi ? ` 多题=${visibleFields(form).length}` : ""}`)
     const operation = (async () => {
       if (entry.multi) {
-        // 多题表单（ISSUE-3）：逐题文字作答，不再降级「请回桌面」
+        // 多题表单：逐题作答（单选题按钮卡、其余文字），不再降级「请回桌面」
         await sendMultiFieldPrompt(entry)
         return
       }
@@ -606,13 +619,26 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
     void track(operation)
   }
 
-  /** 推送多题表单的当前题（文字通道；按钮卡仅单字段表单使用）。 */
+  /** 推送多题表单的当前题：单选题发按钮卡（发不出降级文字）；多选与无选项题走文字。 */
   async function sendMultiFieldPrompt(entry: InternalPendingForm): Promise<void> {
     const visible = visibleFields(entry.form)
     const multi = entry.multi
     const field = multi ? visible[multi.index] : undefined
     if (!multi || !field) return
-    await deps.sendReply(entry.ctx, renderFieldPrompt(entry.form, field, multi.index, visible.length)).catch((error) => {
+    const total = visible.length
+    if (field.type === "string" && field.options?.length && deps.sendFormCard) {
+      const keyboard = buildFieldKeyboard(entry.form, field, entry.userId)
+      if (keyboard) {
+        const sent = await deps
+          .sendFormCard(entry.ctx, entry.form, keyboard, renderFieldPrompt(entry.form, field, multi.index, total, true))
+          .catch(() => false)
+        if (sent) {
+          console.log(`[form-bridge] 多题按钮卡已推送 user=${entry.userId.slice(0, 8)}… form=${entry.form.id} 题=${multi.index + 1}/${total}`)
+          return
+        }
+      }
+    }
+    await deps.sendReply(entry.ctx, renderFieldPrompt(entry.form, field, multi.index, total)).catch((error) => {
       console.error("[form-bridge] 多题表单推送失败:", error instanceof Error ? error.message : error)
     })
   }
@@ -687,6 +713,36 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
     void deliver(ctx, "⚠️ 按钮已失效、已处理或不属于当前选择，请使用新卡或回桌面处理")
   }
 
+  /** 多题按钮作答：只认当前题的按钮——题键与当前题不符即旧题按钮（误点/迟到事件），静默忽略；
+   *  多选题不发按钮，来的必为陈旧或伪造，同样忽略。当前题点选即推进，答完最后一题一次写回。 */
+  function advanceMultiByButton(
+    userId: string,
+    entry: InternalPendingForm,
+    button: FormButtonData,
+    event: FormInteractionEvent,
+  ): void {
+    const visible = visibleFields(entry.form)
+    const multi = entry.multi
+    const field = multi ? visible[multi.index] : undefined
+    if (!multi || !field || field.key !== button.k) return
+    const option = field.type === "string" ? field.options?.find((candidate) => candidate.value === button.v) : undefined
+    if (!option) return
+    const interactionId = button.i ?? event.data?.resolved?.button_id ?? event.id
+    Object.assign(multi.answers, { [field.key]: button.v })
+    multi.displays.push(button.v)
+    multi.index++
+    try {
+      journal.put(journalSnapshot(entry))
+    } catch (error) {
+      console.error("[form-bridge] 多题进度落盘失败:", error instanceof Error ? error.message : error)
+    }
+    if (multi.index < visible.length) {
+      void track(sendMultiFieldPrompt(entry))
+      return
+    }
+    submit(userId, entry, multi.answers, multi.displays.filter(Boolean).join("；") || "已作答", interactionId)
+  }
+
   function handleButton(event: FormInteractionEvent): boolean {
     const userId = event.user_openid ?? event.group_member_openid
     if (!userId) return false
@@ -704,8 +760,7 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
       return true
     }
     if (entry.multi) {
-      // 多题表单只走文字逐题作答（未发按钮卡）；按钮必为陈旧/伪造 → 拒识
-      rejectButton(ctx)
+      advanceMultiByButton(userId, entry, button, event)
       return true
     }
 
