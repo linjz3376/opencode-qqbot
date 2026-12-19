@@ -103,7 +103,7 @@ import { isPidAlive } from "./core/watchdog.js"
 import { extractSendFileMarkers, sendLocalFile } from "./core/send-media.js"
 import { startSendRequestConsumer } from "./core/send-requests.js"
 import { startRecallRequestConsumer } from "./core/recall-requests.js"
-import { getSentIndex, sentTargetOf } from "./core/sent-index.js"
+import { getSentIndex, recordSentReceipt, sentTargetOf } from "./core/sent-index.js"
 import type { InteractionEvent } from "./qq/types.js"
 // O7b：解析/格式化保持经 bridge 再导出——单测与既有调用方导入路径不变
 export { parsePermissionDecision, formatPermissionPrompt, formatPermissionConflictNotice } from "./core/permission.js"
@@ -1641,20 +1641,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     log: (line) => console.log(line),
   })
 
-  // 已发消息索引 + qq.recall_message 的消费端：所有出站消息的回执进索引（撤回的所有权判定、
-  // 识别「用户引用的是机器人自己的消息」）；撤回只作用于索引内、发给该用户自己的消息。
-  getTransport().addSentMessageListener((info) => {
-    if (typeof info.response?.id !== "string" || !info.response.id) return
-    const target =
-      info.type === "group"
-        ? sentTargetOf({ type: "group", userId: "", groupId: info.targetId })
-        : sentTargetOf({ type: "c2c", userId: info.targetId })
-    getSentIndex().record(target, {
-      id: info.response.id,
-      ...(info.response.ext_info?.ref_idx ? { refIdx: info.response.ext_info.ref_idx } : {}),
-      at: Date.now(),
-    })
-  })
+  // 已发消息索引：所有出站消息（文字、选项卡、图片与文件）的回执经传输层的发送成功监听进索引——撤回的所有权判定、
+  // 识别「用户引用的是机器人自己的消息」；撤回只作用于索引内、发给该用户自己的消息。
+  getTransport().addSentMessageListener(recordSentReceipt)
   startRecallRequestConsumer({
     appId: config.qq.appId,
     ctxForUser,

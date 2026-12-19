@@ -1,4 +1,5 @@
-// @input:  ws, ./api (getAccessToken, getGatewayUrl, acknowledgeInteraction), ./types (MessageContext, InteractionEvent), ../core/gateway-unhandled
+// @input:  ws, ./api (getAccessToken, getGatewayUrl, acknowledgeInteraction), ./types (MessageContext, InteractionEvent),
+//          ./gateway-policy (活跃期防重、入站受理口径、互动先分发后回应), ../core/gateway-unhandled
 // @output: startGateway, handleDispatchEvent, MessageHandler, toC2CMessageContext, toGroupMessageContext,
 //          registerGatewayStatus, noteGatewayStatus, noteGatewayOnline, allGatewayStatuses, formatGatewayStatus
 // @pos:    qq层 - QQ Bot WebSocket Gateway 状态机 (心跳/重连/消息分发)
@@ -7,6 +8,7 @@ import { acknowledgeInteraction, clearTokenCache, getAccessToken, getGatewayUrl 
 import { clearGatewayState, loadGatewayState, saveGatewayState, GATEWAY_STATE_FILE } from "../core/gateway-state.js"
 import { fenceCheckpoint } from "../core/fence.js"
 import { UnhandledEventLog } from "../core/gateway-unhandled.js"
+import { deliverInboundMessage, dispatchInteraction } from "./gateway-policy.js"
 import type {
   C2CMessageEvent,
   GatewayHelloData,
@@ -182,21 +184,7 @@ function createInitialState(stateFile: string): GatewayState {
   return state
 }
 
-// msgId 防重改为「活跃期保护」：占位→处理→finally 释放，
-// 同 msgId 并发/重入丢弃（resume 重回补防御）；处理完成后可显式重投。
-// 持久兜底（跨重启、排队中）由 bridge 的 inflight 台账负责。
-function tryClaimActive(active: Set<string>, msgId: string): boolean {
-  if (active.has(msgId)) return false
-  // 防御性上限：正常路径靠 finally 释放不会积累；到达上限说明出现泄漏式积压，
-  // 此时放弃新增保护（宁可接受极小概率重投，也不无限吞掉新消息）
-  if (active.size >= 1000) return true
-  active.add(msgId)
-  return true
-}
-
-function releaseActive(active: Set<string>, msgId: string): void {
-  active.delete(msgId)
-}
+// msgId 活跃期防重、空消息与纯表情的受理口径、互动先分发后回应：与 SDK 网关实现共用 ./gateway-policy.ts
 
 function cleanupSocket(state: GatewayState): void {
   if (state.heartbeatTimer) {
@@ -463,86 +451,47 @@ export async function handleDispatchEvent(
 
     case "C2C_MESSAGE_CREATE": {
       const event = payload.d as C2CMessageEvent
-      // 活跃期防重：同 id 并发/重入丢弃；处理完成后 finally 释放，可显式重投
-      if (!tryClaimActive(state.activeMsgIds, event.id)) return
       const message = toC2CMessageContext(event)
       if (message.attachments?.length) {
         // R2-P2-1：打码载荷（签名 URL 不入日志），host/类型/大小够 B7 校准
         console.log("[gateway] 附件载荷:", JSON.stringify(briefAttachments(message.attachments)))
       }
-      if (!message.content && !message.attachments?.length) {
-        if (event.content?.trim()) {
-          // DEF-qqbot-20261111-P2 补漏（2026-11-17 实证）：face 实体剥离后 content 为空的
-          // 纯表情消息原先在此静默丢弃——平台有投递、bot 零日志，owner 质疑后定位。
-          // 改为放行给 bridge 的 emojiOnly 有据提示路径（bridge.ts:1284-1288）。
-          try {
-            await options.onMessage(message)
-          } finally {
-            releaseActive(state.activeMsgIds, event.id)
-          }
-        } else {
-          releaseActive(state.activeMsgIds, event.id)
-          console.log("[gateway] 空消息丢弃（无内容无附件）:", event.id)
-        }
-        return
-      }
-      try {
-        await options.onMessage(message)
-      } finally {
-        releaseActive(state.activeMsgIds, event.id)
-      }
+      // 受理口径（活跃期防重、空消息丢弃、纯表情放行给 bridge 的有据提示路径）在 gateway-policy，与 SDK 网关实现共用
+      await deliverInboundMessage(
+        { kind: "c2c", message, rawContent: event.content },
+        state.activeMsgIds,
+        options.onMessage,
+        { info: (line) => console.log(`[gateway] ${line}`) },
+      )
       return
     }
 
     case "GROUP_AT_MESSAGE_CREATE": {
       const event = payload.d as GroupMessageEvent
-      if (!tryClaimActive(state.activeMsgIds, event.id)) return
       const message = toGroupMessageContext(event)
       if (message.attachments?.length) {
         // R2-P2-1：打码载荷（签名 URL 不入日志）
         console.log("[gateway] 附件载荷:", JSON.stringify(briefAttachments(message.attachments)))
       }
-      if (!message.content && !message.attachments?.length) {
-        if (event.content?.trim()) {
-          // 同 C2C 分支：face 实体剥离后为空的纯表情放行给 bridge 有据提示，不静默丢
-          try {
-            await options.onMessage(message)
-          } finally {
-            releaseActive(state.activeMsgIds, event.id)
-          }
-        } else {
-          releaseActive(state.activeMsgIds, event.id)
-          console.log("[gateway] 空群消息丢弃（无内容无附件）:", event.id)
-        }
-        return
-      }
-      try {
-        await options.onMessage(message)
-      } finally {
-        releaseActive(state.activeMsgIds, event.id)
-      }
+      await deliverInboundMessage(
+        { kind: "group", message, rawContent: event.content },
+        state.activeMsgIds,
+        options.onMessage,
+        { info: (line) => console.log(`[gateway] ${line}`) },
+      )
       return
     }
 
     case "INTERACTION_CREATE": {
-      // A 项（2026-10-29）：按钮互动回调。平台要求 3 秒内响应且同 id 只能
-      // 响应一次。分发先于 ACK：业务的同步前缀（表单点击持久化落盘等）
-      // 必须在 ACK 之前完成，否则「ACK 后进程崩溃」可能丢掉这次点击。
-      // 不等待其异步结果；同步抛出的异常进入被捕获的 Promise 链：
-      // ① 同步分发仍已执行，② ACK 照常发出。
+      // A 项（2026-10-29）：按钮互动回调；「先分发后回应」的顺序在 gateway-policy，与 SDK 网关实现共用。
+      // 2026-11-08 根因修复：ACK 必须现取 token，禁止使用连接期快照 state.accessToken
+      //（快照只在 connect() 时刷新，WS 长连跨过 7200s 后即失效 → 401 →「请求第三方失败」）。
       const interaction = payload.d as InteractionEvent
-      void Promise.resolve()
-        .then(() => options.onInteraction?.(interaction))
-        .catch((error) => {
-          console.error("[qq-gateway] 互动业务分发失败:", error instanceof Error ? error.message : error)
-        })
-      if (interaction?.id) {
-        // 2026-11-08 根因修复：ACK 必须现取 token，禁止使用连接期快照 state.accessToken。
-        // 快照只在 connect() 时刷新，WS 长连跨过 7200s 后即失效 → 401 →「请求第三方失败」。
-        void acknowledgeInteraction(options.appId, options.clientSecret, interaction.id).catch((error) => {
-          console.error("[qq-gateway] 互动响应失败:", error instanceof Error ? error.message : error)
-        })
-      }
+      dispatchInteraction(interaction, {
+        onInteraction: options.onInteraction,
+        acknowledge: (interactionId) => acknowledgeInteraction(options.appId, options.clientSecret, interactionId),
+        onError: (line) => console.error(`[qq-gateway] ${line}`),
+      })
       return
     }
 

@@ -1,12 +1,15 @@
-// @input:  (none - raw HTTP to QQ Bot REST API)
+// @input:  (raw HTTP to QQ Bot REST API)、./ack-retry（互动回应的鉴权失败重试）、./rate-limit（429 退避口径）、
+//          ./types（MessageContext 类型）、../core/fence（围栏咽喉）、../core/log-time（日志时间戳）
 // @output: getAccessToken, apiRequest, sendC2CMessage, sendGroupMessage, getGatewayUrl, startBackgroundTokenRefresh,
 //          acknowledgeInteraction, isTokenFresh, isAuthFailure, clearTokenCache, getTokenStatus,
 //          addSentMessageListener, recallC2CMessage,
-//          buildMessageBody, buildInputNotifyBody, peerPath, buildMediaUploadBody, buildMediaMessageBody
+//          buildMessageBody, buildInputNotifyBody, peerPath, outboundTargetOf, buildMediaUploadBody, buildMediaMessageBody
 // @pos:    qq层 - QQ Bot REST API 鉴权+请求封装 (Token singleflight + 后台刷新)
 import type { MessageContext } from "./types.js"
 import { fenceCheckpoint } from "../core/fence.js"
 import { formatLogTimestamp } from "../core/log-time.js"
+import { acknowledgeWithAuthRetry } from "./ack-retry.js"
+import { RATE_LIMIT_RETRY_MAX, rateLimitWaitMs } from "./rate-limit.js"
 
 const API_BASE = "https://api.sgroup.qq.com"
 const TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
@@ -305,10 +308,10 @@ export async function apiRequest<T = unknown>(
       clearTimeout(timeoutId)
     }
 
-    if (res.status === 429 && attempt < 2) {
-      const retryAfterSec = Number(res.headers.get("Retry-After") ?? "1")
-      const waitMs = Math.min(Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec : 1, 30) * 1000
-      console.warn(`[qqbot-api] 429 限流，${waitMs}ms 后重试（第 ${attempt + 1}/2 次）: ${path}`)
+    if (res.status === 429 && attempt < RATE_LIMIT_RETRY_MAX) {
+      const header = res.headers.get("Retry-After")
+      const waitMs = rateLimitWaitMs(attempt, header === null ? 1 : Number(header))
+      console.warn(`[qqbot-api] 429 限流，${waitMs}ms 后重试（第 ${attempt + 1}/${RATE_LIMIT_RETRY_MAX} 次）: ${path}`)
       await new Promise((r) => setTimeout(r, waitMs))
       continue
     }
@@ -369,26 +372,16 @@ export interface SentMessageReceipt {
 }
 
 /** 发送成功通知：撤回与「用户引用的是机器人自己的消息」识别，都需要知道自己发出过的消息。 */
-export type SentMessageListener = (info: { type: "c2c" | "group"; targetId: string; response: MessageResponse }) => void
+export type { SentMessageListener, SentReceipt } from "./sent-receipts.js"
 
-const sentMessageListeners = new Set<SentMessageListener>()
+// 发送成功回执的分发与 SDK 传输层共用 ./sent-receipts.ts：文字、选项卡、图片与文件都从这里分发
+import { createSentNotifier, type SentMessageListener } from "./sent-receipts.js"
+
+const sent = createSentNotifier("[qqbot-api]")
 
 /** 登记发送成功监听；返回取消函数。监听抛错只记日志，绝不影响已完成的发送。 */
 export function addSentMessageListener(listener: SentMessageListener): () => void {
-  sentMessageListeners.add(listener)
-  return () => {
-    sentMessageListeners.delete(listener)
-  }
-}
-
-function notifySent(info: { type: "c2c" | "group"; targetId: string; response: MessageResponse }): void {
-  for (const listener of sentMessageListeners) {
-    try {
-      listener(info)
-    } catch (error) {
-      console.error("[qqbot-api] 发送回执监听失败（消息已发送）:", error instanceof Error ? error.message : error)
-    }
-  }
+  return sent.add(listener)
 }
 
 /**
@@ -460,8 +453,8 @@ export async function sendC2CMessage(
 ): Promise<MessageResponse> {
   const resolvedMsgSeq = msgSeq ?? (msgId ? getNextMsgSeq(msgId) : 1)
   const body = buildMessageBody(content, msgId, resolvedMsgSeq, markdown, keyboard)
-  const response = await apiRequest<MessageResponse>(accessToken, "POST", `/v2/users/${openid}/messages`, body)
-  if (response && typeof response.id === "string") notifySent({ type: "c2c", targetId: openid, response })
+  const response = await apiRequest<MessageResponse>(accessToken, "POST", peerPath({ type: "c2c", userId: openid }, "messages"), body)
+  sent.notify({ type: "c2c", targetId: openid, response })
   return response
 }
 
@@ -485,7 +478,7 @@ export async function sendC2CInputNotify(
   inputSecond: number = 60,
 ): Promise<void> {
   const msgSeq = msgId ? getNextMsgSeq(msgId) : 1
-  await apiRequest(accessToken, "POST", `/v2/users/${openid}/messages`, buildInputNotifyBody(msgId, msgSeq, inputSecond))
+  await apiRequest(accessToken, "POST", peerPath({ type: "c2c", userId: openid }, "messages"), buildInputNotifyBody(msgId, msgSeq, inputSecond))
 }
 
 /**
@@ -504,8 +497,13 @@ export async function sendGroupMessage(
 ): Promise<MessageResponse> {
   const resolvedMsgSeq = msgSeq ?? (msgId ? getNextMsgSeq(msgId) : 1)
   const body = buildMessageBody(content, msgId, resolvedMsgSeq, markdown, keyboard)
-  const response = await apiRequest<MessageResponse>(accessToken, "POST", `/v2/groups/${groupOpenid}/messages`, body)
-  if (response && typeof response.id === "string") notifySent({ type: "group", targetId: groupOpenid, response })
+  const response = await apiRequest<MessageResponse>(
+    accessToken,
+    "POST",
+    peerPath({ type: "group", userId: "", groupId: groupOpenid }, "messages"),
+    body,
+  )
+  sent.notify({ type: "group", targetId: groupOpenid, response })
   return response
 }
 
@@ -513,7 +511,7 @@ export async function sendGroupMessage(
  * 撤回机器人自己发出的单聊消息。平台时限：发送超过 2 分钟的消息不可撤回（调用方先判时限）。
  */
 export async function recallC2CMessage(accessToken: string, openid: string, messageId: string): Promise<void> {
-  await apiRequest(accessToken, "DELETE", `/v2/users/${openid}/messages/${messageId}`)
+  await apiRequest(accessToken, "DELETE", `${peerPath({ type: "c2c", userId: openid }, "messages")}/${messageId}`)
 }
 
 /**
@@ -534,18 +532,17 @@ export async function acknowledgeInteraction(
   interactionId: string,
   code = 0,
 ): Promise<void> {
-  const send = async (): Promise<void> => {
-    const accessToken = await getAccessToken(appId, clientSecret)
-    await apiRequest(accessToken, "PUT", `/interactions/${interactionId}`, { code })
-  }
-  try {
-    await send()
-  } catch (error) {
-    if (!isAuthFailure(error)) throw error
-    console.warn(`[qqbot-api] 互动 ACK 鉴权失败，清缓存重取后重试一次: /interactions/${interactionId}`)
-    clearTokenCache(appId)
-    await send()
-  }
+  // 每次**现取** token；鉴权失败时清缓存重试一次（策略与 SDK 传输层共用 ./ack-retry.ts）
+  await acknowledgeWithAuthRetry({
+    interactionId,
+    send: async () => {
+      const accessToken = await getAccessToken(appId, clientSecret)
+      await apiRequest(accessToken, "PUT", `/interactions/${interactionId}`, { code })
+    },
+    clearCache: () => clearTokenCache(appId),
+    isAuthFailure,
+    warn: (line) => console.warn(`[qqbot-api] ${line}`),
+  })
 }
 
 // ── 媒体发送（生态观察缺口 4：bot→QQ 发图/文件，P0 参照 qqbot-nodejs protocol/api/media.ts）──
@@ -560,9 +557,15 @@ export async function uploadQQMedia(
   return apiRequest(accessToken, "POST", peerPath(ctx, "files"), buildMediaUploadBody(opts))
 }
 
+/** 出站目标：群聊按 group_openid，其余按用户 openid。接口路径与回执登记都由它定，口径只此一处。 */
+export function outboundTargetOf(ctx: Pick<MessageContext, "type" | "userId" | "groupId">): { type: "c2c" | "group"; targetId: string } {
+  return ctx.type === "group" && ctx.groupId ? { type: "group", targetId: ctx.groupId } : { type: "c2c", targetId: ctx.userId }
+}
+
 /** 消息类接口路径：单聊 /v2/users/{openid}、群聊 /v2/groups/{group_openid}，后接 /messages 或 /files。 */
 export function peerPath(ctx: Pick<MessageContext, "type" | "userId" | "groupId">, suffix: "messages" | "files"): string {
-  return ctx.type === "group" && ctx.groupId ? `/v2/groups/${ctx.groupId}/${suffix}` : `/v2/users/${ctx.userId}/${suffix}`
+  const target = outboundTargetOf(ctx)
+  return target.type === "group" ? `/v2/groups/${target.targetId}/${suffix}` : `/v2/users/${target.targetId}/${suffix}`
 }
 
 /** 富媒体上传（/files）的请求体。 */
@@ -585,14 +588,17 @@ export function buildMediaMessageBody(ctx: MessageContext, fileInfo: string, con
   }
 }
 
-/** 发送媒体消息（msg_type=7，media.file_info 引用上传结果） */
+/** 发送媒体消息（msg_type=7，media.file_info 引用上传结果）。回执与文字消息走同一出口：发送成功监听。 */
 export async function sendQQMediaMessage(
   accessToken: string,
   ctx: MessageContext,
   fileInfo: string,
   content?: string,
 ): Promise<MessageResponse> {
-  return apiRequest(accessToken, "POST", peerPath(ctx, "messages"), buildMediaMessageBody(ctx, fileInfo, content))
+  const response = await apiRequest<MessageResponse>(accessToken, "POST", peerPath(ctx, "messages"), buildMediaMessageBody(ctx, fileInfo, content))
+  const target = outboundTargetOf(ctx)
+  sent.notify({ type: target.type, targetId: target.targetId, response })
+  return response
 }
 
 interface BackgroundTokenRefreshOptions {

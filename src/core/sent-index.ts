@@ -1,5 +1,5 @@
 // @input:  ./throttled-store、./storage（storageRoot）、../qq/types（MessageContext）
-// @output: getSentIndex, createSentIndex, sentTargetOf, RECALL_WINDOW_MS, SENT_RETENTION_MS
+// @output: getSentIndex, createSentIndex, sentTargetOf, recordSentReceipt, RECALL_WINDOW_MS, SENT_RETENTION_MS
 // @pos:    core - 已发消息索引：机器人自己发出的消息（id 与引用索引）→ 发送目标
 //
 // 用途：①撤回的所有权判定与「最近几条」；②识别用户长按引用的是机器人自己的消息，并把消息 id 交给模型。
@@ -97,4 +97,25 @@ let singleton: SentIndex | null = null
 export function getSentIndex(): SentIndex {
   if (!singleton) singleton = createSentIndex({ filePath: join(storageRoot(), "sent-index.json") })
   return singleton
+}
+
+/**
+ * 传输层的发送回执 → 已发消息索引：文字、选项卡、图片与文件同一出口。
+ * bridge 装配时把它登记为传输层的发送成功监听；回执没有消息 id 的不登记。
+ */
+export function recordSentReceipt(info: {
+  type: "c2c" | "group"
+  targetId: string
+  response: { id?: unknown; ext_info?: { ref_idx?: string } }
+}): void {
+  if (typeof info.response?.id !== "string" || !info.response.id) return
+  const target =
+    info.type === "group"
+      ? sentTargetOf({ type: "group", userId: "", groupId: info.targetId })
+      : sentTargetOf({ type: "c2c", userId: info.targetId })
+  getSentIndex().record(target, {
+    id: info.response.id,
+    ...(info.response.ext_info?.ref_idx ? { refIdx: info.response.ext_info.ref_idx } : {}),
+    at: Date.now(),
+  })
 }

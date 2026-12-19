@@ -1,4 +1,4 @@
-// @input:  ../qq/transport (uploadQQMedia/sendQQMediaMessage) + ../qq/api (MediaFileType), ../qq/types, ./sent-index (getSentIndex、sentTargetOf), node:fs/path
+// @input:  ../qq/transport (uploadQQMedia/sendQQMediaMessage) + ../qq/api (MediaFileType), ../qq/types, node:fs/path
 // @output: isAllowedSendPath, fileTypeForPath, extractSendFileMarkers, sendLocalFile, MAX_SEND_BYTES
 // @pos:    core - 本地文件/图片发送到 QQ（生态观察缺口 4：bot→QQ 发图，用户拍板双通道）
 //
@@ -12,7 +12,6 @@ import { imageDir } from "../qq/media.js"
 import { MediaFileType } from "../qq/api.js"
 import { getTransport } from "../qq/transport.js"
 import { storageRoot } from "./storage.js"
-import { getSentIndex, sentTargetOf } from "./sent-index.js"
 import type { MessageContext } from "../qq/types.js"
 
 export const MAX_SEND_BYTES = 20 * 1024 * 1024
@@ -91,8 +90,6 @@ export function extractSendFileMarkers(text: string): { text: string; paths: str
 
 export interface SendLocalFileDeps {
   getToken: () => Promise<string>
-  /** 测试注入：媒体消息回执的登记去向（缺省记入进程级已发消息索引） */
-  recordSentReceipt?: (receipt: { id: string; at: number }) => void
 }
 
 /**
@@ -153,11 +150,7 @@ export async function sendLocalFile(
     fileData: readFileSync(trimmed).toString("base64"),
     fileName: fileType === MediaFileType.FILE ? name : undefined,
   })
-  const sent = await getTransport().sendQQMediaMessage(token, ctx, uploaded.file_info, name)
-  // 媒体消息回执进已发消息索引，与文字消息同口径：发出后 2 分钟内可按 id 撤回，
-  // 用户长按引用它时也能识别为机器人自己的消息。两个传输实现都不对媒体发送触发回执监听，所以在这里登记。
-  const recordSentReceipt =
-    deps.recordSentReceipt ?? ((receipt: { id: string; at: number }) => getSentIndex().record(sentTargetOf(ctx), receipt))
-  if (sent && typeof sent.id === "string" && sent.id) recordSentReceipt({ id: sent.id, at: Date.now() })
+  // 回执由传输层的发送成功监听登记进已发消息索引（与文字消息同一出口）：发出后 2 分钟内可按 id 撤回。
+  await getTransport().sendQQMediaMessage(token, ctx, uploaded.file_info, name)
   return `已发送：${name}`
 }

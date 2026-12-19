@@ -1,5 +1,6 @@
-// @input:  @tencent-connect/qqbot-nodejs/protocol（ApiClient、TokenManager、ApiError）、./api（请求体构造器、
-//          本地序号、底座登记、手写网关）、./transport（QQTransport）、../core/fence（围栏咽喉）
+// @input:  @tencent-connect/qqbot-nodejs/protocol（ApiClient、TokenManager、ApiError）、./api（请求体构造器、接口路径、
+//          本地序号、底座登记、鉴权判定、手写网关）、./ack-retry（互动回应的鉴权失败重试）、./rate-limit（429 退避口径）、
+//          ./sent-receipts（发送成功回执的分发）、./transport（QQTransport 类型）、../core/fence（围栏咽喉）、./types
 // @output: sdkTransportEnabled, sdkGatewayEnabled, createSdkTransport
 // @pos:    qq - 传输层缺省实现：REST 请求经官方 SDK 的 HTTP 客户端与 Token 管理，网关也经官方 SDK
 //
@@ -8,23 +9,24 @@
 // 包括写错的值）一律手写实现，留作回退开关。
 // 读 SDK 1.1.0 源码确认的三处 REST 差异，在本层补齐：
 //   ① SDK 对 2xx 空响应体按「响应格式异常」抛错，而撤回接口成功时无响应体 → 按成功处理；
-//   ② SDK 的消息发送没有 429 退避重试 → 本层补，最多再试 2 次、指数退避封顶 30 秒（SDK 的错误对象不带 Retry-After）；
+//   ② SDK 的消息发送没有 429 退避重试 → 本层按 ./rate-limit.ts 的口径补（SDK 的错误对象不带 Retry-After，走指数退避）；
 //   ③ SDK 的请求没有围栏咽喉 → 本层每个请求前查围栏，被围栏的僵死实例不得外发。
-// 网关在 sdk-full 下交给 ./sdk-gateway.ts；sdk 下仍是手写实现。手写层的 token 后台刷新始终运行，供 sdk 下的网关侧互动响应用。
+// 与手写层共用的策略（同一能力一个出口）：429 退避口径、互动回应的鉴权失败重试、发送成功回执的分发、接口路径与出站目标。
+// token 只有一个来源：本层的 TokenManager，取用与后台刷新都是它。网关在 sdk-full 下交给 ./sdk-gateway.ts；sdk 下仍是手写实现。
 import { ApiClient, ApiError, TokenManager } from "@tencent-connect/qqbot-nodejs/protocol"
 import * as handwritten from "./api.js"
-import type { MessageResponse, SentMessageListener } from "./api.js"
+import type { MessageResponse } from "./api.js"
 import { startGateway } from "./gateway.js"
 import { startSdkGateway } from "./sdk-gateway.js"
+import { acknowledgeWithAuthRetry } from "./ack-retry.js"
+import { RATE_LIMIT_RETRY_MAX, rateLimitWaitMs } from "./rate-limit.js"
+import { createSentNotifier, type SentMessageListener } from "./sent-receipts.js"
 import { fenceCheckpoint } from "../core/fence.js"
 import type { QQTransport } from "./transport.js"
 import type { MessageContext } from "./types.js"
 
 const API_BASE = "https://api.sgroup.qq.com"
 const API_BASE_SANDBOX = "https://sandbox.api.sgroup.qq.com"
-/** 429 时最多再试的次数与单次等待上限（与手写层同口径） */
-const RETRY_MAX = 2
-const RETRY_CAP_MS = 30_000
 
 /** 传输层取值：未设或 sdk-full = REST 与网关都经官方 SDK（缺省）；sdk = 只换 REST；其余取值一律手写实现。 */
 function transportChoice(env: NodeJS.ProcessEnv = process.env): "sdk" | "sdk-full" | "handwritten" {
@@ -79,7 +81,7 @@ export function createSdkTransport(opts: SdkTransportOptions = {}): QQTransport 
   /** token → 角色：接口按传入的 token 选 API 底座 */
   const tokenRole = new Map<string, Role>()
   const sandboxByApp = new Map<string, boolean>()
-  const listeners = new Set<SentMessageListener>()
+  const sent = createSentNotifier("[qqbot-sdk]")
   const retryBaseDelayMs = opts.retryBaseDelayMs ?? 1_000
   const fenced = opts.fenced ?? fenceCheckpoint
 
@@ -111,54 +113,41 @@ export function createSdkTransport(opts: SdkTransportOptions = {}): QQTransport 
       } catch (error) {
         if (!(error instanceof ApiError)) throw error
         if (allowEmptyBody && error.httpStatus >= 200 && error.httpStatus < 300) return undefined as T
-        if (error.httpStatus !== 429 || attempt >= RETRY_MAX) throw error
-        const waitMs = Math.min(retryBaseDelayMs * 2 ** attempt, RETRY_CAP_MS)
-        console.warn(`[qqbot-sdk] 429 限流，${waitMs}ms 后重试（第 ${attempt + 1}/${RETRY_MAX} 次）: ${path}`)
+        if (error.httpStatus !== 429 || attempt >= RATE_LIMIT_RETRY_MAX) throw error
+        const waitMs = rateLimitWaitMs(attempt, null, retryBaseDelayMs)
+        console.warn(`[qqbot-sdk] 429 限流，${waitMs}ms 后重试（第 ${attempt + 1}/${RATE_LIMIT_RETRY_MAX} 次）: ${path}`)
         await new Promise((resolve) => setTimeout(resolve, waitMs))
       }
     }
   }
 
-  function notifySent(type: "c2c" | "group", targetId: string, response: unknown): void {
-    const sent = response as { id?: unknown } | undefined
-    if (!sent || typeof sent.id !== "string") return
-    for (const listener of listeners) {
-      try {
-        listener({ type, targetId, response: response as MessageResponse })
-      } catch (error) {
-        console.error("[qqbot-sdk] 发送回执监听失败（消息已发送）:", error instanceof Error ? error.message : error)
-      }
-    }
+  /** 每次现取 token 并登记角色，供网关侧取地址与回应互动用。 */
+  async function freshToken(appId: string, clientSecret: string, role: Role): Promise<string> {
+    const token = await tokens.getAccessToken(appId, clientSecret)
+    tokenRole.set(token, role)
+    return token
   }
 
   /** 网关走 SDK 实现（QQ_TRANSPORT=sdk-full）：取 token、取网关地址、回应互动都经 SDK 客户端与本层请求通道。 */
   const sdkStartGateway: typeof startGateway = async (gatewayOptions) => {
     const role = roleFor(gatewayOptions.appId)
+    const { appId, clientSecret } = gatewayOptions
     return startSdkGateway(gatewayOptions, {
-      getAccessToken: async () => {
-        const token = await tokens.getAccessToken(gatewayOptions.appId, gatewayOptions.clientSecret)
-        tokenRole.set(token, role)
-        return token
-      },
-      clearTokenCache: () => tokens.clearCache(gatewayOptions.appId),
+      getAccessToken: () => freshToken(appId, clientSecret, role),
+      clearTokenCache: () => tokens.clearCache(appId),
       getGatewayUrl: async (token) => (await role.client.request<{ url: string }>(token, "GET", "/gateway")).url,
-      acknowledge: async (interactionId) => {
-        // 与手写层同口径：每次现取 token；鉴权失败（HTTP 401、业务码 11244 或平台回「token 无效或过期」）时
-        // 清缓存重取后重试一次——失败的 ACK 未被平台受理，重试不违反「同 id 只响应一次」。
-        const send = async () => {
-          const token = await tokens.getAccessToken(gatewayOptions.appId, gatewayOptions.clientSecret)
-          tokenRole.set(token, role)
-          await request<void>(token, "PUT", `/interactions/${interactionId}`, { code: 0 })
-        }
-        try {
-          await send()
-        } catch (error) {
-          if (!isAckAuthFailure(error)) throw error
-          console.warn(`[qqbot-sdk] 互动 ACK 鉴权失败，清缓存重取后重试一次: /interactions/${interactionId}`)
-          tokens.clearCache(gatewayOptions.appId)
-          await send()
-        }
-      },
+      // 鉴权失败清缓存重试一次的策略与手写层共用 ./ack-retry.ts
+      acknowledge: (interactionId) =>
+        acknowledgeWithAuthRetry({
+          interactionId,
+          send: async () => {
+            const token = await freshToken(appId, clientSecret, role)
+            await request<void>(token, "PUT", `/interactions/${interactionId}`, { code: 0 })
+          },
+          clearCache: () => tokens.clearCache(appId),
+          isAuthFailure: isAckAuthFailure,
+          warn: (line) => console.warn(`[qqbot-sdk] ${line}`),
+        }),
       fenced,
     })
   }
@@ -166,16 +155,17 @@ export function createSdkTransport(opts: SdkTransportOptions = {}): QQTransport 
   return {
     registerAppEnv(appId, sandbox) {
       sandboxByApp.set(appId, sandbox)
-      // 网关与互动响应仍走手写层，底座登记两边保持一致
+      // sdk 模式下手写网关仍经手写层取 token，底座登记两边保持一致
       handwritten.registerAppEnv(appId, sandbox)
     },
-    startBackgroundTokenRefresh: handwritten.startBackgroundTokenRefresh,
-    stopBackgroundTokenRefresh: handwritten.stopBackgroundTokenRefresh,
+    startBackgroundTokenRefresh(appId, clientSecret) {
+      tokens.startBackgroundRefresh(appId, clientSecret)
+    },
+    stopBackgroundTokenRefresh() {
+      tokens.stopBackgroundRefresh()
+    },
     async getAccessToken(appId, clientSecret) {
-      const role = roleFor(appId)
-      const token = await tokens.getAccessToken(appId, clientSecret)
-      tokenRole.set(token, role)
-      return token
+      return freshToken(appId, clientSecret, roleFor(appId))
     },
     getNextMsgSeq: handwritten.getNextMsgSeq,
     async sendC2CMessage(accessToken, openid, content, msgId, msgSeq, markdown = false, keyboard) {
@@ -183,10 +173,10 @@ export function createSdkTransport(opts: SdkTransportOptions = {}): QQTransport 
       const response = await request<MessageResponse>(
         accessToken,
         "POST",
-        `/v2/users/${openid}/messages`,
+        handwritten.peerPath({ type: "c2c", userId: openid }, "messages"),
         handwritten.buildMessageBody(content, msgId, resolvedMsgSeq, markdown, keyboard),
       )
-      notifySent("c2c", openid, response)
+      sent.notify({ type: "c2c", targetId: openid, response })
       return response
     },
     async sendGroupMessage(accessToken, groupOpenid, content, msgId, msgSeq, markdown = false, keyboard) {
@@ -194,35 +184,40 @@ export function createSdkTransport(opts: SdkTransportOptions = {}): QQTransport 
       const response = await request<MessageResponse>(
         accessToken,
         "POST",
-        `/v2/groups/${groupOpenid}/messages`,
+        handwritten.peerPath({ type: "group", userId: "", groupId: groupOpenid }, "messages"),
         handwritten.buildMessageBody(content, msgId, resolvedMsgSeq, markdown, keyboard),
       )
-      notifySent("group", groupOpenid, response)
+      sent.notify({ type: "group", targetId: groupOpenid, response })
       return response
     },
     async sendC2CInputNotify(accessToken, openid, msgId, inputSecond = 60) {
       const msgSeq = msgId ? handwritten.getNextMsgSeq(msgId) : 1
-      await request(accessToken, "POST", `/v2/users/${openid}/messages`, handwritten.buildInputNotifyBody(msgId, msgSeq, inputSecond))
+      await request(
+        accessToken,
+        "POST",
+        handwritten.peerPath({ type: "c2c", userId: openid }, "messages"),
+        handwritten.buildInputNotifyBody(msgId, msgSeq, inputSecond),
+      )
     },
     async recallC2CMessage(accessToken, openid, messageId) {
-      await request(accessToken, "DELETE", `/v2/users/${openid}/messages/${messageId}`, undefined, true)
+      await request(accessToken, "DELETE", `${handwritten.peerPath({ type: "c2c", userId: openid }, "messages")}/${messageId}`, undefined, true)
     },
     async uploadQQMedia(accessToken, ctx: MessageContext, mediaOpts) {
       return await request(accessToken, "POST", handwritten.peerPath(ctx, "files"), handwritten.buildMediaUploadBody(mediaOpts))
     },
     async sendQQMediaMessage(accessToken, ctx: MessageContext, fileInfo, content) {
-      return (await request(
+      const response = (await request(
         accessToken,
         "POST",
         handwritten.peerPath(ctx, "messages"),
         handwritten.buildMediaMessageBody(ctx, fileInfo, content),
       )) as MessageResponse
+      const target = handwritten.outboundTargetOf(ctx)
+      sent.notify({ type: target.type, targetId: target.targetId, response })
+      return response
     },
-    addSentMessageListener(listener) {
-      listeners.add(listener)
-      return () => {
-        listeners.delete(listener)
-      }
+    addSentMessageListener(listener: SentMessageListener) {
+      return sent.add(listener)
     },
     startGateway: opts.gateway === "handwritten" ? startGateway : sdkStartGateway,
   }

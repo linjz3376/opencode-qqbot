@@ -1,13 +1,15 @@
 // @input:  @tencent-connect/qqbot-nodejs/protocol（GatewayConnection、SessionPersistencePort、InboundMessage、Logger）、
-//          ./gateway（入站消息装配、连接状态快照、GatewayOptions）、./types（平台事件与互动事件类型）、
-//          ../core/gateway-state（会话持久化）、../core/gateway-unhandled（未处理事件日志）、../core/fence（围栏咽喉）
+//          ./gateway（入站消息装配、连接状态快照、GatewayOptions）、./gateway-policy（活跃期防重、入站受理口径、互动先分发后回应）、
+//          ./types（平台事件与互动事件类型）、../core/gateway-state（会话持久化）、../core/gateway-unhandled（未处理事件日志）、
+//          ../core/fence（围栏咽喉）
 // @output: startSdkGateway, SdkGatewayDeps
-// @pos:    qq - 网关第二实现：连接、心跳、重连、会话恢复交给官方 SDK；入站装配、互动响应、围栏、状态快照沿用本项目
+// @pos:    qq - 网关第二实现：连接、心跳、重连、会话恢复交给官方 SDK；入站装配、入站受理口径、互动响应、围栏、状态快照沿用本项目
 //
 // 读 SDK 1.1.0 源码（gateway-connection、reconnect、event-dispatcher、constants）后定下的分工：
 // - 入站消息：SDK 的 InboundMessage 保留平台原始事件（raw），交给本项目的装配函数，内容规范化、引用 id、附件、
-//   纯表情标记与手写层逐字段一致；同 msgId 活跃期防重沿用；
-// - 互动事件：先分发业务、再回应，顺序同手写层；回应经传输层的请求通道（带围栏与 429 退避）；
+//   纯表情标记与手写层逐字段一致；同 msgId 活跃期防重、空消息与纯表情的受理口径、互动「先分发后回应」
+//   都在 ./gateway-policy.ts，与手写层是同一份；
+// - 互动事件：回应经传输层的请求通道（带围栏与 429 退避）；
 // - 围栏：SDK 没有「连接前查围栏」，放在 getAccessToken 回调里拦；被围栏时 SDK 按连接失败退避重试，
 //   始终连不上、收不到事件，不会在替身之外形成第二个事件流；
 // - 会话恢复：SDK 的 SessionPersistencePort 接现有网关状态文件，与手写层共用同一份 session/seq，切实现不丢恢复窗口；
@@ -24,6 +26,7 @@ import {
 import { GATEWAY_STATE_FILE, clearGatewayState, loadGatewayState, saveGatewayState } from "../core/gateway-state.js"
 import { UnhandledEventLog } from "../core/gateway-unhandled.js"
 import { fenceCheckpoint } from "../core/fence.js"
+import { deliverInboundMessage, dispatchInteraction } from "./gateway-policy.js"
 import {
   noteGatewayOnline,
   noteGatewayStatus,
@@ -83,37 +86,22 @@ export async function startSdkGateway(options: GatewayOptions, deps: SdkGatewayD
     snapshot.lastEventAt = Date.now()
     // 频道与私域消息不受理（与手写层一致）
     if (msg.kind !== "c2c" && msg.kind !== "group") return
-    const raw = msg.raw as unknown as C2CMessageEvent | GroupMessageEvent
+    const raw = msg.raw as unknown as C2CMessageEvent & Partial<GroupMessageEvent>
     const message = msg.kind === "group" ? toGroupMessageContext(raw as GroupMessageEvent) : toC2CMessageContext(raw as C2CMessageEvent)
     log.info(`[${appId}] 入站消息 ${msg.kind} id=${message.msgId}`)
-    // 活跃期防重：同 id 并发/重入丢弃，处理完成后释放
-    if (activeMsgIds.has(message.msgId)) return
-    activeMsgIds.add(message.msgId)
-    try {
-      if (!message.content && !message.attachments?.length) {
-        if (raw.content?.trim()) {
-          // 纯表情消息：放行给 bridge 的有据提示路径
-          await options.onMessage(message)
-        } else {
-          log.info(`${msg.kind === "group" ? "空群消息丢弃" : "空消息丢弃"}（无内容无附件）: ${message.msgId}`)
-        }
-        return
-      }
-      await options.onMessage(message)
-    } finally {
-      activeMsgIds.delete(message.msgId)
-    }
+    // 受理口径（活跃期防重、空消息丢弃、纯表情放行）在 gateway-policy，与手写网关实现是同一份
+    await deliverInboundMessage({ kind: msg.kind, message, rawContent: raw.content }, activeMsgIds, options.onMessage, {
+      info: (line) => log.info(line),
+    })
   }
 
   function handleInteraction(event: InteractionEvent, _eventId: string): void {
     snapshot.lastEventAt = Date.now()
-    // 先分发（业务的同步前缀须在回应之前完成），不等待其异步结果；同步抛出的异常只记日志
-    void Promise.resolve()
-      .then(() => options.onInteraction?.(event))
-      .catch((error) => log.error(`互动业务分发失败: ${errorText(error)}`))
-    if (event?.id) {
-      void deps.acknowledge(event.id).catch((error) => log.error(`互动响应失败: ${errorText(error)}`))
-    }
+    dispatchInteraction(event, {
+      onInteraction: options.onInteraction,
+      acknowledge: deps.acknowledge,
+      onError: (line) => log.error(line),
+    })
   }
 
   const connection = new SdkGatewayConnection({
