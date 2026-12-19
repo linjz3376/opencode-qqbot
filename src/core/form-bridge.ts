@@ -248,14 +248,17 @@ export function buildFieldKeyboard(form: FormInfo, field: FieldLike, _ownerOpeni
   const opts = field.options
   if (!opts?.length) return null
   if (field.type !== "string" && field.type !== "multiselect") return null
-  const buttons: KeyboardButton[] = opts.slice(0, 20).map((opt) => ({
-    id: `form-${form.id}-${opt.value}`.slice(0, 64),
+  const buttons: KeyboardButton[] = opts.slice(0, 20).map((opt, index) => ({
+    // 按钮 id 只用 ASCII：含中文、空格或括号的 id 会被平台以「rows.buttons.id 无效」整条拒收
+    id: `form-${form.id.replace(/[^A-Za-z0-9_-]/g, "")}-${index}`.slice(0, 64),
     render_data: { label: clipButtonLabel(opt.label), visited_label: clipButtonLabel(`✓ ${opt.label}`), style: 1 },
     // permission 形状对齐腾讯 P0（{type:2} 不带 specify_user_ids，同审批卡；
     // 平台校验收敛后冲突形状会导致客户端不渲染键盘）。
     action: {
       type: 1,
       permission: { type: 2 },
+      // 每个按钮限点一次（同腾讯官方参考实现）：点选后由客户端置为已访问态
+      click_limit: 1,
       data: encodeFormButton({ t: "form", f: form.id, k: field.key, v: opt.value }),
     },
     // 同卡分组互斥：固定的短纯字母值，点一个后其余由客户端置灰
