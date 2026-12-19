@@ -21,10 +21,10 @@ Built for production, not just message bridging: a self-healing watchdog, an aud
 | Two-way chat | QQ messages reach the OpenCode session; AI replies are pushed back to QQ (markdown rendering, long answers auto-split with table atoms intact and code-fence repair) |
 | Desktop session mirror | 📋 Digest card: the latest Q&A round of a desktop session is mirrored to QQ in real time (full text by default) |
 | Status cockpit | `/status` is the single dashboard — server/session/model/agent/observation/mirror/queue/logs in one view; `/status watch on|off` and `/status mirror on|off` are the only switches (tool-call milestones 🔧 + desktop digest mirror) |
-| **Permission approval** | OpenCode permission requests arrive as 🔐 four-button cards (allow once / always allow / reject / ignore). Taps take effect silently (the tapped button shows ✓/✗ via native visited state). The card also shows exactly which rule "always allow" will save. Text replies ("允许/总是/拒绝") work too |
+| **Permission approval** | OpenCode permission requests arrive as 🔐 official-style three-button cards (✅ allow once / ⭐ always allow / ❌ reject, one row). The tapped button shows a check mark, the others grey out and cannot be tapped again; text replies (allow / always / reject) also work, and the card states exactly which rule "always allow" will save |
 | **Form prompt bridge** | OpenCode Forms (single-choice / multi-choice / boolean / text) render as 📝 QQ cards — answer by tapping buttons or replying with a letter (A/B/C). Requests and forms from desktop-side turns are pushed as well (always-on watcher, 12s poll) |
 | Remote commands | `/new /stop /status /sessions /history /models /agents /rename /progress /queue /ledger /send /undo /amend /goal /compact /redo /btw` |
-| Busy-time steer | New messages while a turn is running merge into the current turn (official steer semantics — the default); enqueue explicitly with `/queue <text>`; classic FIFO via `QQ_BUSY_DEFAULT=queue` |
+| Busy-time choice | A text message arriving while a turn is running pops a choice card first: merge into the running task, or queue it after the turn ends (the default). `QQ_BUSY_DEFAULT=steer` restores auto-merge, `queue` queues directly; attachment messages skip the card and queue |
 | Goal mode | `/goal <objective>` passes through to the engine's goal mode with status-change notifications and kickoff attribution; `/goal` shows status, `pause|resume|clear` to control |
 | Rich media | Receive images (native attachments go to the AI for vision); **receive voice** (QQ's built-in ASR transcribes to text into the prompt for free); **receive text/PDF/Office documents** (txt/md/code inject directly, docx/xlsx/pptx extract text locally, PDF passes through; legacy doc/xls/ppt gets explicit conversion guidance); **send images/files** — the AI calls the native `qq_send_file` tool (path allowlist + idempotent dedupe + precise errors; `QQ_SEND_FILE:` marker retained as fallback) or you run `/send <path>`; 20MB limit |
 | Quote context | Long-press quote a message and ask — the AI sees the quoted content (our own replies are indexed too) |
@@ -34,7 +34,7 @@ Built for production, not just message bridging: a self-healing watchdog, an aud
 | Rendering fidelity | Ordered lists auto-convert `1.` → `1、` (QQ's renderer renumbers `N.` across paragraphs; `N、` is faithful), code blocks untouched, idempotent |
 | Self-healing | Startup race backoff, port-drift auto-discovery with hot base-swap, patrol alerts (QQ proactive messages), a production watchdog (OTP-style restart intensity, dual-signal liveness, 10s post-spawn re-spawn), zombie fencing (a process that still survives TERM/KILL — in practice one started from an elevated context, which the supervisor may not terminate — is fenced on the second patrol round: its locks are released, a replacement starts, and it exits by itself), single-instance lock with heartbeat + 60s self-check |
 | Auditability | Every watchdog kill decision lands in a dedicated JSONL audit log (`~/.openqq/kills.log`): the rationale (health snapshot), the action (pid + TERM/KILL escalation), and the consequence (new pid + restart counter) |
-| Security | fail-closed allowlist admission (non-listed users always rejected), download-domain allowlist, secret masking in logs, push content redaction, dangerous-command approval driven by OpenCode's permission rules (four-button cards) |
+| Security | fail-closed allowlist admission (non-listed users always rejected), download-domain allowlist, secret masking in logs, push content redaction, dangerous-command approval driven by OpenCode's permission rules (three-button cards) |
 
 ### What's new in v0.3.18
 
@@ -178,7 +178,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `/agents` | View or switch the agent |
 | `/rename <name>` | Rename the current session (local title only) |
 | `/progress` | Manual progress query: tool/failure stats and in-flight status (local event source, zero model calls) |
-| `/queue` | Busy queue: view / `clear` / `drop <n>` / `<text>` explicit enqueue (busy messages steer into the running turn by default; `QQ_BUSY_DEFAULT=queue` restores auto-queuing) |
+| `/queue` | Busy queue: view / `clear` / `drop <n>` / `<text>` explicit enqueue (busy text messages pop a choice card first: merge into the running task or queue) |
 | `/ledger` | Ledger view: snapshot / `check` reconcile / `settle <suffix> confirm` manual settle (orphans and in-flight traceable) |
 | `/send <path>` | Send a file/image from an allowlisted directory to QQ |
 | `/undo` | Official staged model: revert the last turn and restore files (a running turn is interrupted first); staged, `/redo` restores, next prompt auto-commits; receipt carries the reverted prompt |
@@ -198,9 +198,9 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_SESSION_IDLE_HOURS` | 6 | Idle session eviction threshold |
 | `QQ_INTERACTION_WATCH_SECONDS` | 12 | Always-on interaction watcher poll interval (0 = off) |
 | `QQ_INBOUND_DEDUPE_HOURS` | 24 | Replay guard window: a message the platform delivers again (RESUME catch-up, retries) is processed once within the window; a handler that fails releases its claim (0 = off) |
-| `QQ_BUTTON_GROUP` | form | Question cards put their buttons in one group, so QQ grays out the rest after a tap. `all` also groups approval cards (the platform has rejected that 2x2 layout before); `0` turns grouping off |
+| `QQ_BUTTON_GROUP` | form | Question and approval cards put their buttons in one group, so QQ grays out the rest after a tap; `0` turns grouping off for both |
 | `QQ_TRANSPORT` | unset | Unset or `sdk-full`: REST calls and the WebSocket gateway (connect, heartbeat, reconnect, session resume) go through the official SDK (`@tencent-connect/qqbot-nodejs`); this is the default. `sdk`: REST through the SDK, gateway on the hand-written layer. Anything else (`handwritten`, `off`): the hand-written layer for both, i.e. the rollback switch |
-| `QQ_BUSY_DEFAULT` | `steer` | Busy-time delivery, aligned with the official TUI (Enter steers): new messages merge into the running turn. Set `queue` for client-side FIFO queuing (legacy behavior) |
+| `QQ_BUSY_DEFAULT` | `ask` | Busy-time delivery, default: pop a choice card first ("merge into the running task" / "queue it"); the tapped button shows a check, the other greys out. `steer` merges into the running turn (official TUI Enter=steer); `queue` queues directly. Attachment messages skip the card and queue |
 | `QQ_REDISPATCH_MAX_AGE_MS` | 7200000 | Startup-reconcile auto-redispatch window for lost messages (0 = notify only; capped by the 24h ledger trim) |
 | `QQ_ACK_RECEIPT` | off | "Received, working on it" ack bubble (set `true`/`on`/`1` for debugging) |
 | `QQ_GATEWAY_STATE_MAX_HOURS` | 6 | Gateway session persistence window (older / RESUME-rejected falls back to IDENTIFY) |
@@ -278,7 +278,7 @@ src/bridge.ts  Orchestration facade + commands.ts + entry index.ts
 ## Tests
 
 ```bash
-npm run verify        # tsc + 56 unit suites (admission idempotency, gateway persistence, turn attribution, rendering adaptation, ledger recovery, watchdog decisions, kill-audit, notices, ...)
+npm run verify        # tsc + 113 unit suites (admission idempotency, gateway persistence, turn attribution, rendering adaptation, ledger recovery, watchdog decisions, kill-audit, notices, ...)
 npm run test:e2e      # five e2e suites (requires a running OpenCode service)
 ```
 
@@ -334,7 +334,7 @@ The QQ bridge is an adapter from "OpenCode interaction events" to "QQ interactio
 
 | Desktop interaction | QQ side today | Gap |
 |---|---|---|
-| Permission requests | ✅ Four-button cards (once/always/reject/ignore) + text replies + desktop-pending requests pushed too (always-on watcher, 12s) | None |
+| Permission requests | ✅ Official-style three-button cards (✅ allow once / ⭐ always allow / ❌ reject; tapped → check, others grey) + text replies + desktop-pending requests pushed too (always-on watcher, 12s) | None |
 | Single-field Form (choice/multi/bool/text) | ✅ Letter-button cards + text parsing + 30min TTL + form-journal persistence | None |
 | **Multi-field Form (Questions)** | ⚠️ Falls back to "please complete on desktop" (explicit degradation) | Per-field wizard is a candidate enhancement (not implemented) |
 | Future OpenCode interaction types | ⚠️ No alignment mechanism; patched one by one after the fact | Matrix acceptance: bridge with the version or register as "explicit degradation" — undefined states are not allowed |

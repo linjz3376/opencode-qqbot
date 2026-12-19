@@ -108,6 +108,8 @@
 | `sender.ts` | 发送管线：Markdown 化、长文分割、被动窗口 | 分条/节流/被动回复窗口（msgId 引用） |
 | `media.ts` | 附件下载与注入 | 超时/大小白名单/临时目录清场；语音消息 QQ 内置 ASR 零下载直通转写；≤2MB 图片转 data: URL 供桌面预览；通用 file 附件按文本/PDF/Office 分流——文本与 Office 提取文本以 `file://` 注入，PDF 原样注入并提示模型能力，legacy OLE Office 明确拒识 |
 | `types.ts` | 协议类型 | — |
+| `transport.ts` / `sdk-transport.ts` / `sdk-gateway.ts` | 传输层接缝与缺省实现：业务只依赖 `QQTransport`；`QQ_TRANSPORT` 未设或 `sdk-full` 时 REST 与网关都经官方 SDK（`@tencent-connect/qqbot-nodejs` 1.1.0），`sdk` 只换 REST，其余取值回退到手写实现 | SDK 侧补齐三处差异（2xx 空响应体按成功、429 退避、围栏咽喉）；token 只来自 SDK 的 TokenManager；网关的连接、心跳、重连、会话恢复交给 SDK，入站装配、受理口径、互动回应、围栏、会话文件、状态快照沿用本项目 |
+| `gateway-policy.ts`、`ack-retry.ts`、`rate-limit.ts`、`sent-receipts.ts` | 两种实现共用的策略，各只有一个出口：入站受理口径（同 msgId 活跃期防重、空消息与纯表情、互动先分发后回应）、互动回应鉴权失败重试、429 退避口径、发送回执分发 | 「同一能力一个出口」（2026-12-19 owner 复盘）：新策略先找出口，没有出口先建出口再修 |
 
 ### 3.2 OpenCode 对接层（`src/opencode/`）
 
@@ -156,7 +158,7 @@ gateway 事件 → inbound-dedupe（K1/K2 幂等）→ 命令分流（commands.t
 | K1 | msgId 原子认领（跨进程文件锁） | 同一 msgId 重复受理 → 静默拒（QQ 重推/重放不产生二次执行） |
 | K2 | 内容指纹（稳定尾段随机段） | 窗口内同内容 → 短提示拒；窗口外重投按重发处理 |
 
-**忙时语义（2026-11-23 owner 裁定）**：会话忙时新消息**默认 steer**——以官方 steer 语义并入当前在途回合（引擎注入，不打断执行），并回执「已并入当前任务」；`QQ_BUSY_DEFAULT=queue` 可切回客户端 FIFO 排队旧行为。steer 默认下的**显性入队动词**=`/queue <文本>`：把文本显式排进 FIFO，当前任务跑完后按队列语义执行。附件消息不走 steer（回落排队）。
+**忙时语义（2026-12-19 owner 裁定，取代 2026-11-23 的 steer 缺省）**：会话忙时新来的文字消息**先弹选择卡**（`core/busy-choice.ts`）：⏳ 正在执行任务 + 新消息预览 + 两键「并入当前任务」（逐条 steer 进在途回合，账按 steered 结清）/「排队等回复」（静默入队，回合结束按序执行）；没点到时回合结束按排队放行，卡片随之失效；同一 lane 后续忙时消息并入同一张卡；别人点的与失效点击忽略；附件消息不弹卡，照旧排队；`/stop`、`/queue clear` 连待选一并清掉。待选消息的台账阶段是 `held`（等多久都不判孤儿，`/queue` 显示待选择）。`QQ_BUSY_DEFAULT`：`ask`（缺省）/ `steer`（自动并入，官方 TUI 忙时 Enter=steer）/ `queue`（直接排队）。**显性入队动词**=`/queue <文本>`：把文本显式排进 FIFO，当前任务跑完后按队列语义执行。附件消息不走 steer（回落排队）。
 
 **队列（message-queue）**：每 lane 一条 FIFO（lane 粒度 = `QQ_LANE_SCOPE`，见 §2.3；owner 2026-11-14 裁定缺省 `per-session-peer` = 官方 per-peer 串行的会话级细腻化），每 lane 上限 20；僵尸/长回合只堵所在 lane。**入队即锚定 sessionId 快照，drain 按锚定会话派发**——排队期间绑定切走，消息仍回锚定会话执行（跟原会话，不跟漂移的绑定）；无绑定消息落 null lane，派发时经 getOrCreate 解析并按解析结果补锁。两条独立语义同时呈现——
 
@@ -166,6 +168,7 @@ gateway 事件 → inbound-dedupe（K1/K2 幂等）→ 命令分流（commands.t
 | 位置 `第M位` | 当前实际排队次序 | 出队/删除后前移 |
 
 入队回执：`已排队 #N（第M位，前面还有 X 条）`；拒绝回执（队列满）固定文案并指向 /queue。
+  **文件请求队列（core/request-queue，2026-12-19）**：发送文件、撤回消息、网关断线演练三种请求共用同一套机制——请求 `<id>.json` → 原子认领（改名 `.processing`）→ 解析（坏请求隔离为 `.bad.json` 并立刻回失败回执）→ 处理（抛错也回执）→ 回执 `<id>.result.json`（先写 `.tmp` 再改名）→ 归档 `.done`；启动时 `.processing` 归队、24h 前的回执归档。消费端只剩「怎么解析、怎么处理、既有回执怎么用」。
 
 **出站推送门（persona 面单活绑定，owner 2026-11-14 裁定）**：QQ 窗只呈现用户**当前绑定会话**的对话流——一切出站（直答/队列回执/摘要镜像/milestone 观察/审批卡/保险网告警）在投递时校验「锚定会话 = 当前绑定」；绑定已切走 → 本条不推（`[push-gate]` 日志留痕），只能经历史对话/桌面端回读。锚定会话随消息/事件携带（`ctx.anchorSessionId`，入队/派发时快照），门在 deliver 单点实施；审批卡与 nudge 告警走同一门（切走后不推，回合由 30min TTL 自然收尾）。
 
@@ -260,7 +263,7 @@ gateway 事件 → inbound-dedupe（K1/K2 幂等）→ 命令分流（commands.t
 |---|---|
 | 审批门 | 引擎侧请求-响应阻塞：工具停在裁决前（deferred）；steer 声明前台在场 → 门闭合；`permission.asked` 经 SSE 即时推送；REST reply 结算（once/always/reject）——**reject 即引擎以 DeclinedError 释放回合**（reply 本身就是释放，无需额外 cancel；同会话挂起请求整批一并 reject）；无匹配裁决 fail-closed（cancelled）；拒绝遇"他端已处理"冲突即告警（不静默）。**权限 REST 全链（list/reply/轮询/延迟闸反查）必须携带会话自身 location 上下文（`x-opencode-directory`），否则命中错误实例仓**（见下行） |
 | 权限实例上下文（2026-11-12 引擎 v2.2.6 源码考据定案） | 引擎待审批是 **per-location 实例内存仓**（core/permission.ts pending Map 随 Location 节点实例化）；HTTP 请求 location 上下文解析三规则：`location[directory]` 查询参数 > `x-opencode-directory` 头 > 服务端进程 cwd（server/location.ts requestRef）；`GET /permission/request` 只列**上下文实例**的待审；`GET /session/:id/permission` 由服务端按会话自身实例解析（跨实例天然正确）；桌面端 auto-approve（客户端本地设置）= `permission.asked` 事件驱动毫秒级回 once + 每次连接按目录全仓 sweep 批陈案 | 决定 bot 反查/轮询/回复三调用全部带会话目录；桌面「静默放行」与延迟闸共存是官方既定行为（非缺陷）；SSE 事件全局可达（与 REST 实例化是两条通道，事件信、列表盲的错配即 DEF-qqbot-20261112-1 根因） |
-| 审批卡片（card-approval） | 四键（允许一次/总是/拒绝/忽略）+ 文字裁决等价；intent 位 + 互动响应时限；过期按钮拒识；拒绝遇"他端已处理"冲突即告警（不静默）；发卡全链可取消——clearIfResolved/resolve/TTL 记 resolvedRecently，waitForDecision 与 pushExternal 发卡前后复查，sendApprovalCard 在 token 后、QQ API 前按 isCancelled 放弃，防“已处理通知先到、死卡后到” |
+| 审批卡片（card-approval） | 单行三键（✅ 允许一次 / ⭐ 总是允许 / ❌ 拒绝，2026-12-19 owner 定：QQ 官方审批卡样式；点中打勾回显、其余置灰不可再点、每人限点一次；「忽略」不再做成按钮，不点即忽略）+ 文字裁决等价；intent 位 + 互动响应时限；过期按钮拒识；拒绝遇"他端已处理"冲突即告警（不静默）；发卡全链可取消——clearIfResolved/resolve/TTL 记 resolvedRecently，waitForDecision 与 pushExternal 发卡前后复查，sendApprovalCard 在 token 后、QQ API 前按 isCancelled 放弃，防“已处理通知先到、死卡后到” |
 | 权限保险网（core/permission.ts） | 裁决等待的兜底：10min 无裁决告警、冲突裁决通知。**弹卡延迟闸 defer 判定反查必须带会话目录**（同实例仍悬置才推；弃推依据 = SSE `permission.replied` 事件 + 同实例反查双保险）；桌面开着时 auto-approve 秒回 → 反查已处置 → 不推卡（与桌面静默放行一致）；桌面关着时请求真悬置 → 反查命中 → QQ 卡接管审批。**死卡竞态防线**：replied/resolve/TTL 除清槽外还记 resolvedRecently，flushPermPush、waitForDecision、pushExternal、sendApprovalCard 全链复查；所有审批卡真正调 QQ API 前还经 `QQ_PERM_SEND_GRACE_MS`（默认 1000ms，与延迟判定窗合计 1500ms 总窗口，0 关闭）可取消发送窗，窗内被清直接弃发；平台无撤回 API，若仍迟到则日志归因且不补文字菜单。「已由X处理，QQ 审批自动关闭」回执只在审批提示（卡片或文字菜单）实际投递后发出——清槽时提示未投递则回执挂起，卡随后迟到投递成功（死卡）由发卡路径补发，始终未投递则静默（无卡可关不发回执）；跨重启恢复条目保持保守旧行为。**交互监听兜底（12s）用按会话端点 `GET /session/:id/permission`**（引擎按会话实例路由，FormLocationMiddleware 同款；只扫绑定会话——未绑定会话的待审本不推 QQ，零 directory 簿记）；**兜底发现的待审与 SSE asked 走同一弹卡延迟闸**（2026-11-28 架构收口：此前轮询直推绕过延迟闸，defer 窗语义不统一，1000-1500ms 延迟带决议会漏成死卡；闸按 uid+requestID 去重，两路径互不重复推卡） |
 | 表单桥（form-bridge） | REST 表单通道：渲染/回执/台账（form-journal）/孤儿表单作废 |
 | 提问（question-form） | 纯函数题库：schema 归一（合并 `*_custom`）、字母/序号/原文/自定义/多选解析；未答语义——可选题跳过（accept 部分答案）、必填题中止（cancel）；30min TTL，旧挂起提问作废防串线 |
@@ -337,7 +340,7 @@ actual  = mirrorUnsubs.keys()
 | 模块 | 设计 |
 |---|---|
 | instance-lock | 单实例锁：尝试模式 / 强制接管（心跳失踪判定）/ 锁 mtime 心跳 / 持锁 60s 自检自杀 |
-| bot-control | 生命周期原语：等空闲、在途计数、拉起（杀/停不在此实现，见 §3.9.1） |
+| bot-control | 生命周期原语：等空闲、在途计数、拉起（杀/停不在此实现，见 §3.9.1）。空闲判据只有一个出口 `countInflight`：QQ 在途台账里 state=inflight 的条数，加未过期的外部回合（绑定会话上由后台通知或桌面端发起的回合，登记处在 `core/external-turns`，30 分钟有效）；重启、停止、看门狗与插件巡检共用 |
 | bot-launcher | 运行时探测（bun/node）+ detached 拉起（windowsHide、环境剥离 QQ_*/OPENCODE_*/ALLOWED_USERS，**.env 单点**）；插件 dist 整目录部署 + 哈希对账（版本同一性）；进程内文件日志常开（core/file-log 双写 bot.out.log）；bot 入口解析按安装形态两套候选（插件形态 resolveBotEntry / CLI 形态 resolveInstalledBotEntry，含 dev 源码兜底） |
 | discovery | OpenCode 端口自动发现（netstat/ss 三分支+降级，401 诊断"凭据不匹配"） |
 | supervisor-election / patrol-audit | 监督通道租约选主（service > plugin，`/status` 巡检行的数据源）；巡检就绪/卸任审计文案（逐插件实例各记一次，写统一日志） |
@@ -390,7 +393,7 @@ actual  = mirrorUnsubs.keys()
 ### 3.10 入口、CLI 与插件引导器
 
 - `index.ts`：抢锁→写心跳→401 快速失败（连续 3 次认证被拒即退出释放锁）→连接检查→bridge→gateway；优雅关闭清定时器。
-- `openqq-main.ts` → `openqq-cli.js`：请求式重启/停止入口（杀/拉/停设计见 §3.9.1）；restart `--force` 跳过等空闲，stop 默认等空闲。
+- `openqq-main.ts` → `openqq-cli.js`：请求式重启/停止入口（杀/拉/停设计见 §3.9.1）；restart `--force` 跳过等空闲，stop 默认等空闲；`gateway-drop` 是网关断线演练（断开本进程全部网关连接一次，`core/gateway-drop-requests` 走文件请求队列，两次演练至少间隔 10 秒，CLI 在统一日志里核对每条连接重新就绪）。
 - `watchdog-main.ts` → `openqq-watchdog.js`：计划任务侧巡检入口（`--once` / `--loop`，设计见 §3.9.1）。
 - `service-main.ts`：自启注册（win32=schtasks / linux=systemd user / darwin=launchd，三平台生成器纯函数可测）；经 `openqq-cli service` 子命令路由。看门狗任务自愈：注册项钉的是缓存代次绝对路径，插件更新换代次后旧目录被清理即静默失效——插件加载时发现已注册任务的目标缺失或指向同 tag 旧代次，用本代次 CLI 重注册（`--interval-min` 透传原周期；只修不装，未注册绝不安装）；`service status` 把「已注册但目标失效」报为 FAIL，不混同「未注册」。
 - `notify.ts` → `openqq notify`：通知出队，独立可用。
@@ -453,7 +456,7 @@ appId——每角色独立 token 刷新/会话映射/bridge/网关连接/白名�
 - **双通道同源**：`bun run deploy:plugin`（构建→本地 pack→解包进 `~/.config/opencode/plugins/opencode-qqbot/`）；
   npm registry 通道产物逐字节一致。安装态兼容层：OpenCode 2.2.1 全局插件目录扫描器只认根级 exports 目标，
   故解包后覆盖最小 package.json（exports→./index.js）并生成根 index.js shim 转发 dist bundle（deploy 脚本内
-  哈希对账跳过这两件）；经 npm plugins 数组安装的用户不受影响。
+  哈希对账跳过这两件）；经 npm plugins 数组安装的用户不受影响。部署脚本不构建，开头与解包后各校验一次五件 dist 产物齐全，缺一拒绝部署（2026-12-19 实证：直接运行脚本跳过构建，哈希对账只比两边都有的文件，插件目录被清成没有 dist 约 1 分钟）。
 - **镜像与锚点回归**：组件测试覆盖期望集增删/幂等、多用户共绑、开关清空、绑定驱逐、标题降级、每分片 `ref_idx` 登记、TTL/LRU、跨用户/跨角色拒识、重启恢复；路由测试必须证明冲突、未知首片及未知续片在普通、忙时 steer、显式入队三条路径均为零引擎调用且台账结清；多分片故障注入必须证明中段失败后无全文重发、已发片锚点保留且同一全文被防重拦截。真实链路至少完成「切绑后桌面回合有摘要」「引用当前摘要可回复」「引用旧摘要不执行且提示可见」「重启后旧锚仍可判定」四例，并以 QQ UI、引擎会话历史、三类新日志和台账互证。
 - **验证门禁**：`bun run verify`（tsc + 全套件）全绿才可提交部署；部署后必复验日志/心跳/台账。
 - **日志规范**：结构化 `k=v` 行；队列/台账关键动作固定前缀（`[queue]`/`[journal]`）；文件日志常开 + 轮转。

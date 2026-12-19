@@ -19,10 +19,10 @@
 | 双向对话 | QQ 消息直达 opencode 会话，AI 回复推回 QQ（markdown 渲染、长文自动结构化分条：表格不拆散、代码块围栏自动修补） |
 | 桌面会话镜像 | 📋 摘要卡：桌面会话的最近一轮问答实时推送到 QQ（默认全文） |
 | 驾驶舱 | `/status` 单点总控——服务器/会话/模型/Agent/观察/镜像/队列/日志一屏尽收；`/status watch on|off` 与 `/status mirror on|off` 是观察与桌面摘要镜像的唯一开关（工具里程碑 🔧 推送） |
-| **权限审批** | opencode 发起权限请求 → QQ 收 🔐 四键卡片（允许一次/总是允许/拒绝/忽略），点按钮静默生效（点击后该按钮回显 ✓/✗，其余按钮保持原样），也可文字回复"允许/总是/拒绝" |
+| **权限审批** | opencode 发起权限请求 → QQ 收 🔐 官方样式三键卡片（✅ 允许一次 / ⭐ 总是允许 / ❌ 拒绝），点中的按钮打勾回显、其余置灰不可再点，也可文字回复"允许/总是/拒绝" |
 | **选择弹窗桥接** | opencode 的 Form（选择/多选/布尔/文本）→ QQ 📝 卡片，点按钮或回字母（A/B/C）作答；桌面端回合发起的审批/表单**同样**推送（常驻监听，12s 轮询，bot 空闲也收得到） |
 | 远程指令 | `/new /stop /status /sessions /history /models /agents /rename /progress /queue /ledger /send /undo /amend /goal /compact /redo /btw` |
-| 忙时 steer | 回合进行中收到新消息默认并入当前回合（官方 steer 语义）；`/queue <文本>` 显式排队；`QQ_BUSY_DEFAULT=queue` 切回经典 FIFO |
+| 忙时选择 | 回合进行中收到文字消息先弹选择卡问「并入当前任务 / 排队等回复」（缺省）；点「并入」立即插进当前任务，点「排队」等回合结束按序处理。`QQ_BUSY_DEFAULT=steer` 恢复自动并入，`queue` 直接排队；附件消息不弹卡，照旧排队 |
 | goal 模式 | `/goal <目标>` 直通引擎目标模式——状态变化通知 + kickoff 🎯 归属；`/goal` 查状态，pause/resume/clear 控制 |
 | 富媒体 | 收图（原生附件给 AI 看图）；**收语音**（QQ 内置 ASR 免费转文字进 prompt）；**收文本/PDF/Office 文档**（txt/md/代码等直接注入，docx/xlsx/pptx 本地提取文本，PDF 原样注入；旧版 doc/xls/ppt 明确指引转换）；**发图/发文件**——AI 调原生 `qq_send_file` 工具（路径白名单+幂等去重+精确错误，失败会告诉你可以发哪些根目录；`QQ_SEND_FILE:` 标记保留为降级通道）或 `/send <路径>`，20MB 上限 |
 | 引用上下文 | 长按引用某条消息提问，AI 能感知被引用的内容（我方回复也会入索引缓存） |
@@ -31,7 +31,7 @@
 | 重启恢复 | 网关 session/seq 落盘，重启优先 RESUME（服务端只补断线窗口，不重放 backlog）；在途台账启动对账——已答补投、在跑重挂、排队挂失只通知永不误派 |
 | 渲染保真 | 出站有序列表 `1.` 自动转 `1、`（QQ 渲染器对 `N.` 型会跨段续编，实测 `N、`/`一、` 完全保真），代码块内不动、幂等 |
 | 自恢复 | 开机竞态退避、端口漂移自动发现与热换基、巡检告警（QQ 主动消息）、看门狗进程守护、僵尸围栏（TERM/KILL 之后仍存活的进程——实战中是提权上下文拉起、巡检无权终止的 bot——连续两轮后登记围栏：清其锁、拉替身，原进程读到围栏后自行退出）、单实例锁心跳 + 60s 周期自检（锁被他人接管/锁文件消失 → 自杀退出，杜绝多实例暗跑） |
-| 安全 | fail-closed 名单准入（名单外一律拒绝）、下载域白名单、日志密钥打码、推送内容脱敏、危险命令审批由 opencode 权限表驱动（QQ 端四键直达） |
+| 安全 | fail-closed 名单准入（名单外一律拒绝）、下载域白名单、日志密钥打码、推送内容脱敏、危险命令审批由 opencode 权限表驱动（QQ 端三键直达） |
 
 ### v0.3.18 新特性
 
@@ -174,7 +174,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `/agents` | 查看或切换 Agent |
 | `/rename <名>` | 重命名当前会话（仅本地会话标题，不改服务端标题） |
 | `/progress` | 手动进度查询：工具调用/失败统计、当前在途状态（本地事件源，零模型调用） |
-| `/queue` | 忙碌队列：查看 / `clear` 清空 / `drop <编号>` 定点删除 / `<文本>` 显性入队（忙碌时消息默认 steer 并入当前任务，`QQ_BUSY_DEFAULT=queue` 可改回自动排队） |
+| `/queue` | 忙碌队列：查看 / `clear` 清空 / `drop <编号>` 定点删除 / `<文本>` 显性入队（忙碌时文字消息默认先弹选择卡问并入还是排队） |
 | `/ledger` | 台账视图：快照 / `check` 对账会话历史 / `settle <尾号> confirm` 人工结清（孤儿与在途可追溯） |
 | `/send <路径>` | 把白名单目录内的文件/图片发到 QQ |
 | `/undo` | 官方暂存模型：撤销上一回合并恢复文件（运行中先中止）；暂存态，`/redo` 可反悔，发新消息引擎自动提交；回执带被撤指令 |
@@ -194,9 +194,9 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_SESSION_IDLE_HOURS` | 6 | 闲置会话回收阈值 |
 | `QQ_INTERACTION_WATCH_SECONDS` | 12 | 常驻交互监听轮询间隔（0=关闭） |
 | `QQ_INBOUND_DEDUPE_HOURS` | 24 | 入站重放闸窗口：平台重放的同一条消息（RESUME 回补、重试）在窗口内只处理一次；处理失败会释放认领（0=关闭） |
-| `QQ_BUTTON_GROUP` | form | 问答卡的按钮同组，点一个后 QQ 把其余置灰。设 `all` 连审批卡也分组（2×2 布局此前被平台拒收过）；设 `0` 全部不分组 |
+| `QQ_BUTTON_GROUP` | form | 问答卡与审批卡的按钮同组，点一个后 QQ 把其余置灰；设 `0` 全部不分组（平台拒收时的应急开关） |
 | `QQ_TRANSPORT` | 未设 | 未设或 `sdk-full`：REST 请求与网关（连接、心跳、重连、会话恢复）都经官方 SDK（`@tencent-connect/qqbot-nodejs`），这是缺省；`sdk`：只把 REST 换成 SDK，网关仍为手写实现；其余取值（`handwritten`、`off`）：两者都用手写实现，即回退开关 |
-| `QQ_BUSY_DEFAULT` | `steer` | 忙时投递默认（对齐官方 TUI「忙时 Enter steers」）：新消息并入在途回合；设 `queue` 切回客户端 FIFO 排队（旧行为） |
+| `QQ_BUSY_DEFAULT` | `ask` | 忙时投递默认：先弹选择卡问「并入当前任务 / 排队等回复」（点中打勾、其余置灰不可再点）。设 `steer` 自动并入在途回合（对齐官方 TUI 忙时 Enter=steer）；设 `queue` 直接排队。附件消息不弹卡，照旧排队 |
 | `QQ_REDISPATCH_MAX_AGE_MS` | 7200000 | 启动对账时丢失消息的自动重派窗口（0=关闭自动重派只通知；受台账 24h 清账线封顶） |
 | `QQ_ACK_RECEIPT` | 关 | 受理即回执气泡「已收到，正在处理」（调试期设 `true`/`on`/`1` 开启） |
 | `QQ_GATEWAY_STATE_MAX_HOURS` | 6 | 网关会话持久化恢复窗口（超龄 / RESUME 被拒自动回退 IDENTIFY） |
@@ -274,7 +274,7 @@ src/bridge.ts  编排门面 + 命令系统 commands.ts + 入口 index.ts
 ## 测试
 
 ```bash
-npm run verify        # tsc + 56 个单元套件（受理幂等/网关持久化/回合归属/渲染适配/台账恢复等）
+npm run verify        # tsc + 113 个单元套件（受理幂等/网关持久化/回合归属/渲染适配/台账恢复等）
 npm run test:e2e      # 五套 e2e（需 opencode 服务在跑）
 ```
 
@@ -330,7 +330,7 @@ QQ 桥的本质是「opencode 交互事件 → QQ 交互原语」的适配器。
 
 | 桌面端交互类型 | QQ 侧现状 | 差距 |
 |---|---|---|
-| 权限审批（PermissionRequest） | ✅ 四键卡片（允许一次/总是/拒绝/忽略）+ 文字回复 + 桌面端挂起的审批同样推送（常驻监听 12s） | 无 |
+| 权限审批（PermissionRequest） | ✅ 官方样式三键卡片（✅ 允许一次 / ⭐ 总是允许 / ❌ 拒绝；点中打勾、其余置灰）+ 文字回复 + 桌面端挂起的审批同样推送（常驻监听 12s） | 无 |
 | 单字段 Form（单选/多选/布尔/文本） | ✅ 字母按钮卡片 + 文本解析 + 30min TTL + form-journal 持久化 | 无 |
 | **多字段 Form（Questions）** | ⚠️ 回退「请在桌面端完成」（明确降级） | 逐字段向导为候选增强（见提案，未实施） |
 | 未来 opencode 新增交互类型 | ⚠️ 无对齐机制，只能事后逐个补 | 按矩阵验收：要么随版本桥接、要么登记为「明确降级」，不允许出现未定义状态 |
