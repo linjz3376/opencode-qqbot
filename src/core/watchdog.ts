@@ -13,6 +13,7 @@ import { homedir } from "os"
 import { enforceLogBudget, logLimitsFromEnv, rotateLogIfNeeded } from "./log-rotate.js"
 import { releaseLocksOfPid } from "./instance-lock.js"
 import { readRuntimeVersion, shouldUpgradeRestart } from "./version-upgrade.js"
+import { clearFence, defaultFencePath, readFence, writeFence, type FenceRecord } from "./fence.js"
 
 /** 心跳超过 5 分钟未刷新 = 事件循环僵死（与既有看门狗阈值一致） */
 export const HEARTBEAT_STALE_MS = 5 * 60_000
@@ -299,7 +300,15 @@ export interface SupervisorPolicy {
   graceMs: number
   /** 监督者认领锁的有效期：持锁期间其他监督者让行 */
   claimTtlMs: number
+  /** 同一 pid 连续多少轮 TERM+KILL 无效后围栏并拉替身（缺省 2）；manual-stop 恒为 1（停止意图即权威） */
+  fenceAfterRounds?: number
+  /** 距首轮杀不动至少经过多久才围栏（缺省 4 分钟）：给瞬时卡顿一个巡检周期自行退出 */
+  fenceAfterMs?: number
 }
+
+/** 围栏缺省判据：同一 pid 连续 2 轮杀不动且距首轮满 4 分钟（给瞬时卡顿一个巡检周期自行退出） */
+export const DEFAULT_FENCE_AFTER_ROUNDS = 2
+export const DEFAULT_FENCE_AFTER_MS = 4 * 60_000
 
 export const DEFAULT_SUPERVISOR_POLICY: SupervisorPolicy = {
   cooldownMs: 2 * 60_000,
@@ -307,6 +316,8 @@ export const DEFAULT_SUPERVISOR_POLICY: SupervisorPolicy = {
   windowMs: 15 * 60_000,
   graceMs: 8_000,
   claimTtlMs: 90_000,
+  fenceAfterRounds: DEFAULT_FENCE_AFTER_ROUNDS,
+  fenceAfterMs: DEFAULT_FENCE_AFTER_MS,
 }
 
 export interface SupervisorState {
@@ -314,6 +325,8 @@ export interface SupervisorState {
   restartLog: number[]
   /** 上次 give-up 告警时间（30 分钟内不重复轰炸操作者） */
   alertedAt?: number
+  /** 杀不动记录（围栏判据）：同一 pid 首轮杀不死即登记，次轮仍杀不死且满 fenceAfterMs 则围栏 */
+  unkillable?: { pid: number; firstAt: number; rounds: number }
 }
 
 export type SuperviseAction =
@@ -378,6 +391,8 @@ export interface SuperviseDeps {
   claimPath?: string
   /** manual-stop 持有标记路径（测试注入临时文件；缺省 ~/.openqq/supervisor-hold.json） */
   holdPath?: string
+  /** 围栏记录路径（测试注入临时文件；缺省 ~/.openqq/fence.json） */
+  fencePath?: string
   /** 监督动作审计日志路径（测试注入临时文件，避免污染真实 watchdog.log） */
   auditLogPath?: string
   /**
@@ -519,6 +534,16 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
         /* 上报失败不阻断 */
       }
     }
+    // 围栏退役：被围栏进程已消失 → 清记录（pid 被复用时按 7 天 TTL 兜底清理）；
+    // 杀不动记录的 pid 已消失 → 清记录（防陈旧判据跨进程沿用）。
+    const fencePath = deps.fencePath ?? defaultFencePath()
+    const activeFence = readFence(fencePath)
+    if (activeFence && (!isAlive(activeFence.fencedPid) || now - activeFence.at > 7 * 24 * 3_600_000)) {
+      if (clearFence(fencePath)) {
+        audit(`围栏退役：pid=${activeFence.fencedPid} 已消失（generation=${activeFence.generation}）`)
+      }
+    }
+    if (state.unkillable && !isAlive(state.unkillable.pid)) delete state.unkillable
     const holdPath = deps.holdPath ?? defaultHoldPath()
     const hold = readSupervisorHold(holdPath)
 
@@ -630,6 +655,8 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
 
     // spawn / grace-kill-spawn
     let killedPid: number | null = null
+    // 被围栏的僵死进程 pid（本轮围栏拉新时非空：未终止，但已丧失实例锁与对外动作资格）
+    let fencedPid: number | null = null
     if (action.kind === "grace-kill-spawn" && action.killPid !== process.pid) {
       const pid = action.killPid
       // —— 杀前复核（2026-11-09 加固红线）：decide 与执行之间 bot 可能刚恢复心跳
@@ -675,34 +702,78 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
         }
       }
       if (alive) {
-        // 杀不动（TERM→KILL 后仍存活，通常为进程卡在内核态 I/O）：单实例约束下不拉替身，
-        // 但必须留决策审计并上报——此前只写统一日志一行，kills.log 无记录、操作者无感知，
-        // 僵尸存活期即停机期却无人知情。
-        const message =
-          `⚠️ QQBot 看门狗无法终止僵死进程 pid=${pid}（TERM 与 KILL 均无效，通常为进程卡在内核态 I/O）：` +
-          "按单实例约束本轮不拉起，巡检继续重试；该进程自行退出后下一轮自动恢复。若持续未恢复，请到机器上检查该进程（必要时重启机器）。"
+        // 杀不动（TERM→KILL 后仍存活，通常为进程卡在内核态 I/O）。带着它拉替身违反「恰好一个
+        // 可动作实例」，但永不拉起会让停机等于僵尸寿命（2026-12-19 135 实证：11 轮 give-up-kill、
+        // 停机 4 小时）。折中=围栏：首轮只登记并上报（给瞬时卡顿一个巡检周期自行退出）；同一 pid
+        // 连续满 fenceAfterRounds 轮且距首轮满 fenceAfterMs → 登记围栏、清其全部实例锁、拉替身。
+        // 被围栏进程解卡后由 fence 守卫（咽喉点+定时器）与 instance-lock 自检自行退出。
+        const prior = state.unkillable?.pid === pid ? state.unkillable : null
+        const rounds = (prior?.rounds ?? 0) + 1
+        const firstAt = prior?.firstAt ?? now
+        const explicitStop = deps.request === "manual-stop"
+        const fenceRounds = explicitStop ? 1 : (policy.fenceAfterRounds ?? DEFAULT_FENCE_AFTER_ROUNDS)
+        const fenceAfterMs = explicitStop ? 0 : (policy.fenceAfterMs ?? DEFAULT_FENCE_AFTER_MS)
+        const restartIntensity = `${state.restartLog.length}/${policy.maxRestarts}`
+        const healthSnapshot = {
+          lockPid: health.lockPid,
+          pidAlive: health.pidAlive,
+          heartbeatAgeMs: health.heartbeatAgeMs,
+          lockAgeMs: health.lockAgeMs,
+        }
+        const advice = "若持续未恢复，请到机器上检查该进程（必要时重启机器）。"
         appendKillLog({
           kind: "decision",
-          reason: `${action.reason}；目标 pid=${pid} TERM/KILL 均未终止`,
-          health: {
-            lockPid: health.lockPid,
-            pidAlive: health.pidAlive,
-            heartbeatAgeMs: health.heartbeatAgeMs,
-            lockAgeMs: health.lockAgeMs,
-          },
+          reason: `${action.reason}；目标 pid=${pid} TERM/KILL 均未终止（连续第 ${rounds} 轮）`,
+          health: healthSnapshot,
           killedPid: null,
           killEscalation: "unterminated",
           spawnedPid: null,
-          restartIntensity: `${state.restartLog.length}/${policy.maxRestarts}`,
+          restartIntensity,
           livenessVerdict: "unterminated",
           at: Date.now(),
         })
-        audit(`give-up-kill：pid=${pid} 无法终止（权限/系统级），本次不拉起`)
-        log(`[supervisor] give-up-kill：pid=${pid} 无法终止（权限/系统级），本轮不拉起并已上报`)
-        alertOnce(message)
-        return { action: "give-up", detail: `pid=${pid} 无法终止`, killedPid: null, spawnedPid: null }
+        if (rounds < fenceRounds || Date.now() - firstAt < fenceAfterMs) {
+          state.unkillable = { pid, firstAt, rounds }
+          try {
+            writeFileSync(statePath, JSON.stringify(state))
+          } catch {
+            /* 判据落盘失败不影响本轮结论 */
+          }
+          audit(`give-up-kill：pid=${pid} 无法终止（权限/系统级），第 ${rounds} 轮，本次不拉起`)
+          log(`[supervisor] give-up-kill：pid=${pid} 无法终止，第 ${rounds} 轮，本轮不拉起并已上报`)
+          alertOnce(
+            `⚠️ QQBot 看门狗无法终止僵死进程 pid=${pid}（TERM 与 KILL 均无效，通常为进程卡在内核态 I/O）：本轮不拉起。` +
+              (explicitStop ? "" : `同一进程连续 ${fenceRounds} 轮仍无法终止时将围栏它并拉起替身。`) +
+              advice,
+          )
+          return { action: "give-up", detail: `pid=${pid} 无法终止`, killedPid: null, spawnedPid: null }
+        }
+        // 围栏：登记 → 清其全部实例锁 → 落入公共路径（manual-stop 立 hold 不拉起；其余拉替身）
+        const record: FenceRecord = {
+          version: 1,
+          fencedPid: pid,
+          generation: Date.now(),
+          reason: action.reason,
+          at: Date.now(),
+          by: `supervisor pid=${process.pid}（${deps.request ?? "health-check"}）`,
+        }
+        writeFence(record, fencePath)
+        delete state.unkillable
+        fencedPid = pid
+        const cleared = releaseLocksOfPid(pid, dirname(deps.paths.lockPath))
+        audit(
+          `围栏：pid=${pid} 连续 ${rounds} 轮无法终止——已登记围栏（generation=${record.generation}），清其实例锁 ${cleared.length} 把${explicitStop ? "，保持停止" : "，拉起替身"}`,
+        )
+        log(`[supervisor] 围栏：pid=${pid} 连续 ${rounds} 轮无法终止，已登记围栏${explicitStop ? "并保持停止" : "并拉起替身"}`)
+        // 围栏是比首轮「杀不动」更严重的状态跃迁（替身已拉起），不受其 30 分钟去抖吞没；
+        // 围栏本身受重启强度上限约束，不会刷屏。
+        delete state.alertedAt
+        alertOnce(
+          `⚠️ QQBot 看门狗已围栏僵死进程 pid=${pid}（连续 ${rounds} 轮 TERM/KILL 无效）${explicitStop ? "并保持停止" : "并拉起替身"}；该进程解卡后将自行退出。${advice}`,
+        )
       }
-      killedPid = pid
+      // 仅确认死亡才记「已杀」；围栏落下的进程未终止，killedPid 必须为空（审计真实性）
+      if (!alive) killedPid = pid
     }
     // design §3.9.1 监督矩阵行 2「无锁 / 锁 pid 已死 → 清锁 → 拉起」：
     // 死 bot 的锁文件由监督者在拉起前清理。否则刚死（锁 mtime<30s）时
@@ -739,11 +810,13 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
       writeSupervisorHold(holdPath, action.reason, "openqq stop")
       const detail = killedPid
         ? `${action.reason}；已优雅停 pid=${killedPid}；锁已清；hold 已立（巡检不拉起）`
-        : `${action.reason}；锁已清；hold 已立（巡检不拉起）`
-      if (killedPid !== null) {
+        : fencedPid !== null
+          ? `${action.reason}；僵死 pid=${fencedPid} 已围栏（无法终止，解卡后自行退出）；锁已清；hold 已立（巡检不拉起）`
+          : `${action.reason}；锁已清；hold 已立（巡检不拉起）`
+      if (killedPid !== null || fencedPid !== null) {
         appendKillLog({
           kind: "decision",
-          reason: action.reason,
+          reason: fencedPid !== null ? `${action.reason}；僵死 pid=${fencedPid} 已围栏（未终止）` : action.reason,
           health: {
             lockPid: health.lockPid,
             pidAlive: health.pidAlive,
@@ -751,7 +824,7 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
             lockAgeMs: health.lockAgeMs,
           },
           killedPid,
-          killEscalation: "TERM",
+          killEscalation: fencedPid !== null ? "unterminated" : "TERM",
           spawnedPid: null,
           restartIntensity: `${state.restartLog.length}/${policy.maxRestarts}`,
           livenessVerdict: "stopped",
@@ -821,10 +894,10 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
       }
     }
     // 诛杀审计（决策可审计三问全要素）：杀戮级动作落 kills.log 专线
-    if (killedPid !== null || livenessVerdict !== "alive") {
+    if (killedPid !== null || fencedPid !== null || livenessVerdict !== "alive") {
       appendKillLog({
         kind: "decision",
-        reason: action.reason,
+        reason: fencedPid !== null ? `${action.reason}；围栏僵死 pid=${fencedPid}（未终止）后拉起替身` : action.reason,
         health: {
           lockPid: health.lockPid,
           pidAlive: health.pidAlive,
@@ -832,7 +905,7 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
           lockAgeMs: health.lockAgeMs,
         },
         killedPid,
-        killEscalation: killedPid !== null ? "TERM" : "n/a",
+        killEscalation: fencedPid !== null ? "unterminated" : killedPid !== null ? "TERM" : "n/a",
         spawnedPid: respawnPid ?? spawnedPid,
         restartIntensity: `${state.restartLog.length}/${policy.maxRestarts}`,
         livenessVerdict: livenessVerdict !== "alive" ? livenessVerdict : "alive",
@@ -840,10 +913,12 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
       })
     }
 
-    const detail = `${action.reason}；${killedPid ? `已优雅停 pid=${killedPid}；` : ""}已拉起 pid=${respawnPid ?? spawnedPid}${livenessVerdict !== "alive" ? `；${livenessVerdict}` : ""}`
-    // 审计分家（2026-11-09 加固红线）：「主动杀」与「验尸拉新」必须在日志里一眼可辨——
-    // 历史上两者同文案导致无声死亡无法归因（2026-11-09 他杀排查实证：审计缺陷遮蔽真凶）。
-    audit(killedPid ? `主动杀：${detail}` : `验尸拉新：${detail}`)
+    const fencedNote = fencedPid !== null ? `僵死 pid=${fencedPid} 已围栏（未终止，解卡后自退）；` : ""
+    const detail = `${action.reason}；${fencedNote}${killedPid ? `已优雅停 pid=${killedPid}；` : ""}已拉起 pid=${respawnPid ?? spawnedPid}${livenessVerdict !== "alive" ? `；${livenessVerdict}` : ""}`
+    // 审计分家（2026-11-09 加固红线）：「主动杀」「验尸拉新」「围栏拉新」必须在日志里一眼可辨——
+    // 历史上前两者同文案导致无声死亡无法归因（2026-11-09 他杀排查实证：审计缺陷遮蔽真凶）。
+    const auditLabel = killedPid ? "主动杀" : fencedPid !== null ? "围栏拉新" : "验尸拉新"
+    audit(`${auditLabel}：${detail}`)
     return { action: "restart", detail, killedPid, spawnedPid: respawnPid ?? spawnedPid }
   } finally {
     release()

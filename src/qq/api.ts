@@ -3,6 +3,7 @@
 //          acknowledgeInteraction, isTokenFresh, isAuthFailure, clearTokenCache, getTokenStatus
 // @pos:    qq层 - QQ Bot REST API 鉴权+请求封装 (Token singleflight + 后台刷新)
 import type { MessageContext } from "./types.js"
+import { fenceCheckpoint } from "../core/fence.js"
 
 const API_BASE = "https://api.sgroup.qq.com"
 const TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
@@ -243,6 +244,10 @@ export async function apiRequest<T = unknown>(
   body?: unknown,
   timeoutMs?: number,
 ): Promise<T> {
+  // 围栏咽喉：被监督者围栏的僵死实例解卡后不得再向 QQ 发出任何请求（未安装守卫的进程直通）
+  if (await fenceCheckpoint()) {
+    throw new Error(`fenced: 本实例已被监督者围栏，拒绝请求 [${path}]`)
+  }
   // 多角色：按 token 反查 appId 选 API 底座；查不到（legacy/外源 token）回退 env 开关
   const url = `${apiBase(resolveAppIdByToken(accessToken))}${path}`
   const headers: Record<string, string> = {

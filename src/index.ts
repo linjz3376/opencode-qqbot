@@ -20,6 +20,7 @@ import { startBackgroundTokenRefresh, stopBackgroundTokenRefresh } from "./qq/ap
 import { createBridge, type Bridge } from "./bridge.js"
 import { waitInstanceLock, acquireInstanceLock, INSTANCE_LOCK_DISABLED_ENV, type InstanceLock } from "./core/instance-lock.js"
 import { readPackageVersion, writeRuntimeVersion } from "./core/version-upgrade.js"
+import { createFenceGuard, installFenceGuard, readFenceAsync, FENCE_CHECK_INTERVAL_MS } from "./core/fence.js"
 
 // O1（2026-10-15）：开机竞态退避等待——桌面服务未就绪时 20s 重试、15 分钟
 // 上限。今晨实证（09:04–09:31）：fail-fast 秒退 → 看门狗 10 分钟粒度空转 4 次；
@@ -170,6 +171,22 @@ async function main(): Promise<void> {
   if (pkgVersion) writeRuntimeVersion(pkgVersion)
   const heartbeatTimer = setInterval(touchHeartbeat, 60_000)
   heartbeatTimer.unref?.()
+  // 僵尸围栏守卫（core/fence）：本进程若是被监督者围栏的僵死实例（杀不动、替身已拉起），
+  // 解卡后由 5s 定时器与出站咽喉点（QQ REST、网关建连）读到围栏并立即退出，把「可对外动作
+  // 的实例恰好一个」还给替身；instance-lock 的持锁自检是 60s 兜底。
+  const fenceGuard = createFenceGuard({
+    read: (path) => readFenceAsync(path),
+    onFenced: (record) => {
+      console.error(
+        `[index] 围栏命中：本进程 pid=${process.pid} 已被监督者围栏（${record.reason}，围栏于 ${new Date(record.at).toISOString()}），自行退出`,
+      )
+      process.exit(70)
+    },
+  })
+  installFenceGuard(fenceGuard)
+  const fenceTimer = setInterval(() => void fenceGuard.check(), FENCE_CHECK_INTERVAL_MS)
+  fenceTimer.unref?.()
+  void fenceGuard.check()
   // 事件循环漂移遥测（2026-11-09 心跳停滞事故）：预期每 30s 触发一次，
   // 实际延迟 = 定时器被事件循环推迟了多少。漂移 >5s 说明 loop 被卡住，
   // 心跳/审批 TTL 等所有定时器都会被同步推迟——直接输出证据。

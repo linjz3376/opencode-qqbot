@@ -4,6 +4,7 @@
 import WebSocket from "ws"
 import { acknowledgeInteraction, clearTokenCache, getAccessToken, getGatewayUrl } from "./api.js"
 import { clearGatewayState, loadGatewayState, saveGatewayState, GATEWAY_STATE_FILE } from "../core/gateway-state.js"
+import { fenceCheckpoint } from "../core/fence.js"
 import { UnhandledEventLog } from "../core/gateway-unhandled.js"
 import type {
   C2CMessageEvent,
@@ -553,6 +554,11 @@ export async function startGateway(options: GatewayOptions): Promise<GatewayCont
 
   const connect = async (): Promise<void> => {
     if (state.stopped || state.connecting) {
+      return
+    }
+
+    // 围栏咽喉：被围栏的僵死实例不得重建网关连接（否则会在替身之外形成第二个事件流）
+    if (await fenceCheckpoint()) {
       return
     }
 
