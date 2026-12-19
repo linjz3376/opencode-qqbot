@@ -41,9 +41,18 @@ export function messageTextOf(m: { content?: unknown; text?: unknown }): string 
   return ""
 }
 
-/** 忙时投递默认：owner 2026-11-23 裁定对齐官方（忙时 Enter steers）——steer 缺省；显式 queue 切回。 */
-export function resolveBusyMode(envValue: string | undefined): "steer" | "queue" {
-  return envValue?.trim().toLowerCase() === "queue" ? "queue" : "steer"
+/**
+ * 忙时投递默认（QQ_BUSY_DEFAULT）：
+ * - ask（缺省，owner 2026-12-19 裁定）：忙时来的文字消息先弹「并入当前任务还是排队」的选择卡，点了再处理；
+ * - steer：忙时新消息自动并入在途回合（官方 TUI「忙时 Enter steers」，2026-11-23 至 2026-12-19 的缺省）；
+ * - queue：忙时新消息直接排队，回合结束按序执行。
+ * 附件消息不能 steer，三种模式下都直接排队。非法值与未设同样取 ask。
+ */
+export function resolveBusyMode(envValue: string | undefined): "ask" | "steer" | "queue" {
+  const raw = envValue?.trim().toLowerCase()
+  if (raw === "queue") return "queue"
+  if (raw === "steer") return "steer"
+  return "ask"
 }
 
 /** goal 状态报文解析（纯函数）：引擎把 goal 状态走 500 CommandExecutionError 通道返回，

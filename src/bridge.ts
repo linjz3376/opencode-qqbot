@@ -75,6 +75,7 @@ import { truncate } from "./core/util.js"
 import { createDelivery, qqPromptHints, UNDELIVERED_NOTICE } from "./core/delivery.js"
 import { createNotifySink } from "./core/notify-sink.js"
 import { handleApprovalInteraction, sendApprovalCard } from "./core/card-approval.js"
+import { createBusyChoiceLedger, decodeBusyButtonData, previewOf, sendBusyChoiceCard, type HeldItem } from "./core/busy-choice.js"
 import { createFormBridge, renderFormPrompt } from "./core/form-bridge.js"
 import { recordMessage, resolveQuote, scopeKeyOf, extractEmbeddedQuote } from "./core/context-buffer.js"
 import {
@@ -509,6 +510,8 @@ export function createBridge(
   const activeIntents = new Map<string, string>()
   // Q1：忙碌消息队列（该用户当前回合结束后自动 drain）
   const msgQueue = new MessageQueue(QUEUE_MAX)
+  // 忙时选择卡：等用户点「并入」或「排队」的消息按 lane 登记（QQ_BUSY_DEFAULT=ask，缺省）
+  const busyChoice = createBusyChoiceLedger()
   const draining = new Set<string>()
   // 队列 drain 重入的 ctx → 队列编号（完成回执/诊断用；WeakMap 不阻回收）
   const queueIdOfCtx = new WeakMap<MessageContext, number>()
@@ -1425,8 +1428,16 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       for (const job of jobs) {
         if (job.ctx.msgId) inflight.settle(job.ctx.msgId, undefined, "cancelled")
       }
-      const n = msgQueue.clear(userId)
-      if (n > 0) console.log(`[queue] clear user=${userId.slice(0, 8)}… count=${n} settle=cancelled`)
+      // 忙时选择卡里等选择的消息一并清掉：它们不在内存队列里，但同样是「等着被处理」
+      let heldCount = 0
+      for (const choice of busyChoice.releaseUser(userId)) {
+        for (const item of choice.items) {
+          if (item.ctx.msgId) inflight.settle(item.ctx.msgId, undefined, "cancelled")
+          heldCount++
+        }
+      }
+      const n = msgQueue.clear(userId) + heldCount
+      if (n > 0) console.log(`[queue] clear user=${userId.slice(0, 8)}… count=${n} settle=cancelled${heldCount ? `（含待选择 ${heldCount} 条）` : ""}`)
       return n
     },
     drop: (userId: string, id: number): string => {
@@ -2324,28 +2335,37 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       }
 
       if (busyUsers.has(lane)) {
-        // 忙时默认=steer（owner 2026-11-23 裁定：对齐官方 TUI「忙时 Enter steers」；
-        // QQ_BUSY_DEFAULT=queue 切回客户端 FIFO 排队旧行为）——附件消息不走 steer
-        //（附件需完整派发管线下载加工），自动落排队。
-        if (resolveBusyMode(process.env.QQ_BUSY_DEFAULT) === "steer" && !ctx.attachments?.length) {
-          try {
-            const sidForSteer = anchorSid ?? sessions.getSession(ctx.userId)?.sessionId
-            if (sidForSteer) {
-              await client.session.prompt({
-                path: { id: sidForSteer },
-                body: { text: ctx.content, delivery: "steer" },
-              })
-              // 账侧：本条 msgId 由在途回合负责答复，steered 结清（孤儿收割不误伤）
-              if (ctx.msgId) inflight.settle(ctx.msgId, undefined, "steered")
-              steerMarks.mark(sidForSteer)
-              console.log(`[bridge] 忙时 steer 并入 lane=${shortId(sidForSteer)} msg=${shortId(ctx.msgId)}`)
-              await notifyUser(ctx, OWN_STEER_NOTICE)
-              return
-            }
-          } catch (error) {
-            // steer 被拒（引擎竞态/旧版）：落回下方排队路径，不丢消息
-            console.log(`[bridge] 忙时 steer 失败改排队 msg=${shortId(ctx.msgId)}: ${toErrorMessage(error)}`)
+        // 忙时行为（QQ_BUSY_DEFAULT，取值见 turn-correction.ts 的 resolveBusyMode）：
+        // - ask（缺省，owner 2026-12-19 裁定）：文字消息先弹选择卡，点了「并入」或「排队」再处理；
+        // - steer（owner 2026-11-23 裁定）：自动并入在途回合（官方 TUI「忙时 Enter steers」）；
+        // - queue：直接排队，回合结束按序执行。
+        // 附件消息不弹选择卡也不 steer（附件需完整派发管线下载加工），一律落排队。
+        const busyMode = resolveBusyMode(process.env.QQ_BUSY_DEFAULT)
+        const busySid = anchorSid ?? sessions.getSession(ctx.userId)?.sessionId
+        if (busyMode === "ask" && !ctx.attachments?.length && busySid) {
+          // 待选消息的受理账保持打开（stage=held）：并入时按 steered 结清，排队时转 queued；
+          // 一直没点到时，当前回合一结束在 finally 里按排队放行，消息不丢。
+          const choice = busyChoice.hold(lane, { ctx, anchorSid }, busySid)
+          if (ctx.msgId) inflight.markStage(ctx.msgId, "held")
+          if (choice.items.length === 1) {
+            const sent = await sendBusyChoiceCard({ appId: config.qq.appId, clientSecret: config.qq.clientSecret }, ctx, choice.id, previewOf(ctx.content))
+            if (sent) return
+            // 发卡失败：不再等选择，改走下面的排队路径（不丢消息）
+            busyChoice.release(lane)
+            if (ctx.msgId) inflight.markStage(ctx.msgId, "claimed")
+            console.log(`[busy-choice] 选择卡未发出，改走排队 msg=${shortId(ctx.msgId)}`)
+          } else {
+            console.log(`[busy-choice] 并入待选 lane=${shortId(busySid)} msg=${shortId(ctx.msgId)} count=${choice.items.length}`)
+            await notifyUser(ctx, `已加入待选（共 ${choice.items.length} 条），请点上一张卡片的按钮`)
+            return
           }
+        }
+        if (busyMode === "steer" && !ctx.attachments?.length && busySid) {
+          if (await steerIntoSession(ctx, busySid)) {
+            await notifyUser(ctx, OWN_STEER_NOTICE)
+            return
+          }
+          // steer 被拒（引擎竞态/旧版）：落回下方排队路径，不丢消息
         }
         // Q1（学习 pi-qqbot 队列 UX）：忙碌不再拒绝——FIFO 排队，回合结束自动执行
         // 自检补强：入队即下载附件——QQ 签名 URL 短时效，drain 时下载必过期
@@ -2636,6 +2656,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         // 会话隔离：释放本消息 lane；派发解析出的会话与锚定不同（null lane 新建会话）时一并释放
         busyUsers.delete(lane)
         if (sessionId && laneOf(ctx.userId, sessionId) !== lane) busyUsers.delete(laneOf(ctx.userId, sessionId))
+        // 忙时选择：回合已结束而用户还没点按钮——待选消息按排队放行（先到先执行），那张卡随之失效
+        const leftover = busyChoice.release(lane)
+        if (leftover) {
+          let released = 0
+          for (const item of leftover.items) if (await enqueueHeld(item)) released++
+          console.log(`[busy-choice] 回合结束放行 lane=${shortId(leftover.sessionId)} count=${leftover.items.length} queued=${released}`)
+          if (released > 0) await notifyUser(leftover.items[0]!.ctx, `当前任务已结束，你刚才的 ${released} 条消息按先后顺序继续处理`)
+        }
         if (activeIntents.get(lane) === intentKey) activeIntents.delete(lane)
         // 队列完成回执（默认关闭）：只对 drain 重入的条目发，普通消息不刷屏。
         const finishedQueueId = queueIdOfCtx.get(ctx)
@@ -2870,12 +2898,77 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     }
   }
 
+  /** 把一条消息并入在途回合（官方 steer）。成功=引擎已受理，账按 steered 结清；失败返回 false，调用方改走排队。 */
+  async function steerIntoSession(ctx: MessageContext, sessionId: string): Promise<boolean> {
+    try {
+      await client.session.prompt({ path: { id: sessionId }, body: { text: ctx.content, delivery: "steer" } })
+      // 账侧：本条 msgId 由在途回合负责答复，steered 结清（孤儿收割不误伤）
+      if (ctx.msgId) inflight.settle(ctx.msgId, undefined, "steered")
+      steerMarks.mark(sessionId)
+      console.log(`[bridge] 忙时 steer 并入 lane=${shortId(sessionId)} msg=${shortId(ctx.msgId)}`)
+      return true
+    } catch (error) {
+      console.log(`[bridge] 忙时 steer 失败 msg=${shortId(ctx.msgId)}: ${toErrorMessage(error)}`)
+      return false
+    }
+  }
+
+  /** 把一条待选消息排进它所在 lane 的队列（不发「已排队」长回执，由调用方汇总一句）。队列满时结清并告知。 */
+  async function enqueueHeld(item: HeldItem): Promise<boolean> {
+    const lk = laneOf(item.ctx.userId, item.anchorSid)
+    const queued = msgQueue.push(lk, item.ctx.userId, item.anchorSid ?? undefined, item.ctx)
+    if (!queued) {
+      if (item.ctx.msgId) inflight.settle(item.ctx.msgId, undefined, "queue-full") // 已回执即终态，不能留账让启动对账再次执行
+      console.log(`[busy-choice] 排队已满，拒收 msg=${shortId(item.ctx.msgId)} size=${msgQueue.size(lk)}/${QUEUE_MAX}`)
+      await notifyUser(item.ctx, formatQueueFullReceipt(QUEUE_MAX))
+      return false
+    }
+    if (item.ctx.msgId) {
+      inflight.markStage(item.ctx.msgId, "queued", { queueId: queued.job.id, enqueuedAt: queued.job.enqueuedAt, ...(item.anchorSid ? { sessionId: item.anchorSid } : {}) })
+    }
+    return true
+  }
+
+  /** 选择卡的按钮点击 → 并入当前任务或排队。返回 true=本域事件（失效点击也消费，不再交给别的域）。 */
+  function handleBusyChoiceInteraction(event: InteractionEvent): boolean {
+    const button = decodeBusyButtonData(event.data?.resolved?.button_data)
+    if (!button) return false
+    const clicker = event.user_openid ?? event.group_member_openid
+    // 先核对再取走：别人点了不能把主人的待选消息带走
+    const found = busyChoice.peek(button.r)
+    if (!found || found.userId !== clicker) {
+      // 没有待选（当前回合已结束、消息已放行）或点的不是待选消息的主人：卡片已失效，拒识
+      console.log(`[busy-choice] 忽略失效点击 choice=${shortId(button.r)} decision=${button.d}`)
+      return true
+    }
+    const choice = busyChoice.take(button.r)!
+    void (async () => {
+      const first = choice.items[0]!.ctx
+      if (button.d === "steer") {
+        let steered = 0
+        for (const item of choice.items) {
+          if (await steerIntoSession(item.ctx, choice.sessionId)) steered++
+          else await enqueueHeld(item) // 并入被拒：改排队，不丢消息
+        }
+        console.log(`[busy-choice] 并入 ${steered}/${choice.items.length} lane=${shortId(choice.sessionId)}`)
+        if (steered < choice.items.length) await notifyUser(first, `有 ${choice.items.length - steered} 条没能并入当前任务，已改为排队`)
+      } else {
+        let queued = 0
+        for (const item of choice.items) if (await enqueueHeld(item)) queued++
+        console.log(`[busy-choice] 排队 ${queued}/${choice.items.length} lane=${shortId(choice.sessionId)}`)
+        await notifyUser(first, queued > 0 ? `已排队 ${queued} 条，当前任务结束后按顺序处理` : formatQueueFullReceipt(QUEUE_MAX))
+      }
+    })().catch((error) => console.error("[busy-choice] 处理点击失败:", error))
+    return true
+  }
+
   return {
     handleMessage,
     eventStream,
     recoverInflightRounds,
     handleInteraction: (event) => {
       if (handleApprovalInteraction(event, perm)) return
+      if (handleBusyChoiceInteraction(event)) return
       void formBridge.handleButton(event)
     },
   }

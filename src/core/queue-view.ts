@@ -22,6 +22,7 @@ const PREVIEW = 32
 
 export type ViewStage =
   | "claimed"
+  | "held"
   | "queued"
   | "dispatched"
   | "running"
@@ -95,6 +96,7 @@ export interface QueueView {
 
 const STAGE_LABEL: Record<ViewStage, string> = {
   claimed: "派发中",
+  held: "待选择",
   queued: "排队中",
   dispatched: "已派发",
   running: "执行中",
@@ -123,6 +125,7 @@ const REASON_LABEL: Record<SettleReason, string> = {
 
 const STAGE_RANK: Record<InflightStage, number> = {
   claimed: 0,
+  held: 0,
   queued: 1,
   dispatched: 2,
   running: 3,
@@ -283,6 +286,12 @@ export function deriveQueueView(input: DeriveQueueViewInput): QueueView {
     if (hasDispatched || stageRank >= STAGE_RANK.dispatched) {
       dispatchedWithoutRuntime++
       dispatchedOthers.push(toViewEntry(entry, "dispatched"))
+      continue
+    }
+    // 待选择（忙时选择卡）：已受理，等用户点「并入」或「排队」，当前回合一结束就按排队放行。
+    // 等多久都由在途回合兜着，不算孤儿。
+    if (entry.stage === "held") {
+      claimed.push(toViewEntry(entry, "held"))
       continue
     }
     // 孤儿门槛：只有「从未进过派发」（claimed/queued 级）的超龄空账才算孤儿——

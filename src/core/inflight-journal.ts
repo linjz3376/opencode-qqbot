@@ -33,8 +33,8 @@ export interface InflightEntry {
   promptId?: string
   /**
    * 可观测细化阶段（2026-11-05 队列/台账可观测性）：
-   * claimed=已受理未入队 | queued=已入队 | dispatched=已派发未落 promptId
-   * running=执行中 | background=后台等待 | settled=已结清。
+   * claimed=已受理未入队 | held=已受理，等用户选择并入还是排队（忙时选择卡）| queued=已入队
+   * dispatched=已派发未落 promptId | running=执行中 | background=后台等待 | settled=已结清。
    * state 仍是权威二元态；stage 只做诊断，缺失时按 sessionId/promptId 推导。
    */
   stage?: InflightStage
@@ -54,7 +54,7 @@ export interface InflightEntry {
   resumeCount?: number
 }
 
-export type InflightStage = "claimed" | "queued" | "dispatched" | "running" | "background" | "settled"
+export type InflightStage = "claimed" | "held" | "queued" | "dispatched" | "running" | "background" | "settled"
 
 export type SettleReason =
   | "answered"
@@ -348,6 +348,7 @@ export function markInflightStage(
 ): boolean {
   const rank: Record<InflightStage, number> = {
     claimed: 0,
+    held: 0,
     queued: 1,
     dispatched: 2,
     running: 3,
