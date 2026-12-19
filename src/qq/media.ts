@@ -14,7 +14,7 @@ import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync, readFileSy
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { MessageAttachment } from "./types.js"
-import { sttConfigured, sttTranscribe } from "../core/stt.js"
+import { sttChain, sttConfigured, sttTranscribeChain } from "../core/stt.js"
 import { extractOfficeTextFromFile, isLegacyOfficePath, officeKindForPath } from "../core/office-text.js"
 
 export interface PromptFile {
@@ -173,20 +173,24 @@ export async function downloadQQAttachment(
     return { voice: att.asr_refer_text.trim() }
   }
   // AD（2026-11-23 学习参考）：QQ 内置 ASR 无转写 → 外部 STT 回退（hermes 双级链同款）。
-  // 需 QQ_STT_BASE_URL+QQ_STT_API_KEY 齐配（QQ_STT_MODEL 默认 whisper-1）；未配置保持
+  // 需 QQ_STT_BASE_URL+QQ_STT_API_KEY 齐配（QQ_STT_MODEL 默认 whisper-1），可再配 QQ_STT_FALLBACK_*
+  // 作第二级；事件带 voice_wav_url 时优先下 wav 版（外部 STT 多数解不了 silk/amr）。未配置保持
   // 既有「不支持」路径零变化。音频仍走 QQ 域白名单+token 重试，10MB 上限同图片口径。
   if (isVoice && sttConfigured()) {
     try {
-      if (!isAllowedDownloadHost(att.url)) return { failed: "下载域不在白名单" }
-      const name = att.filename || `voice-${Date.now()}.amr`
-      let res = await fetchWithTimeout(att.url, 15000)
+      // 外部 STT 多数解不了 QQ 的 silk/amr 原始音频：事件带 voice_wav_url（QQ 给的 wav 版）时优先用它
+      const wavUrl = att.voice_wav_url && isAllowedDownloadHost(att.voice_wav_url) ? att.voice_wav_url : ""
+      const audioUrl = wavUrl || att.url
+      if (!isAllowedDownloadHost(audioUrl)) return { failed: "下载域不在白名单" }
+      const name = wavUrl ? `voice-${Date.now()}.wav` : att.filename || `voice-${Date.now()}.amr`
+      let res = await fetchWithTimeout(audioUrl, 15000)
       if ((res.status === 401 || res.status === 403) && getAuth) {
-        res = await fetchWithTimeout(att.url, 15000, await getAuth())
+        res = await fetchWithTimeout(audioUrl, 15000, await getAuth())
       }
       if (!res.ok) return { failed: "语音下载失败" }
       const buf = new Uint8Array(await res.arrayBuffer())
       if (buf.byteLength > MAX_IMAGE_BYTES) return { failed: "语音超过 10MB 上限" }
-      const text = await sttTranscribe(buf, name, sttConfigured() as never)
+      const text = await sttTranscribeChain(buf, name, sttChain())
       return { voice: text }
     } catch {
       return { failed: "语音转写失败（外部 STT 未响应或识别为空）" }

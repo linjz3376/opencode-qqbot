@@ -191,6 +191,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 |---|---|---|
 | `QQ_ACTIVE_DAILY_LIMIT` | 100 | 主动消息日配额（QQ 官方限制 1000/天/关系，留余量） |
 | `QQ_PASSIVE_RIDE_WINDOW_MS` | 单聊 1800000 / 群 300000 | 主动降级前"骑"被动窗口的时间窗；设值则单聊与群聊都用它（0 关闭）。缺省取官方 dsh-qqbot 口径（私聊 30 分钟、群 5 分钟）；真机实证单聊 187 分钟前的消息仍可被动回复 |
+| `QQ_STT_BASE_URL` + `QQ_STT_API_KEY`（`QQ_STT_MODEL` 默认 whisper-1） | 未设 | QQ 内置 ASR 没给转写时的外部 STT 回退（OpenAI 兼容的 `/audio/transcriptions` 端点）；可再配 `QQ_STT_FALLBACK_BASE_URL`、`QQ_STT_FALLBACK_API_KEY`（`QQ_STT_FALLBACK_MODEL`）作第二级，主端点失败后落到它；事件带 wav 版语音地址时优先用它 |
 | `QQ_STREAM_STAGGER_MS` | 300 | 多片回复片间错峰（0=一次性全发） |
 | `QQ_SESSION_IDLE_HOURS` | 6 | 闲置会话回收阈值 |
 | `QQ_INTERACTION_WATCH_SECONDS` | 12 | 常驻交互监听轮询间隔（0=关闭） |
