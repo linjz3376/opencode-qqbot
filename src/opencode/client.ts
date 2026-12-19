@@ -175,6 +175,8 @@ export interface OpencodeClient {
   command: {
     /** 服务端命令注册表（GET /command）：只有表内名字才能走 session.command 直通 */
     list(): Promise<{ data?: unknown[] }>
+    /** 服务信息（GET /info）：引擎版本等；/status 展示用。原始响应不带 data 包装，两种形状都认 */
+    info(): Promise<{ data?: { version?: string } }>
   }
   config: {
     providers(): Promise<{ data?: unknown[] }>
@@ -532,6 +534,11 @@ export function createClient(baseUrl: string): OpencodeClient {
     command: {
       async list() {
         return json(await req("/command"))
+      },
+      async info() {
+        // /info 的原始响应是不带 data 包装的 { version, pid, … }；统一成 { data: { version } }
+        const body = (await json(await req("/info"))) as { version?: string; data?: { version?: string } }
+        return { data: { version: typeof body?.version === "string" ? body.version : body?.data?.version } }
       },
     },
 

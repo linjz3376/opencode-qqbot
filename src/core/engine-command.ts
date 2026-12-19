@@ -1,5 +1,6 @@
 // @input:  命令名、GET /command 注册表
-// @output: EngineCommandRoute, routeEngineCommand, ENGINE_COMMAND_USAGE
+// @output: EngineCommandRoute, routeEngineCommand, ENGINE_COMMAND_USAGE, registryCommandGateText,
+//          registryCommandAcceptedText
 // @pos:    core层 - 引擎命令路由（2026-12-06 ISSUE + owner 透传基准）：TUI 斜杠动作 ≠ 服务端命令。
 //
 // 背景：/compact /redo /btw 曾统一走 POST /session/{id}/command，但 2.4.4 命令注册表
@@ -28,4 +29,19 @@ export const ENGINE_COMMAND_USAGE: Record<string, string> = {
 
 export function unknownEngineCommandText(name: string, registry: readonly string[]): string {
   return `引擎不支持命令 /${name}（服务端注册表：${registry.join(" / ") || "空"}）。/compact /redo /btw 已走专用端点`
+}
+
+/**
+ * 注册表命令的执行前置（2026-12-20 指令集对照）：/review /init /automation 由引擎在当前会话跑一轮，
+ * 结果靠摘要镜像推送（与 goal 的 kickoff 回合同一通道）。镜像关着时结果到不了 QQ——返回指引文案，
+ * 调用方据此拒发；放行返回 null。goal 另有状态轮询通知，不受此门限制。
+ */
+export function registryCommandGateText(name: string, mirrorEnabled: boolean): string | null {
+  if (name === "goal" || mirrorEnabled) return null
+  return `📋 /${name} 的结果要经摘要镜像推送到 QQ：先发 /status mirror on 开启镜像，再发 /${name}`
+}
+
+/** 注册表命令发起后的回执：引擎对多数命令不回文本，如实说明结果从哪里来。 */
+export function registryCommandAcceptedText(name: string): string {
+  return `✅ /${name} 已发起（引擎无即时文本回执）；结果作为当前会话的回复，经摘要镜像推送到这里`
 }

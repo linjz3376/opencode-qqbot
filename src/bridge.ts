@@ -55,7 +55,13 @@ import { resolveBusyMode, buildAmendPrompt, selectAmendEntry, lastUserMessageId,
 import { SteerMarks, OWN_STEER_NOTICE, supersedeNoticeFor } from "./core/steer-notice.js"
 import { AbortMarks } from "./core/abort-marks.js"
 import { stageRevertWithAbort, type StageRevertOutcome } from "./core/undo-flow.js"
-import { routeEngineCommand, unknownEngineCommandText, ENGINE_COMMAND_USAGE } from "./core/engine-command.js"
+import {
+  routeEngineCommand,
+  unknownEngineCommandText,
+  registryCommandGateText,
+  registryCommandAcceptedText,
+  ENGINE_COMMAND_USAGE,
+} from "./core/engine-command.js"
 
 const QUEUE_MAX = 20 // Q1：忙碌队列上限（学习 pi-qqbot queue.max 默认）
 // 2026-11-05：队列完成回执（"队列 #N 完成（剩余 M 条）"）默认关闭——批量排空时
@@ -2096,6 +2102,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       if (route === "unknown") {
         return unknownEngineCommandText(name, await listCommandRegistry())
       }
+      // /review /init /automation 的结果靠摘要镜像推送：镜像关着时拒发并指引开启
+      const gate = registryCommandGateText(name, mirror.api.isEnabled())
+      if (gate) return gate
       const res = (await client.session.command({
         path: { id: session.sessionId },
         body: { name, text },
@@ -2118,7 +2127,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         }
         return "✅ goal 已执行（引擎无文本回执）。查状态再发 /goal；控制用 /goal pause|resume|clear。设定目标后会话自主续跑，进展会以普通回复推送到这里"
       }
-      return `✅ /${name} 已执行（引擎无文本回执）`
+      return registryCommandAcceptedText(name)
     } catch (error) {
       const msg = toErrorMessage(error)
       // 引擎把 goal 状态（paused/done 的完成度审计）走 500 CommandExecutionError

@@ -21,7 +21,7 @@
 | 驾驶舱 | `/status` 单点总控——服务器/会话/模型/Agent/观察/镜像/队列/日志一屏尽收；`/status watch on|off` 与 `/status mirror on|off` 是观察与桌面摘要镜像的唯一开关（工具里程碑 🔧 推送） |
 | **权限审批** | opencode 发起权限请求 → QQ 收 🔐 官方样式三键卡片（✅ 允许一次 / ⭐ 总是允许 / ❌ 拒绝），点中的按钮打勾回显、其余置灰不可再点，也可文字回复"允许/总是/拒绝" |
 | **选择弹窗桥接** | opencode 的 Form（选择/多选/布尔/文本）→ QQ 📝 卡片，点按钮或回字母（A/B/C）作答；桌面端回合发起的审批/表单**同样**推送（常驻监听，12s 轮询，bot 空闲也收得到） |
-| 远程指令 | `/new /stop /status /sessions /history /models /agents /rename /progress /queue /ledger /send /undo /amend /goal /compact /redo /btw` |
+| 远程指令 | `/new /stop /status /sessions /history /models /agents /rename /progress /queue /ledger /send /undo /amend /goal /compact /redo /btw /review /init /automation` |
 | 忙时选择 | 回合进行中收到文字消息先弹选择卡问「并入当前任务 / 排队等回复」（缺省）；点「并入」立即插进当前任务，点「排队」等回合结束按序处理。`QQ_BUSY_DEFAULT=steer` 恢复自动并入，`queue` 直接排队；附件消息不弹卡，照旧排队 |
 | goal 模式 | `/goal <目标>` 直通引擎目标模式——状态变化通知 + kickoff 🎯 归属；`/goal` 查状态，pause/resume/clear 控制 |
 | 富媒体 | 收图（原生附件给 AI 看图）；**收语音**（QQ 内置 ASR 免费转文字进 prompt）；**收文本/PDF/Office 文档**（txt/md/代码等直接注入，docx/xlsx/pptx 本地提取文本，PDF 原样注入；旧版 doc/xls/ppt 明确指引转换）；**发图/发文件**——AI 调原生 `qq_send_file` 工具（路径白名单+幂等去重+精确错误，失败会告诉你可以发哪些根目录；`QQ_SEND_FILE:` 标记保留为降级通道）或 `/send <路径>`，20MB 上限 |
@@ -181,6 +181,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `/amend <补充>` | 忙时插话并入当前任务（官方 steer 语义）；也可 `/queue <文本>` 显式排队 |
 | `/goal <目标>` | 官方目标模式（引擎内置，v2.2.1+）：会话自主推进直到达成/卡住；`/goal` 查状态，`pause`/`resume`/`clear` 控制 |
 | `/compact` `/redo` `/btw` | 官方引擎端点直通：压缩会话 / 恢复撤销 / 侧问（不写会话上下文） |
+| `/review` `/init` `/automation` | 官方引擎注册表命令透传（TUI 同名）：审查代码改动 / 引导生成 AGENTS.md / 本项目自动化定时任务；结果经摘要镜像推送（需 `/status mirror on`，镜像关着时拒发并指引开启） |
 
 > 更名与退役（v0.3.28 起）：`/cancel` 已退役 → 中止请用 `/stop`（TUI 无中止 slash，对齐 QQ 官方插件命名）；`/watch` `/mirror` 已退役 → 开关用 `/status watch|mirror on|off`。旧名照发仍会收到迁移提示，不静默失效。
 

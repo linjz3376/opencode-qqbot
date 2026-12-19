@@ -1,6 +1,6 @@
 // @input:  ./config, ./qq/types, ./core/model-ref, ./opencode/* (client, sessions)
 // @output: isCommand, handleCommand, handlePendingSelection, CommandContext, PendingSelection
-// @pos:    根层 - 命令系统: /new /stop /status /sessions /help /models /agents /rename /history /send /progress /queue /ledger /goal /compact /redo /btw /undo /amend
+// @pos:    根层 - 命令系统: /new /stop /status /sessions /help /models /agents /rename /history /send /progress /queue /ledger /goal /compact /redo /btw /undo /amend /review /init /automation
 import type { Config } from "./config.js"
 import type { MessageContext } from "./qq/types.js"
 import type { OpencodeClient, SessionMessage } from "./opencode/client.js"
@@ -10,6 +10,7 @@ import { sendLocalFile } from "./core/send-media.js"
 import { fileLogStatus } from "./core/file-log.js"
 import { formatSupervisorStatus, readSupervisorLease } from "./core/supervisor-election.js"
 import { allGatewayStatuses, formatGatewayStatus } from "./qq/gateway.js"
+import { readPackageVersion } from "./core/version-upgrade.js"
 import {
   type ModelRef,
   parseModelRef,
@@ -32,6 +33,8 @@ export interface WatchApi {
 export interface MirrorApi {
   set: (enabled: boolean) => string
   status: () => string
+  /** 当前是否开启（引擎注册表命令 /review /init /automation 的结果靠镜像推送） */
+  isEnabled: () => boolean
 }
 
 // Q1：忙碌队列 API（bridge 实现：FIFO + drain + 控制命令）
@@ -154,6 +157,12 @@ export async function handleCommand(ctx: MessageContext, cmdCtx: CommandContext)
       return cmdCtx.engineCommand(ctx.userId, "redo", parsed.args)
     case "btw": // 官方专用端点：侧问（POST /session/{id}/generate，不写入会话历史）
       return cmdCtx.engineCommand(ctx.userId, "btw", parsed.args)
+    // 引擎注册表命令（官方 TUI 同名；owner 2026-12-06 透传基准：不改语义）：由引擎在当前会话跑一轮，
+    // 结果经摘要镜像推送到 QQ（镜像关着时 bridge 拒发并指引开启，不让用户等一个不会来的结果）
+    case "review": // 审查代码改动 [commit|分支|PR]，缺省未提交改动
+    case "init": // 引导式生成项目的 AGENTS.md
+    case "automation": // 创建/查看/更新/暂停/恢复/删除本项目的自动化定时任务
+      return cmdCtx.engineCommand(ctx.userId, parsed.name, parsed.args)
     case "queue":
       return handleQueue(ctx, parsed.args, cmdCtx)
     case "ledger":
@@ -414,6 +423,7 @@ async function handleStatus(ctx: MessageContext, args: string, cmdCtx: CommandCo
     : "未知（引擎未返回默认模型）"
 
   const openCodeStatus = await getOpenCodeStatus(cmdCtx.client)
+  const engineInfo = await fetchEngineInfo(cmdCtx.client)
   const qqStatus = await getQQStatus(cmdCtx)
   const log = fileLogStatus()
   const logLine = log
@@ -425,8 +435,9 @@ async function handleStatus(ctx: MessageContext, args: string, cmdCtx: CommandCo
     : "日志：未启用（QQ_LOG_FILE=off）"
 
   return [
+    `插件：opencode-qqbot ${readPackageVersion(import.meta.url) ? `v${readPackageVersion(import.meta.url)}` : "版本未知"}（进程已运行 ${uptimeText(process.uptime())}）`,
     "OpenCode 状态",
-    `服务器：${openCodeStatus}`,
+    `服务器：${openCodeStatus}${engineInfo.version ? `（引擎 v${engineInfo.version}，${engineInfo.rttMs}ms）` : ""}`,
     `QQ 鉴权：${qqStatus}`,
     `网关：${allGatewayStatuses().map((item) => formatGatewayStatus(item)).join("；") || "未启动"}`,
     `会话：${sessionInfo.sessionId ? `${sessionInfo.title ?? "未命名会话"} (${sessionInfo.sessionId})` : "未创建"}`,
@@ -593,6 +604,25 @@ async function handleHistory(ctx: MessageContext, args: string, cmdCtx: CommandC
 
 async function ensureSession(userId: string, cmdCtx: CommandContext): Promise<void> {
   await cmdCtx.sessions.getOrCreate(userId)
+}
+
+/** 进程运行时长的中文表述（/status 展示） */
+export function uptimeText(seconds: number): string {
+  const mins = Math.max(0, Math.floor(seconds / 60))
+  const h = Math.floor(mins / 60)
+  const m = mins % 60
+  return h > 0 ? `${h} 小时 ${m} 分` : `${m} 分`
+}
+
+/** 引擎信息（GET /info）：版本与往返耗时；取不到都为 null（/status 不因它失败） */
+async function fetchEngineInfo(client: OpencodeClient): Promise<{ version: string | null; rttMs: number | null }> {
+  try {
+    const t0 = Date.now()
+    const res = await client.command?.info?.()
+    return { version: typeof res?.data?.version === "string" ? res.data.version : null, rttMs: Date.now() - t0 }
+  } catch {
+    return { version: null, rttMs: null }
+  }
 }
 
 async function getOpenCodeStatus(client: OpencodeClient): Promise<string> {
@@ -792,6 +822,9 @@ export function buildHelpText(): string {
     "/help - 查看帮助",
     "/models - 列出可用模型｜/models <provider/model[#强度]> 切换（session 级）｜/models <序号>#<强度> 只调推理强度",
     "/agents - 列出可用 Agent｜/agents <name> 切换",
+    "/review [commit|分支|PR] - 审查代码改动（缺省未提交改动；引擎注册表命令，结果经摘要镜像推送，需 /status mirror on）",
+    "/init - 引导式生成项目的 AGENTS.md（引擎注册表命令，结果同样经摘要镜像推送）",
+    "/automation <要求> - 创建/查看/更新/暂停/恢复/删除本项目的自动化定时任务（引擎注册表命令，结果同样经摘要镜像推送）",
     "/rename <name> - 重命名当前会话",
     "/history [N] - 查看当前会话最近 N 轮历史（默认 3，最多 10）",
     "/send <路径> - 把白名单目录内的文件/图片发到 QQ",
