@@ -1,4 +1,5 @@
-// @input:  fs/path/crypto + ./storage (storageRoot) + ./send-media (sendLocalFile/normalizeLocalPath)
+// @input:  node:fs/path/crypto + ./storage (storageRoot) + ./send-media (sendLocalFile/normalizeLocalPath)
+//          + ./request-queue (writeRequest/awaitResult/startRequestQueue)
 // @output: SendFileRequest, SendFileResult, sendRequestsDirFor, findQQBinding, dedupeKeyOf,
 //          writeSendRequest, awaitSendResult, startSendRequestConsumer
 // @pos:    core - AI→QQ 出站发送的文件队列协议（qq_send_file 工具化，owner 2026-11-23 批准）
@@ -9,11 +10,12 @@
 // outbox 离线通知同构，满足状态落盘红线，不新增端口与攻击面。
 // 权威安全校验（白名单/拒识名单/20MB 上限）只在 bot 侧 sendLocalFile 内执行——
 // 插件宿主与 bot 的 process.cwd() 不同，白名单绝不在插件侧预判。
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
 import { storageRoot } from "./storage.js"
 import { normalizeLocalPath, sendLocalFile } from "./send-media.js"
+import { awaitResult, startRequestQueue, writeRequest } from "./request-queue.js"
 import type { MessageContext } from "../qq/types.js"
 
 export interface SendFileRequest {
@@ -70,35 +72,16 @@ export function dedupeKeyOf(sessionId: string, normalizedPath: string, st: { mti
 }
 
 export function writeSendRequest(dir: string, req: SendFileRequest): string {
-  mkdirSync(dir, { recursive: true })
-  const tmp = join(dir, `${req.id}.tmp`)
-  writeFileSync(tmp, JSON.stringify(req), "utf-8")
-  renameSync(tmp, join(dir, `${req.id}.json`))
-  return join(dir, `${req.id}.json`)
+  return writeRequest(dir, req)
 }
 
-/** 插件侧等回执：轮询 <id>.result.json；超时/取消返回 null（结果未知如实上报，不编造）。 */
-export async function awaitSendResult(
+/** 插件侧等回执：超时/取消返回 null（结果未知如实上报，不编造）。 */
+export function awaitSendResult(
   dir: string,
   id: string,
   opts: { timeoutMs?: number; intervalMs?: number; signal?: AbortSignal } = {},
 ): Promise<SendFileResult | null> {
-  const timeoutMs = opts.timeoutMs ?? 45_000
-  const intervalMs = opts.intervalMs ?? 500
-  const file = join(dir, `${id}.result.json`)
-  const deadline = Date.now() + timeoutMs
-  for (;;) {
-    if (existsSync(file)) {
-      try {
-        return JSON.parse(readFileSync(file, "utf-8")) as SendFileResult
-      } catch {
-        // 结果文件写半截（原子 rename 前不应发生）——下一轮再读
-      }
-    }
-    if (opts.signal?.aborted) return null
-    if (Date.now() >= deadline) return null
-    await new Promise((r) => setTimeout(r, intervalMs))
-  }
+  return awaitResult<SendFileResult>(dir, id, opts)
 }
 
 export interface SendRequestConsumerOptions {
@@ -114,16 +97,14 @@ export interface SendRequestConsumerOptions {
 }
 
 /**
- * bot 侧消费器：轮询请求目录 → 逐条发送 → 结果回写。
- * 幂等：启动时从既有 result 文件重建去重账（重启不洗白）；同 dedupeKey 直接回旧结果不重发。
- * 坏请求改名 .bad.json 防毒丸卡队列；返回停止函数。
+ * bot 侧消费器：认领、解析、回执、崩溃恢复由 core/request-queue 承担，这里只剩发送业务。
+ * 幂等：启动时从既有回执重建去重账（重启不洗白）；同 dedupeKey 直接回旧结果不重发。
  */
 export function startSendRequestConsumer(opts: SendRequestConsumerOptions): () => void {
   const dir = opts.dir ?? sendRequestsDirFor(opts.appId)
-  const intervalMs = opts.intervalMs ?? 1500
   const log = opts.log ?? (() => {})
   const seen = new Map<string, SendFileResult>()
-  // 去重账保留窗（P3，2026-12-19）：与 result 文件 24h 保留同口径——超窗条目修剪，
+  // 去重账保留窗（P3，2026-12-19）：与回执文件 24h 保留同口径——超窗条目修剪，
   // 同键重试将真实重发（文件重发语义合理）；防长 uptime 下 seen 账无上限增长。
   const DEDUPE_RETENTION_MS = 24 * 60 * 60_000
   let lastSeenPruneAt = Date.now()
@@ -133,96 +114,48 @@ export function startSendRequestConsumer(opts: SendRequestConsumerOptions): () =
       if ((r.at ?? 0) <= cutoff) seen.delete(key)
     }
   }
-  mkdirSync(dir, { recursive: true })
-  // 启动重建去重账 + 清理 24h 前结果文件（先读后删，重启不重复发）
-  for (const f of readdirSync(dir)) {
-    if (!f.endsWith(".result.json")) continue
-    const full = join(dir, f)
-    try {
-      const result = JSON.parse(readFileSync(full, "utf-8")) as SendFileResult & { dedupeKey?: string }
-      const key = (result as { dedupeKey?: string }).dedupeKey
-      if (key) seen.set(key, result)
-      if (Date.now() - statSync(full).mtimeMs > 24 * 60 * 60_000) renameSync(full, full + ".old")
-    } catch {
-      // 单文件损坏忽略
-    }
-  }
-  pruneSeen()
-  // 崩溃恢复（2026-11-30 原子认领配套）：上次消费中途进程死亡的 .processing 归队重试——
-  // 已有 result 的由 seen 去重不重复发；无 result 的重走发送（认领语义下进程死亡即发送未完成）。
-  for (const f of readdirSync(dir)) {
-    if (!f.endsWith(".json.processing")) continue
-    try {
-      renameSync(join(dir, f), join(dir, f.slice(0, -".processing".length)))
-    } catch {
-      // 单文件恢复失败忽略
-    }
-  }
   const sendFile =
     opts.sendFile ?? ((ctx: MessageContext, path: string) => sendLocalFile(ctx, path, { getToken: opts.getToken }))
 
-  async function consumeOne(file: string): Promise<void> {
-    const full = join(dir, file)
-    // 原子认领（2026-11-30 重复投递事故，135 实战：一次 qq_send_file 两条文件消息）：
-    // 先把请求本体改名 .processing 再处理——认领失败（ENOENT）= 已被其他消费 tick 认领，
-    // 直接跳过。此前「先发送后归档」：发送期间文件对后续 tick 仍可见、seen 账在发送后
-    // 才写，两个 tick 各自通过检查并各自发送（双 POST /messages），后改名者报 ENOENT。
-    const claimed = join(dir, `${file}.processing`)
-    try {
-      renameSync(full, claimed)
-    } catch {
-      return // 已被其他 tick 认领
-    }
-    let req: SendFileRequest
-    try {
-      req = JSON.parse(readFileSync(claimed, "utf-8")) as SendFileRequest
-    } catch {
-      renameSync(claimed, full + ".bad.json")
-      log(`[send-requests] 坏请求已隔离: ${file}`)
-      return
-    }
-    const prior = seen.get(req.dedupeKey)
-    const base: SendFileResult = { id: req.id, ok: true, at: Date.now() }
-    let result: SendFileResult
-    if (prior) {
-      result = { ...base, ok: prior.ok, detail: prior.detail, error: prior.error, deduped: true }
-    } else {
-      try {
-        const ctx = opts.ctxForUser(req.userId)
-        const detail = await sendFile(ctx, normalizeLocalPath(req.path))
-        result = { ...base, ok: true, detail }
-      } catch (error) {
-        result = { ...base, ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-      seen.set(req.dedupeKey, { ...result, dedupeKey: req.dedupeKey } as SendFileResult)
-    }
-    // 结果文件带上 dedupeKey 供重启后重建账；原子写
-    const payload = JSON.stringify({ ...result, dedupeKey: req.dedupeKey })
-    writeFileSync(join(dir, `${req.id}.result.tmp`), payload, "utf-8")
-    renameSync(join(dir, `${req.id}.result.tmp`), join(dir, `${req.id}.result.json`))
-    // 请求本体归档（.processing → .done；保留 24h 由启动清理归并）
-    renameSync(claimed, full + ".done")
-    log(`[send-requests] ${result.ok ? "已发送" : "发送失败"}${result.deduped ? "（去重）" : ""} req=${req.id.slice(0, 8)} user=${req.userId.slice(0, 8)}… path=${req.path}`)
-  }
-
-  const timer = setInterval(() => {
+  const stop = startRequestQueue<SendFileRequest>({
+    dir,
+    label: "send-requests",
+    intervalMs: opts.intervalMs,
+    log,
+    parse: (raw) => JSON.parse(raw) as SendFileRequest,
+    onExistingResult: (result) => {
+      if (typeof result.dedupeKey === "string") seen.set(result.dedupeKey, result as unknown as SendFileResult)
+    },
     // 去重账定期修剪（10min 一次，O(账) 便宜）：超保留窗的旧键释放，同键重试会真实重发
-    if (Date.now() - lastSeenPruneAt > 600_000) {
-      lastSeenPruneAt = Date.now()
-      pruneSeen()
-    }
-    let files: string[]
-    try {
-      files = readdirSync(dir).filter((f) => f.endsWith(".json") && !f.endsWith(".result.json") && !f.endsWith(".bad.json") && !f.endsWith(".done"))
-    } catch {
-      return
-    }
-    for (const f of files) {
-      void consumeOne(f).catch((error) => log(`[send-requests] 消费失败 ${f}: ${error instanceof Error ? error.message : error}`))
-    }
-  }, intervalMs)
-  timer.unref?.()
-  return () => clearInterval(timer)
+    onTick: () => {
+      if (Date.now() - lastSeenPruneAt > 600_000) {
+        lastSeenPruneAt = Date.now()
+        pruneSeen()
+      }
+    },
+    handle: async (req) => {
+      const prior = seen.get(req.dedupeKey)
+      const base: SendFileResult = { id: req.id, ok: true, at: Date.now() }
+      let result: SendFileResult
+      if (prior) {
+        result = { ...base, ok: prior.ok, detail: prior.detail, error: prior.error, deduped: true }
+      } else {
+        try {
+          const ctx = opts.ctxForUser(req.userId)
+          const detail = await sendFile(ctx, normalizeLocalPath(req.path))
+          result = { ...base, ok: true, detail }
+        } catch (error) {
+          result = { ...base, ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
+        seen.set(req.dedupeKey, { ...result, dedupeKey: req.dedupeKey } as SendFileResult)
+      }
+      log(`[send-requests] ${result.ok ? "已发送" : "发送失败"}${result.deduped ? "（去重）" : ""} req=${req.id.slice(0, 8)} user=${req.userId.slice(0, 8)}… path=${req.path}`)
+      // 回执带上 dedupeKey 供重启后重建账
+      return { ...result, dedupeKey: req.dedupeKey }
+    },
+  })
+  pruneSeen()
+  return stop
 }
 
 /** 插件侧工具执行体（plugin-entry 调用）：绑定查找 → 落请求 → 等回执 → 结构化文案。 */

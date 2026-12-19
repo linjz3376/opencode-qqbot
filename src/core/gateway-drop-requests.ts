@@ -1,17 +1,19 @@
-// @input:  node:fs/path/crypto、./storage（storageRoot）、./bot-launcher（botLogPath）、qq/gateway-drop（由 bot 入口注入 drop 与 liveCount）
-// @output: GatewayDropRequest, GatewayDropResult, gatewayDropDir, writeGatewayDropRequest, awaitGatewayDropResult,
-//          startGatewayDropRequestConsumer, runGatewayDropDrill
+// @input:  node:fs/path/crypto、./storage（storageRoot）、./bot-launcher（botLogPath）、
+//          ./request-queue（writeRequest/awaitResult/startRequestQueue）、qq/gateway-drop（由 bot 入口注入 drop 与 liveCount）
+// @output: GatewayDropRequest, GatewayDropResult, gatewayDropDir, GATEWAY_DROP_MIN_INTERVAL_MS, writeGatewayDropRequest,
+//          awaitGatewayDropResult, startGatewayDropRequestConsumer, runGatewayDropDrill
 // @pos:    core - 网关断线演练的文件队列协议（cli gateway-drop 落请求，bot 进程断开本进程的网关连接一次并回执）
 //
-// 与 send-requests / recall-requests 同构，区别是进程级一份（不按角色分桶）：一次演练断开本进程全部角色的网关连接。
-// 只供本机运维演练使用。请求目录在数据目录下，本机进程都能写——它能做的只有「让连接断开一次」，
-// 网关随即自动重连；不读凭据、不发消息，等价于拔一次网线。两次演练至少间隔 10 秒，
-// 避免连点触发网关自己的快断连保护（手写层 60 秒内 5 次会冷却 5 分钟）。
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs"
+// 队列机制（认领、解析、回执、崩溃恢复）在 core/request-queue.ts，这里只剩演练业务。演练是进程级一份（不按角色分桶）：
+// 一次断开本进程全部角色的网关连接；两次演练至少间隔 10 秒，避免连点触发网关自己的快断连保护
+// （手写层 60 秒内 5 次会冷却 5 分钟）。只供本机运维演练使用：请求目录在数据目录下，本机进程都能写——
+// 它能做的只有「让连接断开一次」，网关随即自动重连；不读凭据、不发消息，等价于拔一次网线。
+import { closeSync, openSync, readSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
 import { storageRoot } from "./storage.js"
 import { botLogPath } from "./bot-launcher.js"
+import { awaitResult, startRequestQueue, writeRequest } from "./request-queue.js"
 
 export interface GatewayDropRequest {
   id: string
@@ -31,42 +33,18 @@ export interface GatewayDropResult {
 
 /** 两次演练的最小间隔 */
 export const GATEWAY_DROP_MIN_INTERVAL_MS = 10_000
-const CLAIMING = ".processing"
-const DONE = ".done"
-const BAD = ".bad.json"
 
 export function gatewayDropDir(): string {
   return join(storageRoot(), "gateway-drop")
 }
 
 export function writeGatewayDropRequest(dir: string, req: GatewayDropRequest = { id: randomUUID(), at: Date.now() }): string {
-  mkdirSync(dir, { recursive: true })
-  const file = join(dir, `${req.id}.json`)
-  writeFileSync(file, JSON.stringify(req), "utf-8")
-  return file
+  return writeRequest(dir, req)
 }
 
 /** 等回执（默认 10 秒）；超时返回 null。 */
 export async function awaitGatewayDropResult(dir: string, id: string, timeoutMs = 10_000): Promise<GatewayDropResult | null> {
-  const file = join(dir, `${id}.result.json`)
-  const end = Date.now() + timeoutMs
-  while (Date.now() <= end) {
-    try {
-      return JSON.parse(readFileSync(file, "utf-8")) as GatewayDropResult
-    } catch {
-      // 回执未就绪
-    }
-    await new Promise((resolve) => setTimeout(resolve, 200))
-  }
-  return null
-}
-
-function listDir(dir: string): string[] {
-  try {
-    return readdirSync(dir)
-  } catch {
-    return []
-  }
+  return awaitResult<GatewayDropResult>(dir, id, { timeoutMs })
 }
 
 export interface GatewayDropRequestConsumerOptions {
@@ -81,72 +59,42 @@ export interface GatewayDropRequestConsumerOptions {
   log?: (line: string) => void
 }
 
-/**
- * bot 侧消费器：轮询请求目录 → 断开网关连接一次 → 结果回写。
- * 原子认领（先改名 .processing 再处理）；坏请求改名 .bad.json；返回停止函数。
- */
+/** bot 侧消费器：一条请求断开一次；间隔不足或执行出错都回执说明原因。返回停止函数。 */
 export function startGatewayDropRequestConsumer(opts: GatewayDropRequestConsumerOptions): () => void {
-  const dir = opts.dir ?? gatewayDropDir()
-  const intervalMs = opts.intervalMs ?? 1000
-  const log = opts.log ?? (() => {})
   const now = opts.now ?? Date.now
-  mkdirSync(dir, { recursive: true })
-  // 崩溃恢复：上次处理中途进程死亡的 .processing 归队；24h 前的回执与已处理请求归档
-  for (const f of listDir(dir)) {
-    const full = join(dir, f)
-    try {
-      if (f.endsWith(CLAIMING)) renameSync(full, join(dir, f.slice(0, -CLAIMING.length)))
-      else if ((f.endsWith(".result.json") || f.endsWith(DONE)) && now() - statSync(full).mtimeMs > 24 * 60 * 60_000) renameSync(full, `${full}.old`)
-    } catch {
-      // 单文件恢复失败忽略
-    }
-  }
+  const log = opts.log ?? (() => {})
   let lastDrillAt = Number.NEGATIVE_INFINITY
-
-  const timer = setInterval(() => {
-    for (const file of listDir(dir)) {
-      if (!file.endsWith(".json") || file.endsWith(".result.json") || file.endsWith(BAD)) continue
-      const full = join(dir, file)
-      const claimed = `${full}${CLAIMING}`
-      try {
-        renameSync(full, claimed)
-      } catch {
-        continue // 已被其他 tick 认领
-      }
-      const base = { id: file.slice(0, -".json".length), live: 0, dropped: 0 }
-      let result: GatewayDropResult
-      let bad = false
-      try {
-        const req = JSON.parse(readFileSync(claimed, "utf-8")) as GatewayDropRequest
-        if (typeof req.id !== "string" || !req.id) throw new Error("字段缺失")
-        base.id = req.id
-        if (now() - lastDrillAt < GATEWAY_DROP_MIN_INTERVAL_MS) {
-          result = { ...base, ok: false, at: now(), error: `演练过于频繁：两次演练至少间隔 ${GATEWAY_DROP_MIN_INTERVAL_MS / 1000} 秒` }
-        } else {
-          lastDrillAt = now()
-          const live = opts.liveCount()
-          const dropped = opts.drop()
-          result = { ...base, ok: true, live, dropped, at: now() }
+  return startRequestQueue<GatewayDropRequest>({
+    dir: opts.dir ?? gatewayDropDir(),
+    label: "gateway-drop",
+    intervalMs: opts.intervalMs ?? 1000,
+    now,
+    log,
+    parse: (raw) => {
+      const req = JSON.parse(raw) as GatewayDropRequest
+      if (typeof req.id !== "string" || !req.id) throw new Error("字段缺失")
+      return req
+    },
+    handle: (req) => {
+      if (now() - lastDrillAt < GATEWAY_DROP_MIN_INTERVAL_MS) {
+        const refused: GatewayDropResult = {
+          id: req.id,
+          ok: false,
+          live: 0,
+          dropped: 0,
+          at: now(),
+          error: `演练过于频繁：两次演练至少间隔 ${GATEWAY_DROP_MIN_INTERVAL_MS / 1000} 秒`,
         }
-      } catch (error) {
-        bad = true
-        result = { ...base, ok: false, at: now(), error: error instanceof Error ? error.message : String(error) }
+        log(`[gateway-drop] 演练未执行：${refused.error}`)
+        return refused
       }
-      const tmp = join(dir, `${result.id}.result.tmp`)
-      writeFileSync(tmp, JSON.stringify(result), "utf-8")
-      renameSync(tmp, join(dir, `${result.id}.result.json`))
-      try {
-        renameSync(claimed, `${full}${bad ? BAD : DONE}`)
-      } catch {
-        // 已被归档
-      }
-      if (bad) log(`[gateway-drop] 坏请求已隔离: ${file}`)
-      else if (result.ok) log(`[gateway-drop] 演练：已强制断开 ${result.dropped} 条网关连接（断开前 ${result.live} 条在线），等待网关自动重连`)
-      else log(`[gateway-drop] 演练未执行：${result.error ?? ""}`)
-    }
-  }, intervalMs)
-  timer.unref?.()
-  return () => clearInterval(timer)
+      lastDrillAt = now()
+      const live = opts.liveCount()
+      const dropped = opts.drop()
+      log(`[gateway-drop] 演练：已强制断开 ${dropped} 条网关连接（断开前 ${live} 条在线），等待网关自动重连`)
+      return { id: req.id, ok: true, live, dropped, at: now() } satisfies GatewayDropResult
+    },
+  })
 }
 
 export interface GatewayDropDrillOptions {
@@ -200,7 +148,7 @@ function readTail(path: string, bytes: number): string[] {
 }
 
 /**
- * 演练：落请求 → 等回执 → 在统一日志里等每条连接重新就绪的记录。
+ * 演练：落请求 → 等回执 → 在统一日志里等每个角色重新就绪的记录。
  * 回执缺失（bot 未运行或版本不含本命令）或重连证据不足都算不通过。
  */
 export async function runGatewayDropDrill(opts: GatewayDropDrillOptions = {}): Promise<GatewayDropDrillReport> {
