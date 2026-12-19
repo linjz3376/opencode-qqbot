@@ -99,7 +99,8 @@ export interface SessionMessage {
   parts?: Array<{ type?: string; tool?: string; state?: { status?: string } }>
   finish?: string
   text?: string
-  model?: { id?: string; providerID?: string }
+  /** assistant 消息的模型元数据（Model.Ref；variant=推理强度变体） */
+    model?: { id?: string; providerID?: string; variant?: string }
 }
 
 export interface OpencodeClient {
@@ -144,7 +145,7 @@ export interface OpencodeClient {
       query?: { limit?: number; cursor?: string }
     }): Promise<{ data?: SessionMessage[]; cursor?: { next?: string } }>
     prompt(opts: { path: { id: string }; body: { text: string } & PromptOptions }): Promise<{ data?: { time?: { created?: number } } }>
-    setModel(opts: { path: { id: string }; body: { model: { providerID: string; id: string } } }): Promise<unknown>
+    setModel(opts: { path: { id: string }; body: { model: { providerID: string; id: string; variant?: string } } }): Promise<unknown>
     setAgent(opts: { path: { id: string }; body: { agent: string } }): Promise<unknown>
   }
   permission: {
@@ -539,14 +540,16 @@ export function createClient(baseUrl: string): OpencodeClient {
         // V2 exposes a flat model list at GET /model. Group by provider to match
         // the shape the /model command expects: { data: [ { id, models: [ { id } ] } ] }.
         const res = await json(await req("/model"))
-        const models = (res?.data ?? []) as Array<{ providerID?: string; modelID?: string; id?: string }>
-        const byProvider = new Map<string, { id: string; models: { id: string }[] }>()
+        const models = (res?.data ?? []) as Array<{ providerID?: string; modelID?: string; id?: string; variants?: Array<{ id?: string }> }>
+        const byProvider = new Map<string, { id: string; models: { id: string; variants?: string[] }[] }>()
         for (const m of models) {
           const pid = m.providerID
           const mid = m.modelID ?? m.id
           if (!pid || !mid) continue
           if (!byProvider.has(pid)) byProvider.set(pid, { id: pid, models: [] })
-          byProvider.get(pid)!.models.push({ id: mid })
+          // 推理强度变体（Model.Variant.id）一并带出；/models 据此归一与校验，引擎写入时不校验
+          const variants = (m.variants ?? []).map((v) => v.id).filter((v): v is string => typeof v === "string" && !!v)
+          byProvider.get(pid)!.models.push({ id: mid, ...(variants.length ? { variants } : {}) })
         }
         return { data: [...byProvider.values()] }
       },

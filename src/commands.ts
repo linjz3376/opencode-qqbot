@@ -1,4 +1,4 @@
-// @input:  ./config, ./qq/types, ./opencode/* (client, sessions)
+// @input:  ./config, ./qq/types, ./core/model-ref, ./opencode/* (client, sessions)
 // @output: isCommand, handleCommand, handlePendingSelection, CommandContext, PendingSelection
 // @pos:    根层 - 命令系统: /new /stop /status /sessions /help /models /agents /rename /history /send /progress /queue /ledger /goal /compact /redo /btw /undo /amend
 import type { Config } from "./config.js"
@@ -10,6 +10,14 @@ import { sendLocalFile } from "./core/send-media.js"
 import { fileLogStatus } from "./core/file-log.js"
 import { formatSupervisorStatus, readSupervisorLease } from "./core/supervisor-election.js"
 import { allGatewayStatuses, formatGatewayStatus } from "./qq/gateway.js"
+import {
+  type ModelRef,
+  parseModelRef,
+  modelRefId,
+  resolveModelVariant,
+  variantSwitchNote,
+  variantRefusalText,
+} from "./core/model-ref.js"
 
 const SELECTION_TTL_MS = 60_000
 
@@ -87,7 +95,7 @@ export interface CommandContext {
 
 export interface PendingSelection {
   type: "session" | "model"
-  items: Array<{ id: string; label: string; directory?: string }>
+  items: Array<{ id: string; label: string; directory?: string; variants?: string[] }>
   expiresAt: number
 }
 
@@ -106,6 +114,8 @@ interface ListedSession {
 interface ListedModel {
   id: string
   label: string
+  /** 推理强度变体 id（模型目录 variants[].id）；模型没有变体时缺省 */
+  variants?: string[]
 }
 
 interface ListedAgent {
@@ -118,11 +128,13 @@ export function isCommand(content: string): boolean {
 }
 
 export async function handleCommand(ctx: MessageContext, cmdCtx: CommandContext): Promise<string> {
-  cmdCtx.pendingSelections.delete(ctx.userId)
-
   const parsed = parseCommand(ctx.content)
   if (!parsed) {
     return "不是有效命令"
+  }
+  // 新命令到达即作废待选择的序号列表；唯一例外是 /models <序号>（可带 #强度）——它本身就是在选
+  if (!(parsed.name === "models" && /^\d+(?:#|\s|$)/.test(parsed.args))) {
+    cmdCtx.pendingSelections.delete(ctx.userId)
   }
 
   switch (parsed.name) {
@@ -180,6 +192,7 @@ export async function handlePendingSelection(
   userId: string,
   selection: number,
   cmdCtx: CommandContext,
+  requestedVariant?: string,
 ): Promise<string | null> {
   const pending = cmdCtx.pendingSelections.get(userId)
   if (!pending) {
@@ -203,14 +216,29 @@ export async function handlePendingSelection(
     return `已切换到会话：${item.label}`
   }
 
-  const model = splitModelId(item.id)
+  const model = parseModelRef(item.id)
   if (!model) {
     return `模型项无效：${item.label}`
   }
 
+  // 序号后带 #强度（/models 3#high）：只调推理强度，模型仍是序号对应的那个
+  return applyModelSwitch(userId, model, requestedVariant, item.variants, cmdCtx)
+}
+
+/** 模型切换的唯一出口（序号选择与 /models <provider/model[#强度]> 共用）：先校验推理强度，再写会话。 */
+async function applyModelSwitch(
+  userId: string,
+  model: ModelRef,
+  requestedVariant: string | undefined,
+  catalogVariants: readonly string[] | undefined,
+  cmdCtx: CommandContext,
+): Promise<string> {
+  // 引擎写入时不校验变体（未知变体要到下一次模型请求才失败），所以在这里对照模型目录拦
+  const resolved = resolveModelVariant(requestedVariant, catalogVariants)
+  if (!resolved.ok) return variantRefusalText(model, resolved, requestedVariant ?? "")
   await ensureSession(userId, cmdCtx)
-  await cmdCtx.sessions.setModel(userId, model.providerId, model.modelId)
-  return `已切换模型：${item.label}`
+  await cmdCtx.sessions.setModel(userId, model.providerId, model.modelId, resolved.variant)
+  return `已切换模型：${model.providerId} / ${model.modelId}${variantSwitchNote(resolved.variant, catalogVariants)}`
 }
 
 function parseCommand(content: string): ParsedCommand | null {
@@ -380,6 +408,10 @@ async function handleStatus(ctx: MessageContext, args: string, cmdCtx: CommandCo
   const sessionInfo = await resolveStatusSessionTitle(cmdCtx.sessions, cmdCtx.client, ctx.userId)
   const effective = await resolveEffectiveModel(cmdCtx, ctx.userId)
   const agentId = cmdCtx.sessions.getAgent(ctx.userId)
+  // 模型行：带推理强度时写成 provider/model#high
+  const modelLine = effective
+    ? `${effective.variant ? `${effective.id}#${effective.variant}` : effective.id}${effective.source === "default" ? "（全局默认）" : ""}`
+    : "未知（引擎未返回默认模型）"
 
   const openCodeStatus = await getOpenCodeStatus(cmdCtx.client)
   const qqStatus = await getQQStatus(cmdCtx)
@@ -398,7 +430,7 @@ async function handleStatus(ctx: MessageContext, args: string, cmdCtx: CommandCo
     `QQ 鉴权：${qqStatus}`,
     `网关：${allGatewayStatuses().map((item) => formatGatewayStatus(item)).join("；") || "未启动"}`,
     `会话：${sessionInfo.sessionId ? `${sessionInfo.title ?? "未命名会话"} (${sessionInfo.sessionId})` : "未创建"}`,
-    `模型：${effective ? `${effective.id}${effective.source === "default" ? "（全局默认）" : ""}` : "未知（引擎未返回默认模型）"}`,
+    `模型：${modelLine}`,
     `Agent：${agentId ?? "默认"}`,
     cmdCtx.watch.status(ctx.userId),
     cmdCtx.mirror.status(),
@@ -448,28 +480,37 @@ async function handleModel(ctx: MessageContext, args: string, cmdCtx: CommandCon
     const effective = await resolveEffectiveModel(cmdCtx, ctx.userId)
     cmdCtx.pendingSelections.set(ctx.userId, {
       type: "model",
-      items: models.map((model) => ({ id: model.id, label: model.label })),
+      items: models.map((model) => ({ id: model.id, label: model.label, ...(model.variants ? { variants: model.variants } : {}) })),
       expiresAt: Date.now() + SELECTION_TTL_MS,
     })
 
     const lines = models.map((model, index) => {
       const isCurrent = effective?.id === model.id
       const tag = isCurrent ? (effective.source === "default" ? "[当前·默认] " : "[当前] ") : ""
-      return `${index + 1}. ${tag}${model.label}`
+      // 当前模型带出推理强度（provider/model#high）；有变体的模型列出可选强度
+      const currentVariant = isCurrent ? effective.variant : undefined
+      const variants = model.variants?.length ? `（强度 ${model.variants.join("、")}）` : ""
+      return `${index + 1}. ${tag}${model.label}${currentVariant ? `#${currentVariant}` : ""}${variants}`
     })
 
     const header = fromCache ? "可用模型（引擎可能在重载，以下为最近一次成功列表）：" : "可用模型："
-    return [header, ...lines, "回复序号或 /models <provider/model> 切换（60 秒内有效）"].join("\n")
+    return [
+      header,
+      ...lines,
+      "回复序号或 /models <provider/model[#强度]> 切换（60 秒内有效）；只调强度回复 <序号>#<强度>，如 3#high",
+    ].join("\n")
   }
 
-  if (/^\d+$/.test(args)) {
-    const result = await handlePendingSelection(ctx.userId, Number(args), cmdCtx)
+  // 序号，可带 #强度：/models 3、/models 3#high
+  const numeric = /^(\d+)(?:#(\S+)|\s+(\S+))?$/.exec(args)
+  if (numeric) {
+    const result = await handlePendingSelection(ctx.userId, Number(numeric[1]), cmdCtx, numeric[2] ?? numeric[3])
     return result ?? "没有待选择的模型列表，请先发送 /models"
   }
 
-  const model = splitModelId(args)
+  const model = parseModelRef(args)
   if (!model) {
-    return "模型格式不对，请使用 /models <provider/model>"
+    return "模型格式不对，请使用 /models <provider/model> 或 /models <provider/model#推理强度>"
   }
 
   // DEF-qqbot-20261111-01：存在性校验——此前仅校格式直写映射，假模型也回「已切换成功」误导用户
@@ -483,14 +524,13 @@ async function handleModel(ctx: MessageContext, args: string, cmdCtx: CommandCon
     // 重载窗口的瞬态空/缓存列表不足以判定存在性，也不该直写映射（ISSUE-6）
     return "引擎可能正在重载，模型列表暂不可信，本次未切换，请 10 至 30 秒后重试"
   }
-  const wanted = `${model.providerId}/${model.modelId}`
-  if (!listed.models.some((m) => m.id === wanted)) {
+  const wanted = modelRefId(model)
+  const target = listed.models.find((m) => m.id === wanted)
+  if (!target) {
     return `模型不存在：${wanted}。发 /models 查看可用列表（注意区分大小写与 provider 前缀）`
   }
 
-  await ensureSession(ctx.userId, cmdCtx)
-  await cmdCtx.sessions.setModel(ctx.userId, model.providerId, model.modelId)
-  return `已切换模型：${model.providerId} / ${model.modelId}`
+  return applyModelSwitch(ctx.userId, model, model.variant, target.variants, cmdCtx)
 }
 
 async function handleAgent(ctx: MessageContext, args: string, cmdCtx: CommandContext): Promise<string> {
@@ -638,9 +678,16 @@ async function fetchModelsOnce(client: OpencodeClient): Promise<ListedModel[]> {
       if (!providerId || !modelId) {
         continue
       }
+      // 推理强度变体：本项目的客户端归组时已是 id 字符串，引擎原始形状是 { id } 对象，两种都认。
+      // /models 据此归一与校验，引擎写入时不校验
+      const rawVariants = extractProperty(model, "variants")
+      const variants = (Array.isArray(rawVariants) ? rawVariants : [])
+        .map((variant) => (typeof variant === "string" ? variant : getString(variant, "id")))
+        .filter((id): id is string => !!id)
       models.push({
         id: `${providerId}/${modelId}`,
         label: `${providerId} / ${modelId}`,
+        ...(variants.length ? { variants } : {}),
       })
     }
   }
@@ -675,6 +722,8 @@ export async function listModels(client: OpencodeClient, retryDelays: number[] =
 export interface EffectiveModel {
   id: string
   source: "session" | "default"
+  /** 推理强度变体；未设置=模型默认 */
+  variant?: string
 }
 
 const DEFAULT_MODEL_CACHE_TTL_MS = 60_000
@@ -705,7 +754,9 @@ export async function resolveEffectiveModel(cmdCtx: CommandContext, userId: stri
     /* 回读失败回落快照 */
   }
   const local = cmdCtx.sessions.getModel(userId)
-  if (local.providerId && local.modelId) return { id: `${local.providerId}/${local.modelId}`, source: "session" }
+  if (local.providerId && local.modelId) {
+    return { id: `${local.providerId}/${local.modelId}`, source: "session", ...(local.variant ? { variant: local.variant } : {}) }
+  }
   const def = await getDefaultModel(cmdCtx.client)
   return def ? { id: `${def.providerID}/${def.model}`, source: "default" } : null
 }
@@ -731,22 +782,6 @@ async function listAgents(client: OpencodeClient): Promise<ListedAgent[]> {
     .filter((agent): agent is ListedAgent => agent !== null)
 }
 
-function splitModelId(value: string): { providerId: string; modelId: string } | null {
-  const trimmed = value.trim()
-  const slashIndex = trimmed.indexOf("/")
-  if (slashIndex <= 0 || slashIndex === trimmed.length - 1) {
-    return null
-  }
-
-  const providerId = trimmed.slice(0, slashIndex).trim()
-  const modelId = trimmed.slice(slashIndex + 1).trim()
-  if (!providerId || !modelId) {
-    return null
-  }
-
-  return { providerId, modelId }
-}
-
 export function buildHelpText(): string {
   return [
     "可用命令：",
@@ -755,7 +790,7 @@ export function buildHelpText(): string {
     "/status - 驾驶舱：服务器/会话/模型/Agent/观察/镜像/队列/日志；/status watch on|off 观察开关；/status mirror on|off 镜像开关",
     "/sessions - 列出历史会话并回复序号切换",
     "/help - 查看帮助",
-    "/models - 列出可用模型｜/models <provider/model> 切换（session 级）",
+    "/models - 列出可用模型｜/models <provider/model[#强度]> 切换（session 级）｜/models <序号>#<强度> 只调推理强度",
     "/agents - 列出可用 Agent｜/agents <name> 切换",
     "/rename <name> - 重命名当前会话",
     "/history [N] - 查看当前会话最近 N 轮历史（默认 3，最多 10）",

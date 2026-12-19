@@ -2,6 +2,7 @@
 // @output: SessionManager, UserSession
 // @pos:    opencode层 - QQ用户<->OpenCode Session 映射管理（持久化到 ~/.openqq/sessions.json）
 import { storageFile } from "../core/storage.js"
+import { storedVariantOf } from "../core/model-ref.js"
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from "fs"
 import { dirname } from "path"
 import type { OpencodeClient } from "./client.js"
@@ -11,6 +12,8 @@ interface UserSession {
   title?: string
   modelId?: string
   providerId?: string
+  /** 模型变体（推理强度）；未设置=模型默认。来源：/models 切换、/new 继承、引擎回读 */
+  variant?: string
   agentId?: string
   /** 项目归属（location.directory）缓存——新建会话继承链的同步来源；由 enforceLocation 回写 */
   directory?: string
@@ -46,8 +49,11 @@ export class SessionManager {
       let dropped = 0
       for (const [userId, session] of Object.entries(parsed)) {
         // DEF-qqbot-20261123-1 R3：加载即校验 sessionId 形态，手工改坏/测试夹具在加载层拦截
-        if (session?.sessionId && /^ses_/.test(session.sessionId)) this.sessions.set(userId, session)
-        else dropped++
+        if (session?.sessionId && /^ses_/.test(session.sessionId)) {
+          // 变体只认字符串（旧文件没有这个字段；写坏的非字符串值按模型默认处理）
+          if (session.variant !== undefined && !storedVariantOf(session.variant)) delete session.variant
+          this.sessions.set(userId, session)
+        } else dropped++
       }
       if (dropped > 0) {
         console.warn(`[sessions] 加载时丢弃 ${dropped} 条非法映射（sessionId 形态不合法，不做整图回写保留）`)
@@ -106,13 +112,15 @@ export class SessionManager {
     // owner 裁定 2026-11-09：/new 继承「当前会话」的模型/Agent（仅新建这一次性代入；
     // 切换已有会话永不继承——见 switchSession）。
     const prev = this.sessions.get(userId)
-    const inheritedModel = prev?.providerId && prev.modelId ? { providerID: prev.providerId, id: prev.modelId } : undefined
+    const inheritedModel = prev?.providerId && prev.modelId ? { providerID: prev.providerId, id: prev.modelId, ...(prev.variant ? { variant: prev.variant } : {}) } : undefined
     const inheritedAgent = prev?.agentId
     const result = await this.client.session.create({ location: { directory } })
     const session: UserSession = {
       sessionId: result.data!.id,
       title: result.data!.title,
-      ...(inheritedModel ? { providerId: inheritedModel.providerID, modelId: inheritedModel.id } : {}),
+      ...(inheritedModel
+        ? { providerId: inheritedModel.providerID, modelId: inheritedModel.id, ...(inheritedModel.variant ? { variant: inheritedModel.variant } : {}) }
+        : {}),
       ...(inheritedAgent ? { agentId: inheritedAgent } : {}),
     }
     this.sessions.set(userId, session)
@@ -152,6 +160,7 @@ export class SessionManager {
       // 都读不到时显示层走全局默认解析（resolveEffectiveModel），不留「无标记」。
       next.providerId = undefined
       next.modelId = undefined
+      next.variant = undefined
       next.agentId = undefined
     }
     this.sessions.set(userId, next)
@@ -184,11 +193,13 @@ export class SessionManager {
       if (model?.providerID && model?.id) {
         s.providerId = model.providerID
         s.modelId = model.id
+        s.variant = storedVariantOf(model.variant)
       } else {
         const meta = await this.lastAssistantModel(s.sessionId)
         if (meta) {
           s.providerId = meta.providerID
           s.modelId = meta.id
+          s.variant = storedVariantOf(meta.variant)
         }
       }
       if (typeof agent === "string" && agent) s.agentId = agent
@@ -200,13 +211,17 @@ export class SessionManager {
   }
 
   /** 最近一条 assistant 消息的 model 元数据（REST 实测倒序，新→旧）；无则 undefined。 */
-  private async lastAssistantModel(sessionId: string): Promise<{ providerID: string; id: string } | undefined> {
+  private async lastAssistantModel(
+    sessionId: string,
+  ): Promise<{ providerID: string; id: string; variant?: string } | undefined> {
     try {
       const res = await this.client.session.messages({ path: { id: sessionId }, query: { limit: 20 } })
       for (const m of res?.data ?? []) {
         if (m.type !== "assistant") continue
         const model = m.model
-        if (model?.providerID && model?.id) return { providerID: model.providerID, id: model.id }
+        if (model?.providerID && model?.id) {
+        return { providerID: model.providerID, id: model.id, ...(model.variant ? { variant: model.variant } : {}) }
+      }
       }
     } catch {
       // 元数据回填失败不阻断切换
@@ -296,15 +311,18 @@ export class SessionManager {
 
   // v2: 模型/agent 是 session 级（/prompt body 会被剥离），必须调 session 端点。
   // 先服务端成功再落本地，避免 /model 显示成功但实际没生效。
-  async setModel(userId: string, providerId: string, modelId: string): Promise<void> {
+  async setModel(userId: string, providerId: string, modelId: string, variant?: string): Promise<void> {
     const s = this.sessions.get(userId)
     if (!s) return
+    // 不带变体=模型默认（引擎保留名 default 等价于不写）；推理强度在写之前已由 /models 对照模型目录校验
     await this.client.session.setModel({
       path: { id: s.sessionId },
-      body: { model: { providerID: providerId, id: modelId } },
+      body: { model: { providerID: providerId, id: modelId, ...(variant ? { variant } : {}) } },
     })
     s.providerId = providerId
     s.modelId = modelId
+    if (variant) s.variant = variant
+    else delete s.variant
     this.saveSessions()
   }
 
@@ -320,9 +338,9 @@ export class SessionManager {
   //   模型/Agent 是会话级状态，覆盖目标会话=破坏其归属；显式 /model /agent 命令
   //   仍直接写当前会话（setModel/setAgent），/new 的继承走 createNew 内置路径。）
 
-  getModel(userId: string): { providerId?: string; modelId?: string } {
+  getModel(userId: string): { providerId?: string; modelId?: string; variant?: string } {
     const s = this.sessions.get(userId)
-    return { providerId: s?.providerId, modelId: s?.modelId }
+    return { providerId: s?.providerId, modelId: s?.modelId, variant: s?.variant }
   }
 
   getAgent(userId: string): string | undefined {

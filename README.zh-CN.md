@@ -170,7 +170,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `/status` | 驾驶舱：服务器/鉴权/会话/模型/Agent/观察/镜像/队列/日志；`watch` / `mirror` + `on`/`off` 为唯一开关入口 |
 | `/sessions` | 列出会话并可选择切换 |
 | `/history [N]` | 最近 N 轮历史（默认 3，上限 10；换行/代码块/表格完整保留） |
-| `/models` | 查看或切换模型（session 级） |
+| `/models` | 查看或切换模型（session 级）。列表标出各模型的推理强度；`/models <provider/model#强度>`、`/models <provider/model 强度>` 指定强度，列表出来后也可直接回复 `<序号>#<强度>`（如 `3#high`）。变体名取自模型目录，写错会拒绝并列出可选项 |
 | `/agents` | 查看或切换 Agent |
 | `/rename <名>` | 重命名当前会话（仅本地会话标题，不改服务端标题） |
 | `/progress` | 手动进度查询：工具调用/失败统计、当前在途状态（本地事件源，零模型调用） |

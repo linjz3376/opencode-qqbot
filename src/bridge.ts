@@ -3022,12 +3022,14 @@ async function maybeHandlePendingSelection(
     return null
   }
 
-  if (!/^\d+$/.test(ctx.content.trim())) {
+  // 裸数字回复=选序号；序号后带 #强度（3#high）=选序号并指定推理强度。其余内容取消待选择、照常进聊天。
+  const numeric = /^(\d+)(?:#(\S+))?$/.exec(ctx.content.trim())
+  if (!numeric) {
     commandContext.pendingSelections.delete(ctx.userId)
     return null
   }
 
-  return handlePendingSelection(ctx.userId, Number(ctx.content.trim()), commandContext)
+  return handlePendingSelection(ctx.userId, Number(numeric[1]), commandContext, numeric[2] ?? undefined)
 }
 
 // R2-P1-1（2026-10-14）：空名单 fail-closed——配置缺失时宁可全拒，不静默

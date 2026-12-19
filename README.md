@@ -174,7 +174,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `/status` | Cockpit: server / auth / session / model / agent / watch / mirror / queue / log; `watch` / `mirror` + `on`/`off` are the only switch entries |
 | `/sessions` | List sessions and switch by number |
 | `/history [N]` | Last N rounds (default 3, max 10; newlines / code blocks / tables preserved) |
-| `/models` | View or switch the model (session-level) |
+| `/models` | View or switch the model (session-level). The list shows each model's reasoning-effort variants; `/models <provider/model#variant>` or `/models <provider/model variant>` sets the effort, and after a listing a bare reply of `<n>#<variant>` (e.g. `3#high`) works too. Variant ids come from the model catalog; an unknown one is refused with the valid list |
 | `/agents` | View or switch the agent |
 | `/rename <name>` | Rename the current session (local title only) |
 | `/progress` | Manual progress query: tool/failure stats and in-flight status (local event source, zero model calls) |
