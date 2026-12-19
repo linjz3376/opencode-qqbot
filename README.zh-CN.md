@@ -286,6 +286,7 @@ openqq restart --force                    # 跳过空闲等待（维护窗口）
 openqq watchdog --once                    # 单次巡检（自启项 / systemd timer / launchd 调用）
 openqq watchdog --loop --interval-min 10  # 常驻循环
 openqq service install [--interval-min N]|uninstall|status   # 看门狗任务：win32=schtasks / linux=systemd user / darwin=launchd
+openqq gateway-drop [--wait-sec 30]       # 网关断线演练：断开 bot 的全部网关连接一次，网关自动重连；在统一日志里核对每条连接重新就绪
 ```
 
 判活 = 锁文件 pid + `process.kill(pid, 0)` + 心跳新鲜度（>5 分钟触发重启，启动期有 60s 宽限）。杀不动的进程在第二轮巡检被围栏（见「僵尸围栏」）。

@@ -290,6 +290,7 @@ openqq restart --force                    # skip idle wait (maintenance window)
 openqq watchdog --once                    # single patrol (autostart / systemd timer / launchd)
 openqq watchdog --loop --interval-min 10  # resident loop
 openqq service install [--interval-min N]|uninstall|status   # watchdog task: win32=schtasks / linux=systemd user / darwin=launchd
+openqq gateway-drop [--wait-sec 30]       # gateway drop drill: drop all of the bot's gateway connections once; the gateway reconnects on its own and every connection is checked back in the unified log
 ```
 
 Liveness = lock-file pid + `process.kill(pid, 0)` + heartbeat freshness (>5min stale triggers restart, 60s grace during startup). A process that cannot be terminated is fenced on the second patrol round (see Zombie fencing).

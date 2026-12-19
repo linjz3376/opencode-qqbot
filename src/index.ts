@@ -18,6 +18,8 @@ import { SessionManager } from "./opencode/sessions.js"
 import { createReplayGuard, type ReplayGuard } from "./core/replay-guard.js"
 import { setTransport } from "./qq/transport.js"
 import { createSdkTransport, sdkGatewayEnabled, sdkTransportEnabled } from "./qq/sdk-transport.js"
+import { dropLiveGatewaySockets, liveGatewaySocketCount } from "./qq/gateway-drop.js"
+import { startGatewayDropRequestConsumer } from "./core/gateway-drop-requests.js"
 import { createBridge, type Bridge } from "./bridge.js"
 import { waitInstanceLock, acquireInstanceLock, INSTANCE_LOCK_DISABLED_ENV, type InstanceLock } from "./core/instance-lock.js"
 import { readPackageVersion, writeRuntimeVersion } from "./core/version-upgrade.js"
@@ -275,6 +277,12 @@ async function main(): Promise<void> {
       console.error(`[index] 角色 ${role.name}（${role.appId}）装配失败，其余角色不受影响:`, error)
     }
   }
+  // 网关断线演练（cli gateway-drop）：本机运维命令，断开本进程全部网关连接一次，网关随即按各自的重连逻辑恢复
+  const stopGatewayDropConsumer = startGatewayDropRequestConsumer({
+    drop: dropLiveGatewaySockets,
+    liveCount: liveGatewaySocketCount,
+    log: (line) => console.log(line),
+  })
   const linkWatch = startLinkWatch({ client, onRebase: (url) => roleBridges[0].eventStream.rebase(url), alarm })
 
   console.log(`[index] OpenCode QQ Bot 已启动（${roles.length} 个角色）`)
@@ -305,6 +313,7 @@ async function main(): Promise<void> {
     for (const l of instanceLocks) l.release()
     linkWatch.stop()
     for (const g of roleGateways) g.stop()
+    stopGatewayDropConsumer()
   for (const r of roleReplayGuards) r.close()
     getTransport().stopBackgroundTokenRefresh()
     setTimeout(() => process.exit(0), 0)

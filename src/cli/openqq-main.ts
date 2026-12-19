@@ -1,16 +1,18 @@
-// @input:  argv（restart | service ...）、core/bot-control、cli/service-main
-// @output: (side-effect) 重启/自启注册/状态查询
+// @input:  argv（restart | stop | gateway-drop | service ...）、core/bot-control、core/gateway-drop-requests、cli/service-main
+// @output: (side-effect) 重启/停止/网关断线演练/自启注册/状态查询
 // @pos:    cli - 运维命令入口（dist/openqq-cli.js）
 //
 // 用法：
 //   node dist/openqq-cli.js restart [--force] [--timeout-min 60]
 //   node dist/openqq-cli.js stop [--timeout-min 60]
+//   node dist/openqq-cli.js gateway-drop [--wait-sec 30]
 //   node dist/openqq-cli.js service install [--interval-min N]|uninstall [--stop-bot] |status
 // 2026-11-09 架构红线：取代 safe-restart.ps1 / start-openqq.ps1 / watchdog.ps1，全 TS 跨平台。
 import { existsSync } from "fs"
 import { dirname, join } from "path"
 import { fileURLToPath } from "url"
 import { restartBot, stopBot } from "../core/bot-control.js"
+import { runGatewayDropDrill } from "../core/gateway-drop-requests.js"
 import {
   serviceInstall,
   serviceStatus,
@@ -78,6 +80,20 @@ async function main(): Promise<void> {
     return
   }
 
+  if (cmd === "gateway-drop") {
+    // 网关断线演练：让运行中的 bot 断开全部网关连接一次，网关自动重连；在统一日志里核对每条连接重新就绪
+    const waitSec = Number(parseFlag(process.argv.slice(2), "--wait-sec"))
+    const res = await runGatewayDropDrill({
+      reconnectTimeoutMs: Number.isFinite(waitSec) && waitSec > 0 ? waitSec * 1000 : undefined,
+    })
+    for (const line of res.lines) console.log(`[gateway-drop]   ${line}`)
+    console.log(
+      `[gateway-drop] ${res.ok ? "OK" : "FAIL"} dropped=${res.dropped} reconnected=${res.reconnected}${res.error ? ` error=${res.error}` : ""}`,
+    )
+    process.exitCode = res.ok ? 0 : 1
+    return
+  }
+
   if (cmd === "service") {
     if (sub === "install") {
       // --interval-min N：巡检周期（缺省 10 分钟）；看门狗任务自愈重注册时透传原周期
@@ -135,7 +151,7 @@ async function main(): Promise<void> {
     return
   }
 
-  console.error("用法：openqq-cli restart [--force] [--timeout-min N] | stop [--timeout-min N] | service install|uninstall [--stop-bot]|status")
+  console.error("用法：openqq-cli restart [--force] [--timeout-min N] | stop [--timeout-min N] | service install|uninstall [--stop-bot]|status | gateway-drop [--wait-sec N]")
   process.exitCode = 2
 }
 
