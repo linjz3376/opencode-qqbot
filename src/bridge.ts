@@ -77,7 +77,8 @@ import { createNotifySink } from "./core/notify-sink.js"
 import { handleApprovalInteraction, sendApprovalCard } from "./core/card-approval.js"
 import { createBusyChoiceLedger, decodeBusyButtonData, previewOf, sendBusyChoiceCard, type HeldItem } from "./core/busy-choice.js"
 import { createFormBridge, renderFormPrompt } from "./core/form-bridge.js"
-import { recordMessage, resolveQuote, scopeKeyOf, extractEmbeddedQuote } from "./core/context-buffer.js"
+import { recordMessage, resolveQuote, resolveQuoteEntry, scopeKeyOf, extractEmbeddedQuote, extractEmbeddedQuoteAttachments } from "./core/context-buffer.js"
+import { buildQuotedContext, quotedAttachmentsOf } from "./core/quote-context.js"
 import {
   createInflightJournal,
   classifyInflight,
@@ -799,12 +800,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret),
         )
         const { text: promptBody, files } = augmentPromptWithAttachments(ctx.content, prepared)
+        const quote = await quotedContextParts(ctx)
+        const promptFiles = [...files, ...quote.files]
         const promptText =
-          selfQuoteNote(ctx) + (ctx.quoteText ? `> 引用上文：${ctx.quoteText}\n\n${promptBody}` : promptBody) + qqPromptHints() + hint
+          selfQuoteNote(ctx) + (quote.text ? `${quote.text}\n\n${promptBody}` : promptBody) + qqPromptHints() + hint
         // 不阻塞 tick：promptAndWait 异步跑，onAccepted 切换锚点后由本 bgWait 的
         // 既有 tick（完成/停滞/流活性/superseded 全判据）继续监督新回合。
         void client.promptAndWait(sessionId, promptText, {
-          files: files.length ? files : undefined,
+          files: promptFiles.length ? promptFiles : undefined,
           directory: anchorDirectory,
           onAccepted: (info) => {
             promptId = info.promptId
@@ -1009,6 +1012,15 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     const result = { embedded, quoted }
     mirrorQuoteCache.set(ctx, result)
     return result
+  }
+
+  /** 引用上下文的 prompt 片段：被引消息的附件与本条消息的附件同一通道（下载失败留备注，不中断回合）。 */
+  async function quotedContextParts(ctx: MessageContext): Promise<{ text: string; files: ReturnType<typeof augmentPromptWithAttachments>["files"] }> {
+    if (!ctx.quoteText && !ctx.quoteAttachments?.length) return { text: "", files: [] }
+    const prepared = ctx.quoteAttachments?.length
+      ? await prepareQQAttachments(ctx.quoteAttachments, () => getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret))
+      : { files: [], notes: [] }
+    return buildQuotedContext(ctx.quoteText, ctx.quoteAttachments?.length ?? 0, prepared)
   }
 
   function mirrorAnchorDecision(ctx: MessageContext, currentSessionId: string | null): MirrorAnchorGateDecision {
@@ -2448,10 +2460,15 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         // 为权威来源优先；缺失才回落本地缓存（跨重启/老消息引用也能解析）。
         const { quoted } = quoteContextOf(ctx)
         if (quoted) ctx.quoteText = quoted
+        // 被引消息的附件（2026-12-20）：缓存命中用缓存的，否则看事件内嵌；没有就不带
+        ctx.quoteAttachments = quotedAttachmentsOf(
+          ctx.referencedMsgId ? resolveQuoteEntry(scopeKeyOf(ctx), ctx.referencedMsgId) : null,
+          extractEmbeddedQuoteAttachments(ctx.rawEvent),
+        )
         // 用户引用的是机器人自己发的消息：把它的消息 id 交给模型（撤回工具要用）
         const selfSent = ctx.referencedMsgId ? getSentIndex().find(sentTargetOf(ctx), ctx.referencedMsgId) : undefined
         if (selfSent) ctx.quotedSelfMessageId = selfSent.id
-        recordMessage(scopeKeyOf(ctx), ctx.msgId, ctx.content)
+        recordMessage(scopeKeyOf(ctx), ctx.msgId, ctx.content, ctx.attachments)
         // 新回合取代旧的后台等待（steer 合并运行时只投递一次合并结果）
         bgWaits.get(sessionId)?.cancel()
         // 会话订阅通道（SSE 活性 + 同会话同用户 Set 去重不双发）；里程碑投递
@@ -2470,8 +2487,10 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         // 缺口 1：引用上文注入——让 AI 明确知道用户引用了哪条消息
         // Q4 回退（用户评审三连否）：远程备注注入会渲染成独立用户消息、造成"一事两交互"，
         // 画蛇添足。不再注入任何前缀；场景上下文如需要改走 opencode 隐式 instructions 通道。
+        const quote = await quotedContextParts(ctx)
+        const promptFiles = [...files, ...quote.files]
         const promptText =
-          selfQuoteNote(ctx) + (ctx.quoteText ? `> 引用上文：${ctx.quoteText}\n\n${promptBody}` : promptBody) + qqPromptHints()
+          selfQuoteNote(ctx) + (quote.text ? `${quote.text}\n\n${promptBody}` : promptBody) + qqPromptHints()
         // R 项（2026-10-30）：在途台账落账——派发前记录，送达才销账；
         // 进程中途死亡时启动对账据此恢复。重派回合无真实 msgId，用合成键跟踪。
         trackId = ctx.msgId || `redispatch-${sessionId}-${turnStart}`
@@ -2481,7 +2500,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         let replyText: string
         {
           replyText = await client.promptAndWait(sessionId, promptText, {
-          files: files.length ? files : undefined,
+          files: promptFiles.length ? promptFiles : undefined,
           // DEF-qqbot-20261112-1：权限轮询/裁决携带会话项目目录（引擎待审按
           // location 实例分仓，裸查失明/裸 reply 404——见 design §3.6 权限实例上下文）。
           // 会话隔离：目录=锚定会话自身目录（锚定≠绑定时已从服务端回读）。
