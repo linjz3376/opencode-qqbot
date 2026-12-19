@@ -3,8 +3,9 @@
 //   （package.json + bin/ + src/ + dist/ + README + tsconfig）
 // 即"模拟插件形态"：整个安装物就是一个官方插件目录；插件加载走 exports "."，
 // 独立服务由插件从包内 dist/openqq-bot.js 拉起，全部文件自足，不引用任何外部路径。
-// 手段：npm pack（触发 prepublishOnly 构建 dist）+ tar 解包（与应用者收到的内容逐字节一致）。
-import { rmSync, mkdirSync, readdirSync } from "fs"
+// 手段：npm pack + tar 解包（与应用者收到的内容逐字节一致）。构建不在这里：由 package.json 的
+// deploy:plugin 先把 dist 构建好再调本脚本；本脚本开头与解包后各校验一次产物齐全，缺一不可部署。
+import { rmSync, mkdirSync, readdirSync, existsSync } from "fs"
 import { join } from "path"
 import { homedir } from "os"
 import { spawnSync } from "child_process"
@@ -12,6 +13,22 @@ import { spawnSync } from "child_process"
 // 目标目录可用 env 覆盖（演练/测试用）；缺省为全局插件目录
 const targetDir = process.env.OPENCODE_QQBOT_PLUGIN_DIR ?? join(homedir(), ".config", "opencode", "plugins", "opencode-qqbot")
 const repo = process.cwd()
+
+// 构建产物必须已在打包源里。「先构建再部署」的顺序只写在 package.json 的 deploy:plugin 里，直接运行本脚本会跳过构建，
+// 打出一个没有 dist 的包；而下面的哈希对账只比「两边都有的文件」，查不出两边都缺（2026-12-19 实证：插件目录被清成没有 dist，
+// 插件入口与看门狗脚本缺失约 1 分钟）。所以这里与解包后各查一次，缺一不可部署。
+const REQUIRED_ARTIFACTS = [
+  "dist/openqq-bot.js",
+  "dist/openqq-cli.js",
+  "dist/openqq-watchdog.js",
+  "dist/opencode-qqbot-plugin.js",
+  "dist/notify-cli.js",
+]
+const missingInSource = REQUIRED_ARTIFACTS.filter((rel) => !existsSync(join(repo, rel)))
+if (missingInSource.length > 0) {
+  console.error(`打包源缺少构建产物：${missingInSource.join("、")}——请用 bun run deploy:plugin（先构建再部署），不要直接运行本脚本`)
+  process.exit(1)
+}
 
 // 1. 打包（prepublishOnly 自动构建 dist 双产物）
 const pack = spawnSync("npm", ["pack"], { cwd: repo, encoding: "utf-8" })
@@ -95,6 +112,11 @@ if (mismatches.length > 0) {
   process.exit(1)
 }
 console.log(`哈希对账通过（${walkFiles(targetDir).length - SKIP.size} 个文件与打包源逐字节一致）`)
+const missingInstalled = REQUIRED_ARTIFACTS.filter((rel) => !existsSync(join(targetDir, rel)))
+if (missingInstalled.length > 0) {
+  console.error(`解包后缺少构建产物：${missingInstalled.join("、")}——已中止部署，请清理目标目录后用 bun run deploy:plugin 重试。`)
+  process.exit(1)
+}
 
 // 4. loader 友好化覆盖（2026-11-02 实证定案）：2.2.1 全局插件目录扫描器对目录
 //    插件的 exports 解析有洞——只认根级目标（./index.js 命中，./dist/xxx.js 跳过）。
