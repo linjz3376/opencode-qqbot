@@ -148,6 +148,8 @@ export interface MessageContext {
   referencedMsgId?: string
   /** 解析后的引用上文（bridge 从 context-buffer 解析得到，注入 prompt 前缀） */
   quoteText?: string
+  /** 被引用的是机器人自己发的消息时的消息 id（撤回工具 qq.recall_message 的入参） */
+  quotedSelfMessageId?: string
   /** 图片等富媒体附件（原生附件接入 2026-10-14；此前在网关被静默丢弃） */
   attachments?: MessageAttachment[]
   /** 排队时预下载的附件（Q1：避免 drain 时 QQ 签名 URL 过期——入队即落盘） */

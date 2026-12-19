@@ -12,6 +12,7 @@
 import type { FormInfo, OpencodeClient } from "../opencode/client.js"
 import type { MessageContext } from "../qq/types.js"
 import type { InlineKeyboard, KeyboardButton } from "../qq/api.js"
+import { buttonGroupEnabled } from "./button-group.js"
 import { redactSecrets } from "../opencode/history.js"
 import {
   createFormJournal,
@@ -257,6 +258,8 @@ export function buildFieldKeyboard(form: FormInfo, field: FieldLike, _ownerOpeni
       permission: { type: 2 },
       data: encodeFormButton({ t: "form", f: form.id, k: field.key, v: opt.value }),
     },
+    // 同卡分组互斥：固定的短纯字母值，点一个后其余由客户端置灰
+    ...(buttonGroupEnabled() ? { group_id: "form" } : {}),
   }))
   const rows: Array<{ buttons: KeyboardButton[] }> = []
   for (let i = 0; i < buttons.length; i += BUTTONS_PER_ROW) {

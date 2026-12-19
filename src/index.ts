@@ -16,6 +16,7 @@ import { startLinkWatch } from "./core/linkwatch.js"
 import { getAccessToken, sendC2CMessage, getNextMsgSeq, registerAppEnv } from "./qq/api.js"
 import { SessionManager } from "./opencode/sessions.js"
 import { startGateway } from "./qq/gateway.js"
+import { createReplayGuard, type ReplayGuard } from "./core/replay-guard.js"
 import { startBackgroundTokenRefresh, stopBackgroundTokenRefresh } from "./qq/api.js"
 import { createBridge, type Bridge } from "./bridge.js"
 import { waitInstanceLock, acquireInstanceLock, INSTANCE_LOCK_DISABLED_ENV, type InstanceLock } from "./core/instance-lock.js"
@@ -234,6 +235,7 @@ async function main(): Promise<void> {
   // ── 角色装配：每角色一套 token 刷新 / 会话映射 / bridge / 网关 ──
   const roleBridges: Bridge[] = []
   const roleGateways: Array<{ stop: () => void }> = []
+  const roleReplayGuards: ReplayGuard[] = []
   for (const role of roles) {
     // §2.3 失效模式：单角色启动失败不拖垮其余角色（降级=该角色不在线，日志明示）
     try {
@@ -247,11 +249,16 @@ async function main(): Promise<void> {
     )
     const bridge = createBridge(roleConfig, client, sessions, multiRole ? role.appId : undefined)
     roleBridges.push(bridge)
+    // 入站重放闸（DEF-20261110-2）：平台重放的同 id 消息在窗口内只处理一次，处理失败才允许再来
+    const replayGuard = createReplayGuard({ filePath: multiRole ? storageFile("replay-guard.json", role.appId) : undefined })
+    roleReplayGuards.push(replayGuard)
     const gateway = await startGateway({
       appId: role.appId,
       clientSecret: role.clientSecret,
       stateFile: multiRole ? storageFile("gateway-state.json", role.appId) : undefined,
-      onMessage: bridge.handleMessage,
+      onMessage: async (message) => {
+        await replayGuard.run(message.msgId, () => bridge.handleMessage(message))
+      },
       onInteraction: (event) => bridge.handleInteraction(event),
       onReady: () => {
         console.log(`[index] QQ Gateway 已就绪（角色 ${role.name}/${role.appId}）`)
@@ -293,6 +300,7 @@ async function main(): Promise<void> {
     for (const l of instanceLocks) l.release()
     linkWatch.stop()
     for (const g of roleGateways) g.stop()
+  for (const r of roleReplayGuards) r.close()
     stopBackgroundTokenRefresh()
     setTimeout(() => process.exit(0), 0)
   }

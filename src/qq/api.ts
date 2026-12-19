@@ -1,6 +1,7 @@
 // @input:  (none - raw HTTP to QQ Bot REST API)
 // @output: getAccessToken, apiRequest, sendC2CMessage, sendGroupMessage, getGatewayUrl, startBackgroundTokenRefresh,
-//          acknowledgeInteraction, isTokenFresh, isAuthFailure, clearTokenCache, getTokenStatus
+//          acknowledgeInteraction, isTokenFresh, isAuthFailure, clearTokenCache, getTokenStatus,
+//          addSentMessageListener, recallC2CMessage
 // @pos:    qq层 - QQ Bot REST API 鉴权+请求封装 (Token singleflight + 后台刷新)
 import type { MessageContext } from "./types.js"
 import { fenceCheckpoint } from "../core/fence.js"
@@ -323,9 +324,11 @@ export async function apiRequest<T = unknown>(
 
   let data: T
   let rawBody: string
+  rawBody = await response.text()
+  console.log("[qqbot-api] <<< Body:", rawBody)
+  // 2xx 且无响应体 = 成功（撤回接口：成功返回 HTTP 200，无响应体）
+  if (response.ok && rawBody.trim() === "") return undefined as T
   try {
-    rawBody = await response.text()
-    console.log("[qqbot-api] <<< Body:", rawBody)
     data = JSON.parse(rawBody) as T
   } catch (err) {
     console.error("[qqbot-api] <<< Parse error:", err)
@@ -364,6 +367,29 @@ export interface SentMessageReceipt {
   refIdx?: string
 }
 
+/** 发送成功通知：撤回与「用户引用的是机器人自己的消息」识别，都需要知道自己发出过的消息。 */
+export type SentMessageListener = (info: { type: "c2c" | "group"; targetId: string; response: MessageResponse }) => void
+
+const sentMessageListeners = new Set<SentMessageListener>()
+
+/** 登记发送成功监听；返回取消函数。监听抛错只记日志，绝不影响已完成的发送。 */
+export function addSentMessageListener(listener: SentMessageListener): () => void {
+  sentMessageListeners.add(listener)
+  return () => {
+    sentMessageListeners.delete(listener)
+  }
+}
+
+function notifySent(info: { type: "c2c" | "group"; targetId: string; response: MessageResponse }): void {
+  for (const listener of sentMessageListeners) {
+    try {
+      listener(info)
+    } catch (error) {
+      console.error("[qqbot-api] 发送回执监听失败（消息已发送）:", error instanceof Error ? error.message : error)
+    }
+  }
+}
+
 /**
  * 构建消息体。
  * markdown=true 时用 msg_type=2（markdown 消息），content 放 markdown 原文；
@@ -379,6 +405,8 @@ export interface KeyboardButton {
     data: string
     click_limit?: number
   }
+  /** 同卡按钮分组：取固定的短纯字母值，点一个后其余由客户端置灰（单选互斥） */
+  group_id?: string
 }
 
 export interface InlineKeyboard {
@@ -431,7 +459,9 @@ export async function sendC2CMessage(
 ): Promise<MessageResponse> {
   const resolvedMsgSeq = msgSeq ?? (msgId ? getNextMsgSeq(msgId) : 1)
   const body = buildMessageBody(content, msgId, resolvedMsgSeq, markdown, keyboard)
-  return apiRequest(accessToken, "POST", `/v2/users/${openid}/messages`, body)
+  const response = await apiRequest<MessageResponse>(accessToken, "POST", `/v2/users/${openid}/messages`, body)
+  if (response && typeof response.id === "string") notifySent({ type: "c2c", targetId: openid, response })
+  return response
 }
 
 /**
@@ -473,7 +503,16 @@ export async function sendGroupMessage(
 ): Promise<MessageResponse> {
   const resolvedMsgSeq = msgSeq ?? (msgId ? getNextMsgSeq(msgId) : 1)
   const body = buildMessageBody(content, msgId, resolvedMsgSeq, markdown, keyboard)
-  return apiRequest(accessToken, "POST", `/v2/groups/${groupOpenid}/messages`, body)
+  const response = await apiRequest<MessageResponse>(accessToken, "POST", `/v2/groups/${groupOpenid}/messages`, body)
+  if (response && typeof response.id === "string") notifySent({ type: "group", targetId: groupOpenid, response })
+  return response
+}
+
+/**
+ * 撤回机器人自己发出的单聊消息。平台时限：发送超过 2 分钟的消息不可撤回（调用方先判时限）。
+ */
+export async function recallC2CMessage(accessToken: string, openid: string, messageId: string): Promise<void> {
+  await apiRequest(accessToken, "DELETE", `/v2/users/${openid}/messages/${messageId}`)
 }
 
 /**

@@ -9,6 +9,7 @@ import { SessionManager } from "./opencode/sessions.js"
 import { sendLocalFile } from "./core/send-media.js"
 import { fileLogStatus } from "./core/file-log.js"
 import { formatSupervisorStatus, readSupervisorLease } from "./core/supervisor-election.js"
+import { allGatewayStatuses, formatGatewayStatus } from "./qq/gateway.js"
 
 const SELECTION_TTL_MS = 60_000
 
@@ -395,6 +396,7 @@ async function handleStatus(ctx: MessageContext, args: string, cmdCtx: CommandCo
     "OpenCode 状态",
     `服务器：${openCodeStatus}`,
     `QQ 鉴权：${qqStatus}`,
+    `网关：${allGatewayStatuses().map((item) => formatGatewayStatus(item)).join("；") || "未启动"}`,
     `会话：${sessionInfo.sessionId ? `${sessionInfo.title ?? "未命名会话"} (${sessionInfo.sessionId})` : "未创建"}`,
     `模型：${effective ? `${effective.id}${effective.source === "default" ? "（全局默认）" : ""}` : "未知（引擎未返回默认模型）"}`,
     `Agent：${agentId ?? "默认"}`,

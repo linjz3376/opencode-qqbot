@@ -40,6 +40,7 @@ Built for production, not just message bridging: a self-healing watchdog, an aud
 
 - **v0.3.19 hotfix** — `bin/openqq.js` TDZ (temporal dead zone) broke every `openqq` subcommand on 0.3.16-0.3.18 with a module-eval `ReferenceError`; declaration order fixed and a bin smoke suite added to the test chain. Also fixes the supervisor lease `--once` self-deferral that diluted 5-min patrols to 10-min (channel-priority + timestamp lease, pid is diagnostics only).
 - **`qq_send_file` first-class tool** — the AI sends local files/images to QQ via a native tool with JSON-Schema contract and precise structured errors (allowlist roots on failure); the old `QQ_SEND_FILE:` text marker survives as a fallback. No more syntax guessing.
+- **`qq.recall_message` tool** — the AI can recall its own QQ messages (by `message_id`, or the last N, N at most 5) within QQ's 2-minute limit; when you quote one of the bot's messages the prompt carries a `[message_id: …]` line. Only messages this bot sent to you are eligible.
 - **System-level channel instructions** — QQ rendering/format rules are injected as session instructions (`<context key="qq">`), not appended to your prompt text. Session history stays clean on the desktop side.
 - **Status cockpit** — `/status` becomes the single dashboard and the only switch entry for observation (`watch`) and digest mirror (`mirror`); standalone `/watch` `/mirror` commands retired.
 - **Honest dead-turn resumption** — a dead background turn is judged by three signals (last-activity threshold + running-tool grace window + turn-unterminated), aborted with the outcome recorded, and resumed with a targeted dedupe hint naming the in-flight tool; if the abort is unconfirmed the model must verify processes/side effects before redoing any write.
@@ -196,6 +197,8 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_STREAM_STAGGER_MS` | 300 | Stagger between split-reply chunks (0 = send all at once) |
 | `QQ_SESSION_IDLE_HOURS` | 6 | Idle session eviction threshold |
 | `QQ_INTERACTION_WATCH_SECONDS` | 12 | Always-on interaction watcher poll interval (0 = off) |
+| `QQ_INBOUND_DEDUPE_HOURS` | 24 | Replay guard window: a message the platform delivers again (RESUME catch-up, retries) is processed once within the window; a handler that fails releases its claim (0 = off) |
+| `QQ_BUTTON_GROUP` | on | Buttons on one card share a group, so QQ grays out the rest after a tap; set `0` if the platform ever rejects a card |
 | `QQ_BUSY_DEFAULT` | `steer` | Busy-time delivery, aligned with the official TUI (Enter steers): new messages merge into the running turn. Set `queue` for client-side FIFO queuing (legacy behavior) |
 | `QQ_REDISPATCH_MAX_AGE_MS` | 7200000 | Startup-reconcile auto-redispatch window for lost messages (0 = notify only; capped by the 24h ledger trim) |
 | `QQ_ACK_RECEIPT` | off | "Received, working on it" ack bubble (set `true`/`on`/`1` for debugging) |

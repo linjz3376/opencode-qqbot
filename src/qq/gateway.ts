@@ -28,6 +28,79 @@ const INVALID_SESSION_DELAY_MS = 3_000
 const RATE_LIMITED_CLOSE_CODE = 4008
 const RATE_LIMITED_RECONNECT_DELAY_MS = 60_000
 const RESUME_RESET_CLOSE_CODES = new Set([4006, 4007, 4009])
+
+// ── 连接状态快照（/status 驾驶舱用；口径对齐腾讯官方 SDK 1.1.0 的连接状态）──
+export type GatewayConnection = "connecting" | "online" | "reconnecting" | "offline"
+
+export interface GatewayStatus {
+  appId: string
+  status: GatewayConnection
+  /** 进入当前状态的时刻 */
+  since: number
+  /** 本轮重连已安排的尝试次数；在线时为 0 */
+  reconnectAttempt: number
+  /** READY/RESUMED 累计次数（首连与每次恢复各计一次） */
+  readyCount: number
+  lastClose?: { at: number; code?: number; reason?: string }
+  lastHeartbeatAt?: number
+  heartbeatLatencyMs?: number
+  lastEventAt?: number
+}
+
+const statusRegistry = new Map<string, GatewayStatus>()
+/** 最近一次发出心跳的时刻（进程级；各连接共用，误差不超过一个心跳间隔） */
+let lastHeartbeatSentAt = 0
+
+/** 登记一个角色的连接状态快照（startGateway 调用）。 */
+export function registerGatewayStatus(appId: string): GatewayStatus {
+  const snapshot: GatewayStatus = { appId, status: "connecting", since: Date.now(), reconnectAttempt: 0, readyCount: 0 }
+  statusRegistry.set(appId, snapshot)
+  return snapshot
+}
+
+function setStatus(appId: string, status: GatewayConnection, reconnectAttempt?: number): void {
+  const snapshot = statusRegistry.get(appId)
+  if (!snapshot) return
+  if (snapshot.status !== status) {
+    snapshot.status = status
+    snapshot.since = Date.now()
+  }
+  if (reconnectAttempt !== undefined) snapshot.reconnectAttempt = reconnectAttempt
+}
+
+function markOnline(appId: string): void {
+  const snapshot = statusRegistry.get(appId)
+  if (!snapshot) return
+  snapshot.status = "online"
+  snapshot.since = Date.now()
+  snapshot.reconnectAttempt = 0
+  snapshot.readyCount += 1
+}
+
+/** 全部角色的连接状态快照（只读副本）。 */
+export function allGatewayStatuses(): GatewayStatus[] {
+  return [...statusRegistry.values()].map((item) => ({ ...item, ...(item.lastClose ? { lastClose: { ...item.lastClose } } : {}) }))
+}
+
+/** 单行状态文案（纯函数，供 /status 与测试使用）。 */
+export function formatGatewayStatus(snapshot: GatewayStatus, now = Date.now()): string {
+  const role = snapshot.appId.length > 4 ? snapshot.appId.slice(-4) : snapshot.appId
+  const close = snapshot.lastClose
+  const cause = close ? `代码 ${close.code ?? "?"}${close.reason ? ` ${close.reason}` : ""}` : ""
+  let text: string
+  if (snapshot.status === "online") {
+    const latency = snapshot.heartbeatLatencyMs !== undefined ? `心跳 ${snapshot.heartbeatLatencyMs}ms` : "心跳待确认"
+    const eventAgo = snapshot.lastEventAt ? `，最近事件 ${Math.max(0, Math.round((now - snapshot.lastEventAt) / 1000))}s 前` : ""
+    text = `在线（${latency}${eventAgo}）`
+  } else if (snapshot.status === "reconnecting") {
+    text = `重连中（第 ${snapshot.reconnectAttempt} 次${cause ? `，原因 ${cause}` : ""}）`
+  } else if (snapshot.status === "connecting") {
+    text = "连接中"
+  } else {
+    text = `离线${cause ? `（上次断连 ${cause}）` : ""}`
+  }
+  return `${role} ${text}`
+}
 const FATAL_CLOSE_CODES = new Set([4914, 4915])
 
 export type MessageHandler = (msg: MessageContext) => Promise<void>
@@ -188,6 +261,7 @@ function startHeartbeat(state: GatewayState, intervalMs: number): void {
     }
 
     state.heartbeatAcked = false
+    lastHeartbeatSentAt = Date.now()
     ws.send(JSON.stringify({ op: 1, d: state.seq }))
   }, intervalMs)
 }
@@ -360,6 +434,7 @@ export async function handleDispatchEvent(
         console.log(`[gateway] 重连已就绪（READY，第 ${state.reconnectAttempt} 次尝试）session=${state.sessionId}`)
       }
       state.reconnectAttempt = 0
+      markOnline(options.appId)
       options.onReady?.()
       return
     }
@@ -369,6 +444,7 @@ export async function handleDispatchEvent(
       // 修复②：心跳延续，落盘一次刷新 savedAt（防窗口使用过期源）
       if (state.sessionId && state.seq !== null) saveGatewayState(state.sessionId, state.seq, state.stateFile)
       state.reconnectAttempt = 0
+      markOnline(options.appId)
       return
     }
 
@@ -474,6 +550,8 @@ async function handlePayload(
   state: GatewayState,
   connect: () => Promise<void>,
 ): Promise<void> {
+  const live = statusRegistry.get(options.appId)
+  if (live) live.lastEventAt = Date.now()
   if (typeof payload.s === "number") {
     const prevSeq = state.seq
     state.seq = payload.s
@@ -515,6 +593,7 @@ async function handlePayload(
     case 7:
       // 服务端要求重连，尽量保留 session 走 Resume
       cleanupSocket(state)
+      setStatus(options.appId, "reconnecting", state.reconnectAttempt + 1)
       scheduleReconnect(state, connect)
       return
 
@@ -525,13 +604,20 @@ async function handlePayload(
         resetResumeState(state)
       }
       cleanupSocket(state)
+      setStatus(options.appId, "reconnecting", state.reconnectAttempt + 1)
       scheduleReconnect(state, connect, INVALID_SESSION_DELAY_MS)
       return
     }
 
-    case 11:
+    case 11: {
       state.heartbeatAcked = true
+      const live = statusRegistry.get(options.appId)
+      if (live) {
+        live.lastHeartbeatAt = Date.now()
+        if (lastHeartbeatSentAt) live.heartbeatLatencyMs = Math.max(0, live.lastHeartbeatAt - lastHeartbeatSentAt)
+      }
       return
+    }
 
     default:
       return
@@ -540,9 +626,11 @@ async function handlePayload(
 
 export async function startGateway(options: GatewayOptions): Promise<GatewayControl> {
   const state = createInitialState(options.stateFile ?? GATEWAY_STATE_FILE)
+  const snapshot = registerGatewayStatus(options.appId)
 
   const stop = (): void => {
     state.stopped = true
+    setStatus(options.appId, "offline")
 
     if (state.reconnectTimer) {
       clearTimeout(state.reconnectTimer)
@@ -559,10 +647,12 @@ export async function startGateway(options: GatewayOptions): Promise<GatewayCont
 
     // 围栏咽喉：被围栏的僵死实例不得重建网关连接（否则会在替身之外形成第二个事件流）
     if (await fenceCheckpoint()) {
+      setStatus(options.appId, "offline")
       return
     }
 
     state.connecting = true
+    setStatus(options.appId, snapshot.readyCount > 0 ? "reconnecting" : "connecting", state.reconnectAttempt)
 
     try {
       cleanupSocket(state)
@@ -600,12 +690,15 @@ export async function startGateway(options: GatewayOptions): Promise<GatewayCont
         })()
       })
 
-      ws.on("close", (code) => {
+      ws.on("close", (code, reason) => {
         clearTimeout(connectGuard)
         state.connecting = false
         cleanupSocket(state)
+        snapshot.lastClose = { at: Date.now(), code, reason: reason?.toString().slice(0, 80) }
+        setStatus(options.appId, "reconnecting", state.reconnectAttempt + 1)
 
         if (state.stopped || code === 1000) {
+          setStatus(options.appId, "offline")
           return
         }
 
@@ -628,6 +721,7 @@ export async function startGateway(options: GatewayOptions): Promise<GatewayCont
         }
 
         if (FATAL_CLOSE_CODES.has(code)) {
+          setStatus(options.appId, "offline")
           return
         }
 
@@ -656,6 +750,7 @@ export async function startGateway(options: GatewayOptions): Promise<GatewayCont
       console.error("[qq-gateway] 建连失败:", error)
       clearTokenCache()
       state.accessToken = null
+      setStatus(options.appId, "reconnecting", state.reconnectAttempt + 1)
       scheduleReconnect(state, connect)
     }
   }

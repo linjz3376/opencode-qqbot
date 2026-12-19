@@ -8,7 +8,7 @@ import { join } from "path"
 import { homedir } from "os"
 import type { Config } from "./config.js"
 import type { MessageContext } from "./qq/types.js"
-import { getAccessToken, sendC2CInputNotify, sendC2CMessage, sendGroupMessage } from "./qq/api.js"
+import { addSentMessageListener, getAccessToken, sendC2CInputNotify, sendC2CMessage, sendGroupMessage } from "./qq/api.js"
 import { prepareQQAttachments, augmentPromptWithAttachments, purgeOldQQImages, purgeOldQQFiles } from "./qq/media.js"
 import { normalizeForCommandGate } from "./qq/gateway.js"
 import type { OpencodeClient, SessionMessage, PermissionRequest } from "./opencode/client.js"
@@ -102,6 +102,8 @@ import { messageFingerprint } from "./core/inbound-dedupe.js"
 import { isPidAlive } from "./core/watchdog.js"
 import { extractSendFileMarkers, sendLocalFile } from "./core/send-media.js"
 import { startSendRequestConsumer } from "./core/send-requests.js"
+import { startRecallRequestConsumer } from "./core/recall-requests.js"
+import { getSentIndex, sentTargetOf } from "./core/sent-index.js"
 import type { InteractionEvent } from "./qq/types.js"
 // O7b：解析/格式化保持经 bridge 再导出——单测与既有调用方导入路径不变
 export { parsePermissionDecision, formatPermissionPrompt, formatPermissionConflictNotice } from "./core/permission.js"
@@ -794,7 +796,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         )
         const { text: promptBody, files } = augmentPromptWithAttachments(ctx.content, prepared)
         const promptText =
-          (ctx.quoteText ? `> 引用上文：${ctx.quoteText}\n\n${promptBody}` : promptBody) + qqPromptHints() + hint
+          selfQuoteNote(ctx) + (ctx.quoteText ? `> 引用上文：${ctx.quoteText}\n\n${promptBody}` : promptBody) + qqPromptHints() + hint
         // 不阻塞 tick：promptAndWait 异步跑，onAccepted 切换锚点后由本 bgWait 的
         // 既有 tick（完成/停滞/流活性/superseded 全判据）继续监督新回合。
         void client.promptAndWait(sessionId, promptText, {
@@ -990,7 +992,12 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   }
 
   const mirrorQuoteCache = new WeakMap<MessageContext, { embedded: string | null; quoted: string | null }>()
-  function quoteContextOf(ctx: MessageContext): { embedded: string | null; quoted: string | null } {
+  /** 被引用的是机器人自己发的消息时附一行消息 id——撤回工具 qq.recall_message 的入参。 */
+ function selfQuoteNote(ctx: MessageContext): string {
+   return ctx.quotedSelfMessageId ? `[message_id: ${ctx.quotedSelfMessageId}]\n` : ""
+ }
+
+ function quoteContextOf(ctx: MessageContext): { embedded: string | null; quoted: string | null } {
     const cached = mirrorQuoteCache.get(ctx)
     if (cached) return cached
     const embedded = extractEmbeddedQuote(ctx.rawEvent)
@@ -1626,6 +1633,27 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   // 插件侧工具落请求，本进程复用 sendLocalFile 全量安全链发送并回写结果。
   // 权威白名单校验只在本进程（process.cwd() 语义与插件宿主不同，不在插件侧预判）。
   startSendRequestConsumer({
+    appId: config.qq.appId,
+    ctxForUser,
+    getToken: () => getAccessToken(config.qq.appId, config.qq.clientSecret),
+    log: (line) => console.log(line),
+  })
+
+  // 已发消息索引 + qq.recall_message 的消费端：所有出站消息的回执进索引（撤回的所有权判定、
+  // 识别「用户引用的是机器人自己的消息」）；撤回只作用于索引内、发给该用户自己的消息。
+  addSentMessageListener((info) => {
+    if (typeof info.response?.id !== "string" || !info.response.id) return
+    const target =
+      info.type === "group"
+        ? sentTargetOf({ type: "group", userId: "", groupId: info.targetId })
+        : sentTargetOf({ type: "c2c", userId: info.targetId })
+    getSentIndex().record(target, {
+      id: info.response.id,
+      ...(info.response.ext_info?.ref_idx ? { refIdx: info.response.ext_info.ref_idx } : {}),
+      at: Date.now(),
+    })
+  })
+  startRecallRequestConsumer({
     appId: config.qq.appId,
     ctxForUser,
     getToken: () => getAccessToken(config.qq.appId, config.qq.clientSecret),
@@ -2408,6 +2436,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         // 为权威来源优先；缺失才回落本地缓存（跨重启/老消息引用也能解析）。
         const { quoted } = quoteContextOf(ctx)
         if (quoted) ctx.quoteText = quoted
+        // 用户引用的是机器人自己发的消息：把它的消息 id 交给模型（撤回工具要用）
+        const selfSent = ctx.referencedMsgId ? getSentIndex().find(sentTargetOf(ctx), ctx.referencedMsgId) : undefined
+        if (selfSent) ctx.quotedSelfMessageId = selfSent.id
         recordMessage(scopeKeyOf(ctx), ctx.msgId, ctx.content)
         // 新回合取代旧的后台等待（steer 合并运行时只投递一次合并结果）
         bgWaits.get(sessionId)?.cancel()
@@ -2428,7 +2459,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         // Q4 回退（用户评审三连否）：远程备注注入会渲染成独立用户消息、造成"一事两交互"，
         // 画蛇添足。不再注入任何前缀；场景上下文如需要改走 opencode 隐式 instructions 通道。
         const promptText =
-          (ctx.quoteText ? `> 引用上文：${ctx.quoteText}\n\n${promptBody}` : promptBody) + qqPromptHints()
+          selfQuoteNote(ctx) + (ctx.quoteText ? `> 引用上文：${ctx.quoteText}\n\n${promptBody}` : promptBody) + qqPromptHints()
         // R 项（2026-10-30）：在途台账落账——派发前记录，送达才销账；
         // 进程中途死亡时启动对账据此恢复。重派回合无真实 msgId，用合成键跟踪。
         trackId = ctx.msgId || `redispatch-${sessionId}-${turnStart}`

@@ -24,6 +24,7 @@ import { healWatchdogTaskFromPlugin } from "./cli/service-main.js"
 import { readDotEnvField } from "./core/bot-launcher.js"
 import { electSupervisor } from "./core/supervisor-election.js"
 import { executeQQSendFile } from "./core/send-requests.js"
+import { executeQQRecall } from "./core/recall-requests.js"
 import { syncQQInstructions } from "./core/qq-instructions.js"
 
 const ENV_FILE = join(homedir(), ".openqq", ".env")
@@ -160,7 +161,10 @@ export default Plugin.define({
             description: string
             input: Record<string, unknown>
             options?: Record<string, unknown>
-            execute: (input: { path: string; caption?: string }, context: { sessionID: string; signal?: AbortSignal }) => Promise<{ content: string }>
+            execute: (
+              input: { path?: string; caption?: string; message_id?: string; last?: number },
+              context: { sessionID: string; signal?: AbortSignal },
+            ) => Promise<{ content: string }>
           }) => void
         }) => void) => Promise<unknown>
       }
@@ -179,7 +183,19 @@ export default Plugin.define({
             additionalProperties: false,
           },
           options: { namespace: "qq", codemode: true },
-          execute: async (input, context) => ({ content: await executeQQSendFile(input, context) }),
+          execute: async (input, context) => ({ content: await executeQQSendFile(input as { path: string; caption?: string }, context) }),
+        })
+        editor.add({
+          name: "recall_message",
+          description:
+            "撤回机器人自己发到当前会话 QQ 用户的消息（平台时限：发出超过 2 分钟的不可撤回）。二选一：message_id=被撤回消息的 id（用户长按引用机器人消息时，提示里有一行 [message_id: …]）；last=撤回最近 N 条（1 至 5）。只能撤回本机器人发给该用户的消息。",
+          input: {
+            type: "object",
+            properties: { message_id: { type: "string" }, last: { type: "integer", minimum: 1, maximum: 5 } },
+            additionalProperties: false,
+          },
+          options: { namespace: "qq", codemode: true },
+          execute: async (input, context) => ({ content: await executeQQRecall({ message_id: input.message_id, last: input.last }, context) }),
         })
       }).catch((error) => {
         console.warn("[opencode-qqbot] qq_send_file 注册失败（降级为 QQ_SEND_FILE 标记通道）:", error)

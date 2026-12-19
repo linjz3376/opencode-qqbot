@@ -23,6 +23,7 @@ import { getAccessToken, sendC2CMessage, sendGroupMessage, type InlineKeyboard, 
 import type { InteractionEvent, MessageContext } from "../qq/types.js"
 import type { PermissionDecision, PermissionRequest } from "../opencode/client.js"
 import { formatPermissionPrompt, type PendingPermission, type PermOrigin } from "./permission.js"
+import { buttonGroupEnabled } from "./button-group.js"
 
 /** QQ 按钮 label 长度限制（dsh P0 实证） */
 export const BUTTON_LABEL_MAX = 10
@@ -65,9 +66,9 @@ function clipLabel(text: string): string {
 
 function makeButton(label: string, style: number, data: ApprovalButtonData, _ownerOpenid: string): KeyboardButton {
   // visited_label = 点击后的原生回显（QQ 客户端把已点按钮渲染为已访问态）。
-  // 注意：group_id 单选互斥在 C2C 多行布局下被平台校验拒绝（实测
-  // "rows.buttons.id 无效"，2026-11-05），已与腾讯对齐撤下；互斥体感由 visited_label 承担。
-  // _ownerOpenid 保留在签名里维持 buildApprovalKeyboard 的既有接口（身份索引在交互回调侧完成）。
+  // group_id 单选互斥：取固定的短纯字母值（同腾讯官方参考实现 approval-renderer 的 'approval'），
+  // 点一个后其余由客户端置灰。由实体 id 派生的长值会被平台整条拒收，故不拼请求号；
+  // QQ_BUTTON_GROUP=0 可关（平台拒收卡片时应急）。_ownerOpenid 保留在签名里维持既有接口。
   const visited = data.d === "once" || data.d === "always" ? `✓ ${label}` : data.d === "reject" ? `✗ ${label}` : label
   return {
     id: `approval-${data.d}-${data.r}`.slice(0, 64),
@@ -76,6 +77,7 @@ function makeButton(label: string, style: number, data: ApprovalButtonData, _own
     // 官方语义 type=2=所有人可操作；叠加 specify_user_ids 是冲突形状——平台校验收敛后
     // 客户端直接不渲染键盘（dsh-notifier#26 实证：API 2xx、正文到、按钮没）。
     action: { type: 1, permission: { type: 2 }, data: encodeButtonData(data) },
+    ...(buttonGroupEnabled() ? { group_id: "approval" } : {}),
   }
 }
 

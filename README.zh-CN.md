@@ -37,6 +37,7 @@
 
 - **v0.3.19 热修**：`bin/openqq.js` 的 TDZ（暂时性死区）曾致 0.3.16-0.3.18 全部 `openqq` 子命令启动即 `ReferenceError`——声明顺序已修并补 bin 冒烟套件入测试链；同批修复监督租约 `--once` 自相让贤（5min 巡检被稀释成 10min，改 channel 优先级+时间戳租约，pid 仅诊断）。
 - **`qq_send_file` 一等工具**：AI 经原生工具发本机文件/图片到 QQ——JSON Schema 契约+结构化精确错误（白名单拒绝时直接列出可用根目录）；旧 `QQ_SEND_FILE:` 文本标记保留为降级。不再猜标记。
+- **`qq.recall_message` 工具**：AI 可撤回自己发到 QQ 的消息（按 `message_id`，或最近 N 条，N 不超过 5），受 QQ 的 2 分钟时限约束；长按引用机器人的消息时，提示里会带一行 `[message_id: …]`。只能撤回本机器人发给你的消息。
 - **系统级通道指令**：QQ 渲染/格式规则以会话指令注入（`<context key="qq">`），不再拼接进 prompt 正文——桌面端会话历史零污染。
 - **驾驶舱**：`/status` 升为单点总控，观察（`watch`）与桌面摘要镜像（`mirror`）的唯一开关入口；独立 `/watch` `/mirror` 命令退役。
 - **死回合诚实续作**：三信号判死（末活动阈值+工具在飞豁免窗+回合未终结）→ abort 结果留痕（判据/动作/后果三段）→ 续作 prompt 点名在飞工具去重；abort 未确认时强制模型先核进程/副作用再重做写操作。
@@ -192,6 +193,8 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_STREAM_STAGGER_MS` | 300 | 多片回复片间错峰（0=一次性全发） |
 | `QQ_SESSION_IDLE_HOURS` | 6 | 闲置会话回收阈值 |
 | `QQ_INTERACTION_WATCH_SECONDS` | 12 | 常驻交互监听轮询间隔（0=关闭） |
+| `QQ_INBOUND_DEDUPE_HOURS` | 24 | 入站重放闸窗口：平台重放的同一条消息（RESUME 回补、重试）在窗口内只处理一次；处理失败会释放认领（0=关闭） |
+| `QQ_BUTTON_GROUP` | 开 | 同一张卡的按钮同组，点一个后 QQ 把其余置灰；平台拒收卡片时设 `0` 回退 |
 | `QQ_BUSY_DEFAULT` | `steer` | 忙时投递默认（对齐官方 TUI「忙时 Enter steers」）：新消息并入在途回合；设 `queue` 切回客户端 FIFO 排队（旧行为） |
 | `QQ_REDISPATCH_MAX_AGE_MS` | 7200000 | 启动对账时丢失消息的自动重派窗口（0=关闭自动重派只通知；受台账 24h 清账线封顶） |
 | `QQ_ACK_RECEIPT` | 关 | 受理即回执气泡「已收到，正在处理」（调试期设 `true`/`on`/`1` 开启） |
