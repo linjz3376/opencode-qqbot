@@ -1139,6 +1139,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     busyUsers,
     // 多角色：镜像开关按角色分文件（缺省 legacy 全局）
     settingsFile: storageAppId ? roleFile("settings.json") : undefined,
+    // 外部回合（后台通知、桌面端发起）在途标记：restart/stop 的空闲判据读它（多角色按角色分文件）
+    externalInflightFile: roleFile("mirror-inflight.json"),
     anchorStore: mirrorAnchors,
     // A 方案（owner 2026-11-23）：桌面端回合的摘要同样过 cron 钩——注册提醒+剥净标记
     onDigest: (userId, digest) => {

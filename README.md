@@ -294,6 +294,7 @@ openqq gateway-drop [--wait-sec 30]       # gateway drop drill: drop all of the 
 ```
 
 Liveness = lock-file pid + `process.kill(pid, 0)` + heartbeat freshness (>5min stale triggers restart, 60s grace during startup). A process that cannot be terminated is fenced on the second patrol round (see Zombie fencing).
+Idle = no QQ-dispatched turn in flight and no turn running on a bound session that was started by a background notification or from the desktop; the latter is recorded by the digest mirror in `roles/<appId>/mirror-inflight.json` (cleared when the turn ends, expires after 30 minutes if no end event arrives).
 `~/.openqq/` holds **runtime data only** (`.env`, ledgers, unified log `openqq.log`, `heartbeat`); the kill-decision audit line lives in `kills.log`.
 
 ## Troubleshooting

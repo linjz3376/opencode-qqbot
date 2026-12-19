@@ -1,6 +1,7 @@
 // @input:  ~/.openqq/.env、实例锁、在途台账、core/bot-launcher（运行时解析与 detached 拉起）、
 //          core/watchdog（superviseOnce 杀/拉唯一权威）
-// @output:  resolveInstalledBotEntry, readAppId, countInflight, waitUntilIdle, startBot, restartBot, stopBot
+// @output:  resolveInstalledBotEntry, readAppId, inflightPaths, externalInflightPaths, EXTERNAL_INFLIGHT_FILE,
+//          EXTERNAL_INFLIGHT_TTL_MS, countInflight, waitUntilIdle, startBot, restartBot, stopBot
 // @pos:    core - bot 生命周期控制（跨平台；替代 safe-restart.ps1 / start-openqq.ps1）
 //
 // 2026-11-09 架构红线：重启是运维代码，必须随插件包分发且跨平台。
@@ -9,7 +10,7 @@
 // 调用方（等空闲 → 同一 grace-kill+spawn 原语 + supervisor.json 强度账 + 审计分家 +
 // 认领互斥），本文件不再实现任何独立杀逻辑（原 stopLockedBot 已删除）。
 import { existsSync, readFileSync, readdirSync } from "fs"
-import { dirname, join } from "path"
+import { basename, dirname, join } from "path"
 import { homedir } from "os"
 import { fileURLToPath } from "url"
 import {
@@ -125,13 +126,18 @@ export function inflightPath(): string {
   return join(homedir(), ".openqq", "inflight.json")
 }
 
-/** 全部角色在途台账路径：legacy 根 + roles/<appId>/（多角色停止/重启的空闲判据必须看全量）。 */
-export function inflightPaths(): string[] {
+/** 外部回合（非 QQ 派发：后台通知、桌面端发起）在途标记文件：摘要镜像域（core/mirror.ts）写，本模块读。 */
+export const EXTERNAL_INFLIGHT_FILE = "mirror-inflight.json"
+/** 外部回合标记的有效期：标记只在没收到回合结束事件时残留，超过此时长不再计入在途。 */
+export const EXTERNAL_INFLIGHT_TTL_MS = 30 * 60_000
+
+/** 数据根下的某个文件名在全部角色分桶上的路径：legacy 根 + roles/<appId>/（多角色停止/重启的空闲判据必须看全量）。 */
+function filesUnderDataRoot(name: string): string[] {
   const root = join(homedir(), ".openqq")
-  const paths = [join(root, "inflight.json")]
+  const paths = [join(root, name)]
   try {
-    for (const name of readdirSync(join(root, "roles"))) {
-      const path = join(root, "roles", name, "inflight.json")
+    for (const entry of readdirSync(join(root, "roles"))) {
+      const path = join(root, "roles", entry, name)
       if (existsSync(path)) paths.push(path)
     }
   } catch {
@@ -140,15 +146,36 @@ export function inflightPaths(): string[] {
   return paths
 }
 
-/** 在途回合数（safe-restart/stop 的空闲判据：state=inflight 即算活跃；默认全角色合计）。 */
-export function countInflight(paths: string | string[] = inflightPaths()): number {
+/** 全部角色的在途台账路径。 */
+export function inflightPaths(): string[] {
+  return filesUnderDataRoot("inflight.json")
+}
+
+/** 全部角色的外部回合在途标记路径。 */
+export function externalInflightPaths(): string[] {
+  return filesUnderDataRoot(EXTERNAL_INFLIGHT_FILE)
+}
+
+function isLiveExternalTurn(entry: unknown, now: number): boolean {
+  const rec = entry as { sessionId?: unknown; since?: unknown } | null
+  return !!rec && typeof rec.sessionId === "string" && typeof rec.since === "number" && now - rec.since < EXTERNAL_INFLIGHT_TTL_MS
+}
+
+/**
+ * 在途回合数（safe-restart/stop 的空闲判据；默认全角色合计）：
+ * QQ 在途台账里 state=inflight 的条数，加未过期的外部回合标记（绑定会话上由后台通知或桌面端发起的回合）。
+ */
+export function countInflight(paths: string | string[] = [...inflightPaths(), ...externalInflightPaths()], now = Date.now()): number {
   const list = Array.isArray(paths) ? paths : [paths]
   let total = 0
   for (const path of list) {
     try {
       const raw = JSON.parse(readFileSync(path, "utf-8")) as unknown
       if (!Array.isArray(raw)) continue
-      total += raw.filter((e) => (e as { state?: string }).state === "inflight").length
+      total +=
+        basename(path) === EXTERNAL_INFLIGHT_FILE
+          ? raw.filter((e) => isLiveExternalTurn(e, now)).length
+          : raw.filter((e) => (e as { state?: string }).state === "inflight").length
     } catch {
       /* 单文件损坏不阻断其他角色判活 */
     }

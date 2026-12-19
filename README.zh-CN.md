@@ -290,6 +290,7 @@ openqq gateway-drop [--wait-sec 30]       # 网关断线演练：断开 bot 的�
 ```
 
 判活 = 锁文件 pid + `process.kill(pid, 0)` + 心跳新鲜度（>5 分钟触发重启，启动期有 60s 宽限）。杀不动的进程在第二轮巡检被围栏（见「僵尸围栏」）。
+「空闲」= 没有 QQ 派发的在途回合，也没有绑定会话上由后台通知或桌面端发起的回合；后者由摘要镜像域记在 `roles/<appId>/mirror-inflight.json`（回合结束即清除，没等到结束事件时 30 分钟后失效）。
 `~/.openqq/` **只放运行时数据**（`.env`、台账、统一日志 `openqq.log`、`heartbeat`），不放任何脚本。
 
 ## 排障
