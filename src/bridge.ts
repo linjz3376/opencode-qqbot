@@ -104,6 +104,7 @@ import { extractSendFileMarkers, sendLocalFile } from "./core/send-media.js"
 import { startSendRequestConsumer } from "./core/send-requests.js"
 import { startRecallRequestConsumer } from "./core/recall-requests.js"
 import { getSentIndex, recordSentReceipt, sentTargetOf } from "./core/sent-index.js"
+import { externalTurnLogFile } from "./core/external-turns.js"
 import type { InteractionEvent } from "./qq/types.js"
 // O7b：解析/格式化保持经 bridge 再导出——单测与既有调用方导入路径不变
 export { parsePermissionDecision, formatPermissionPrompt, formatPermissionConflictNotice } from "./core/permission.js"
@@ -1139,8 +1140,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     busyUsers,
     // 多角色：镜像开关按角色分文件（缺省 legacy 全局）
     settingsFile: storageAppId ? roleFile("settings.json") : undefined,
-    // 外部回合（后台通知、桌面端发起）在途标记：restart/stop 的空闲判据读它（多角色按角色分文件）
-    externalInflightFile: roleFile("mirror-inflight.json"),
+    // 外部回合（后台通知、桌面端发起）在途登记：restart/stop 的空闲判据读它（路径由登记处给出，多角色按角色分文件）
+    externalTurnsFile: externalTurnLogFile(storageAppId),
     anchorStore: mirrorAnchors,
     // A 方案（owner 2026-11-23）：桌面端回合的摘要同样过 cron 钩——注册提醒+剥净标记
     onDigest: (userId, digest) => {

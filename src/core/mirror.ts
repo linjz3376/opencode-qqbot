@@ -1,10 +1,10 @@
-// @input:  ../opencode/{client, eventstream, mirror, sessions}, ../qq/types, ../commands, fs/path/os
+// @input:  ../opencode/{client, eventstream, mirror, sessions}, ../qq/types, ../commands, fs/os, ./external-turns
 // @output: createMirror
 // @pos:    根层/core - 摘要镜像域（O7d 2026-10-15 自 bridge.ts 拆出：会话订阅、
-//          QQ 回合标记与延迟解锁、回合完成摘要投递、开关持久化、外部回合在途标记）
+//          QQ 回合标记与延迟解锁、回合完成摘要投递、开关持久化、外部回合在途登记）
 import { storageFile, storageRoot } from "./storage.js"
-import { existsSync, readFileSync, mkdirSync, writeFileSync, renameSync } from "fs"
-import { dirname } from "path"
+import { existsSync, readFileSync, mkdirSync, writeFileSync } from "fs"
+import { createExternalTurnLog } from "./external-turns.js"
 import type { MessageContext } from "../qq/types.js"
 import type { OpencodeClient } from "../opencode/client.js"
 import { createEventStream } from "../opencode/eventstream.js"
@@ -88,8 +88,8 @@ export interface MirrorDeps {
    *  到达时最终 assistant 文本可能尚未落库（工具密集回合竞态），一次性读取会误判
    *  「空轮/纯工具轮」永久跳过。测试可传 [0] 关闭等待。 */
   retryDelaysMs?: number[]
-  /** 外部回合在途标记的落盘路径（缺省不落盘，仅供测试）；restart/stop 的空闲判据经 bot-control 读它。 */
-  externalInflightFile?: string
+  /** 外部回合在途登记文件（缺省不登记，仅供测试）；登记处的读写都在 core/external-turns.ts，空闲判据经它读。 */
+  externalTurnsFile?: string
 }
 
 export interface Mirror {
@@ -158,37 +158,22 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
   }
   const mirrorState = { enabled: loadMirrorEnabled(deps.settingsFile) }
 
-  // ===== 外部回合在途标记 =====
+  // ===== 外部回合在途登记 =====
   // 非 QQ 派发的回合（后台通知、桌面端发起）跑在绑定会话上时，restart/stop 的空闲判据原来只看
   // QQ 在途台账，不知道它在跑，会直接把它打断（2026-12-19 实证：后台通知触发的回合跑到一半被重启）。
-  // 绑定会话上看到回合开始或步进、工具调用，且不是 QQ 回合在途时记一笔并落盘；回合结束
-  // （succeeded、failed、interrupted）清除。bot-control 的 countInflight 把它算进在途。
+  // 绑定会话上看到回合开始或步进、工具调用，且不是 QQ 回合在途时记一笔；回合结束（succeeded、failed、
+  // interrupted）清除。登记处的文件格式与读写都在 core/external-turns.ts，空闲判据从那里读。
   // 已知边界：QQ 回合结束后有 5 秒解锁宽限，宽限内起跑的外部回合不记（与 QQ 回合分不开）。
-  const external = new Map<string, { since: number }>()
+  const externalTurns = deps.externalTurnsFile ? createExternalTurnLog(deps.externalTurnsFile) : undefined
   const EXTERNAL_ENDED = new Set(["session.execution.failed", "session.execution.interrupted"])
   const EXTERNAL_ACTIVE = new Set(["session.execution.started", "session.step.started", "session.tool.called"])
-  function persistExternal(): void {
-    const file = deps.externalInflightFile
-    if (!file) return
-    try {
-      mkdirSync(dirname(file), { recursive: true })
-      const tmp = `${file}.tmp`
-      writeFileSync(tmp, JSON.stringify([...external].map(([sessionId, v]) => ({ sessionId, ...v }))), "utf-8")
-      renameSync(tmp, file)
-    } catch (error) {
-      console.error("[mirror] 外部回合在途标记落盘失败:", error)
+  function markExternal(sessionId: string): void {
+    if (externalTurns?.mark(sessionId)) {
+      console.log(`[mirror] 外部回合在途（非 QQ 派发，重启与停止会等它结束）session=${sessionId}`)
     }
   }
-  function markExternal(sessionId: string): void {
-    if (external.has(sessionId)) return
-    external.set(sessionId, { since: Date.now() })
-    console.log(`[mirror] 外部回合在途（非 QQ 派发，重启与停止会等它结束）session=${sessionId}`)
-    persistExternal()
-  }
   function clearExternal(sessionId: string): void {
-    if (!external.delete(sessionId)) return
-    console.log(`[mirror] 外部回合结束 session=${sessionId}`)
-    persistExternal()
+    if (externalTurns?.clear(sessionId)) console.log(`[mirror] 外部回合结束 session=${sessionId}`)
   }
   function trackExternalTurn(sessionId: string, type: string): void {
     if (qqTurnActive.has(sessionId)) return
@@ -196,7 +181,7 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
     else if (EXTERNAL_ACTIVE.has(type)) markExternal(sessionId)
   }
   // 启动即清空：上一进程留下的标记不作数（重启后仍在跑的回合，下一次步进或工具调用会重新记上）
-  persistExternal()
+  externalTurns?.reset()
 
   // ===== 摘要镜像（E 阶段 A 方案）：桌面会话轮次完成 → QQ 摘要卡 =====
   // 与 /watch 观察推送互补：观察给过程里程碑，镜像给问答正文摘要。

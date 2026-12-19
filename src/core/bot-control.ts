@@ -1,7 +1,7 @@
-// @input:  ~/.openqq/.env、实例锁、在途台账、core/bot-launcher（运行时解析与 detached 拉起）、
-//          core/watchdog（superviseOnce 杀/拉唯一权威）
-// @output:  resolveInstalledBotEntry, readAppId, inflightPaths, externalInflightPaths, EXTERNAL_INFLIGHT_FILE,
-//          EXTERNAL_INFLIGHT_TTL_MS, countInflight, waitUntilIdle, startBot, restartBot, stopBot
+// @input:  ~/.openqq/.env、实例锁、在途台账（core/inflight-journal）、外部回合登记（core/external-turns）、
+//          core/bot-launcher（运行时解析与 detached 拉起）、core/watchdog（superviseOnce 杀/拉唯一权威）
+// @output:  resolveInstalledBotEntry, readAppId, inflightPaths, externalTurnPaths, countInflight, waitUntilIdle,
+//          startBot, restartBot, stopBot
 // @pos:    core - bot 生命周期控制（跨平台；替代 safe-restart.ps1 / start-openqq.ps1）
 //
 // 2026-11-09 架构红线：重启是运维代码，必须随插件包分发且跨平台。
@@ -20,6 +20,7 @@ import {
   spawnBotDetached,
 } from "./bot-launcher.js"
 import { botWatchdogPaths, superviseOnce } from "./watchdog.js"
+import { EXTERNAL_TURNS_FILE, readExternalTurns } from "./external-turns.js"
 
 /** G1 看门狗卸任自检（2026-11-29 生命周期闭环，对方 P1 草稿 owner 令「全部修复」）：
  *  插件 entry 文件已消失（缓存目录被移除/漂移）→ true=应卸任（调用方停巡检、不再拉起 bot）。
@@ -126,11 +127,6 @@ export function inflightPath(): string {
   return join(homedir(), ".openqq", "inflight.json")
 }
 
-/** 外部回合（非 QQ 派发：后台通知、桌面端发起）在途标记文件：摘要镜像域（core/mirror.ts）写，本模块读。 */
-export const EXTERNAL_INFLIGHT_FILE = "mirror-inflight.json"
-/** 外部回合标记的有效期：标记只在没收到回合结束事件时残留，超过此时长不再计入在途。 */
-export const EXTERNAL_INFLIGHT_TTL_MS = 30 * 60_000
-
 /** 数据根下的某个文件名在全部角色分桶上的路径：legacy 根 + roles/<appId>/（多角色停止/重启的空闲判据必须看全量）。 */
 function filesUnderDataRoot(name: string): string[] {
   const root = join(homedir(), ".openqq")
@@ -151,31 +147,27 @@ export function inflightPaths(): string[] {
   return filesUnderDataRoot("inflight.json")
 }
 
-/** 全部角色的外部回合在途标记路径。 */
-export function externalInflightPaths(): string[] {
-  return filesUnderDataRoot(EXTERNAL_INFLIGHT_FILE)
-}
-
-function isLiveExternalTurn(entry: unknown, now: number): boolean {
-  const rec = entry as { sessionId?: unknown; since?: unknown } | null
-  return !!rec && typeof rec.sessionId === "string" && typeof rec.since === "number" && now - rec.since < EXTERNAL_INFLIGHT_TTL_MS
+/** 全部角色的外部回合在途登记文件路径（登记处是 core/external-turns.ts，本模块只读）。 */
+export function externalTurnPaths(): string[] {
+  return filesUnderDataRoot(EXTERNAL_TURNS_FILE)
 }
 
 /**
- * 在途回合数（safe-restart/stop 的空闲判据；默认全角色合计）：
- * QQ 在途台账里 state=inflight 的条数，加未过期的外部回合标记（绑定会话上由后台通知或桌面端发起的回合）。
+ * 在途回合数（safe-restart/stop 的空闲判据；默认全角色合计）——「是否空闲」只从这里出：
+ * QQ 在途台账里 state=inflight 的条数，加未过期的外部回合（绑定会话上由后台通知或桌面端发起的回合）。
  */
-export function countInflight(paths: string | string[] = [...inflightPaths(), ...externalInflightPaths()], now = Date.now()): number {
+export function countInflight(paths: string | string[] = [...inflightPaths(), ...externalTurnPaths()], now = Date.now()): number {
   const list = Array.isArray(paths) ? paths : [paths]
   let total = 0
   for (const path of list) {
+    if (basename(path) === EXTERNAL_TURNS_FILE) {
+      total += readExternalTurns(path, now).length
+      continue
+    }
     try {
       const raw = JSON.parse(readFileSync(path, "utf-8")) as unknown
       if (!Array.isArray(raw)) continue
-      total +=
-        basename(path) === EXTERNAL_INFLIGHT_FILE
-          ? raw.filter((e) => isLiveExternalTurn(e, now)).length
-          : raw.filter((e) => (e as { state?: string }).state === "inflight").length
+      total += raw.filter((e) => (e as { state?: string }).state === "inflight").length
     } catch {
       /* 单文件损坏不阻断其他角色判活 */
     }
