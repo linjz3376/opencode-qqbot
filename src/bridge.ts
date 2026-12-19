@@ -1073,8 +1073,6 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   // 清槽必须两入口等价；clearIfResolved 保证桌面先决时 QQ 卡自动关闭（不双发）。
   // 多角色：本 gate 绑本角色 storageAppId（pending 落 roles/<appId>/），
   // 跨角色审批隔离=文件级+槽位 userId 级双保险，改造时不得合并。
-  // Y-1 cron 提醒调度器（2026-11-23）：进程内单次提醒，重启即失（与 openclaw 同口径）
-  const cronScheduler = new ReminderScheduler()
 
   // ===== goal 状态机（2026-11-23 下批批）=====
   // goalStates：会话 -> 最近已知 goal 状态（transition 检测用，5min 轮询 + 主动通知）。
@@ -1184,11 +1182,19 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     },
   })
 
+  // Y-1 cron 提醒调度器（2026-11-23；2026-12-20 起落盘）：在册提醒写 cron-reminders.json，
+  // 重启后重新上弦——过点未超宽限的补投，超宽限的丢弃并留日志。投递链与 QQ 侧回复同一条。
+  const deliverReminder = (uid: string, t: string): void => {
+    void safeDeliver(ctxForUser(uid), t).catch(() => {})
+  }
+  const cronScheduler = new ReminderScheduler(10, {
+    storeFile: storageFile("cron-reminders.json", storageAppId),
+    deliver: deliverReminder,
+  })
+
   /** 双端共用的 cron 注册（QQ 侧与镜像侧同一调度器/上限/投递链）。 */
   function registerCron(userId: string, hit: { atMs: number; reminderText: string }): boolean {
-    return cronScheduler.schedule(userId, hit.atMs, hit.reminderText, (uid, t) => {
-      void safeDeliver(ctxForUser(uid), t).catch(() => {})
-    })
+    return cronScheduler.schedule(userId, hit.atMs, hit.reminderText, deliverReminder)
   }
 
   // openqq notify 外部入队通道（feature：headless 定时任务结果推送，2026-11-05 外部提案 Part1）：
