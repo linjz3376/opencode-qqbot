@@ -114,9 +114,11 @@ openqq service install                           # 注册独立看门狗任务�
   健康的 bot 会以自身的引擎访问不断唤起 location；失能（僵死或死亡）的 bot 不能，届时无人拉起。
   **常驻机器必须另注册独立看门狗任务**（`openqq service install`，与插件巡检经租约选主共存，service 优先）；
   `openqq service status` 核验任务在位且目标有效。
-- 杀不动的僵死进程：不要用任务管理器或裸杀硬来，也无需重启机器——看门狗对同一进程连续两轮 TERM/KILL
-  无效即自动围栏（登记围栏、清其实例锁、拉替身），被围栏进程解卡后自行退出；确认看 `kills.log` 的
-  `unterminated` 条目与统一日志的「围栏拉新」。
+- 杀不动的进程（`kills.log` 的 `unterminated` 条目）：先看条目里的 `kill 报错`。`EPERM`=巡检（中等完整性）
+  无权终止由提权上下文拉起的 bot——在管理员终端或 WinRM 里执行过 `openqq restart` 就会这样，处置是改在
+  非提权终端重启；无报错=进程真的杀不死（卡在内核态）。两类都无需用任务管理器硬来，也无需重启机器：
+  看门狗对同一进程连续两轮 TERM/KILL 无效即自动围栏（登记围栏、清其实例锁、拉替身），被围栏进程读到
+  围栏后自行退出；确认看统一日志的「围栏拉新」。
 - 生命周期边界：插件移除只停止宿主内引导/巡检，不停止已独立运行的 bot；`openqq stop` 会立
   supervisor-hold（巡检不复活，`openqq restart` 解除）；完整停用用 `openqq service uninstall --stop-bot`。
 - 升级：`opencode plugin add @linjz/opencode-qqbot@latest`（重装同目录即更新），

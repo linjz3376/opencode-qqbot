@@ -381,7 +381,8 @@ export interface SuperviseDeps {
    */
   request?: "health-check" | "manual-restart" | "manual-stop"
   now?: () => number
-  kill?: (pid: number, signal?: "SIGTERM" | "SIGKILL") => void
+  /** 注入的杀：可返回抛错错误码（EPERM/ESRCH…），成功返回 null 或不返回 */
+  kill?: (pid: number, signal?: "SIGTERM" | "SIGKILL") => string | null | void
   isAlive?: (pid: number) => boolean
   sleep?: (ms: number) => Promise<void>
   log?: (line: string) => void
@@ -419,13 +420,19 @@ export interface SuperviseResult {
 }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
-const defaultSupervisorKill = (pid: number, signal?: "SIGTERM" | "SIGKILL"): void => {
+/** 默认杀：返回抛错的错误码（EPERM=无权终止；ESRCH=进程已不存在），成功返回 null。
+ *  此前这里把异常整个吞掉，「无权限」与「杀了没死」在日志里无法区分（135 实战：巡检 15 次
+ *  give-up-kill 的真实成因是巡检无权终止提权上下文拉起的 bot，却被记成「权限/系统级」）。 */
+export function supervisorKill(pid: number, signal?: "SIGTERM" | "SIGKILL"): string | null {
   try {
     process.kill(pid, signal)
-  } catch {
-    /* 已退出 */
+    return null
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code ?? "UNKNOWN"
   }
 }
+
+const defaultSupervisorKill = supervisorKill
 
 function readJson<T>(path: string, fallback: T): T {
   try {
@@ -686,7 +693,12 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
       // 升级杀（fleet-guard）：TERM → 宽限轮询 → KILL。
       // Windows 上 Node 的 SIGTERM≈立即终止（无 handler 语义），宽限主要服务 posix；
       // 但轮询仍统一：确认死亡后才拉起，绝不「边杀边拉」。
-      kill(pid, "SIGTERM")
+      // kill 抛错逐级留痕（TERM:EPERM 这种）：「无权终止」与「杀了没死」必须在审计与告警里可区分
+      const killErrors: string[] = []
+      const recordKillError = (result: string | null | void, step: "TERM" | "KILL"): void => {
+        if (typeof result === "string" && result) killErrors.push(`${step}:${result}`)
+      }
+      recordKillError(kill(pid, "SIGTERM"), "TERM")
       const deadline = now + policy.graceMs
       let alive = isAlive(pid)
       while (alive && Date.now() < deadline) {
@@ -694,7 +706,7 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
         alive = isAlive(pid)
       }
       if (alive) {
-        kill(pid, "SIGKILL")
+        recordKillError(kill(pid, "SIGKILL"), "KILL")
         const hardDeadline = Date.now() + 3_000
         while (alive && Date.now() < hardDeadline) {
           await sleep(250)
@@ -702,11 +714,22 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
         }
       }
       if (alive) {
-        // 杀不动（TERM→KILL 后仍存活，通常为进程卡在内核态 I/O）。带着它拉替身违反「恰好一个
-        // 可动作实例」，但永不拉起会让停机等于僵尸寿命（2026-12-19 135 实证：11 轮 give-up-kill、
-        // 停机 4 小时）。折中=围栏：首轮只登记并上报（给瞬时卡顿一个巡检周期自行退出）；同一 pid
-        // 连续满 fenceAfterRounds 轮且距首轮满 fenceAfterMs → 登记围栏、清其全部实例锁、拉替身。
-        // 被围栏进程解卡后由 fence 守卫（咽喉点+定时器）与 instance-lock 自检自行退出。
+        // 杀不动（TERM→KILL 后仍存活）。成因两类，处置相同：①无权终止——kill 抛 EPERM，巡检的完整性
+        // 级别低于 bot（典型：bot 由提权上下文拉起，如管理员终端或 WinRM 里执行 openqq restart，而巡检
+        // 跑在非提权的 OpenCode 服务里；135 实证的 15 次 give-up-kill 全部属于此类）；②真的杀不死——
+        // kill 正常返回但进程不退出（线程卡在内核态 I/O）。带着旧进程拉替身违反「恰好一个可动作实例」，
+        // 永不拉起又让停机等于旧进程寿命（135 实证停机 4 小时）。折中=围栏：首轮只登记并上报（给瞬时
+        // 卡顿一个巡检周期自行退出）；同一 pid 连续满 fenceAfterRounds 轮且距首轮满 fenceAfterMs →
+        // 登记围栏、清其全部实例锁、拉替身。被围栏进程由 fence 守卫（咽喉点+定时器）与 instance-lock
+        // 自检自行退出。
+        const deniedNow = killErrors.some((e) => e.endsWith(":EPERM"))
+        const killErrorNote = killErrors.length ? `；kill 报错 ${killErrors.join("、")}` : ""
+        const cause = deniedNow
+          ? `看门狗无权终止 bot 进程 pid=${pid}（kill 报错 ${killErrors.join("、")}）——该进程由更高完整性级别的上下文拉起（常见于在管理员终端或 WinRM 里执行 openqq restart），巡检没有终止它的权限。`
+          : `看门狗无法终止僵死进程 pid=${pid}（TERM 与 KILL 均已发出但进程不退出；成因未定：线程卡在内核态 I/O，或被安全软件拦截${killErrorNote}）。`
+        const advice = deniedNow
+          ? "请改在非提权终端执行 openqq restart（让 bot 回到与巡检相同的完整性级别），或在机器上以同等权限处理该进程。"
+          : "若持续未恢复，请到机器上检查该进程（必要时重启机器）。"
         const prior = state.unkillable?.pid === pid ? state.unkillable : null
         const rounds = (prior?.rounds ?? 0) + 1
         const firstAt = prior?.firstAt ?? now
@@ -720,10 +743,9 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
           heartbeatAgeMs: health.heartbeatAgeMs,
           lockAgeMs: health.lockAgeMs,
         }
-        const advice = "若持续未恢复，请到机器上检查该进程（必要时重启机器）。"
         appendKillLog({
           kind: "decision",
-          reason: `${action.reason}；目标 pid=${pid} TERM/KILL 均未终止（连续第 ${rounds} 轮）`,
+          reason: `${action.reason}；目标 pid=${pid} TERM/KILL 均未终止（连续第 ${rounds} 轮）${killErrorNote}`,
           health: healthSnapshot,
           killedPid: null,
           killEscalation: "unterminated",
@@ -739,10 +761,10 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
           } catch {
             /* 判据落盘失败不影响本轮结论 */
           }
-          audit(`give-up-kill：pid=${pid} 无法终止（权限/系统级），第 ${rounds} 轮，本次不拉起`)
-          log(`[supervisor] give-up-kill：pid=${pid} 无法终止，第 ${rounds} 轮，本轮不拉起并已上报`)
+          audit(`give-up-kill：pid=${pid} 无法终止（${deniedNow ? "无权终止" : "权限/系统级"}），第 ${rounds} 轮，本次不拉起${killErrorNote}`)
+          log(`[supervisor] give-up-kill：pid=${pid} 无法终止，第 ${rounds} 轮，本轮不拉起并已上报${killErrorNote}`)
           alertOnce(
-            `⚠️ QQBot 看门狗无法终止僵死进程 pid=${pid}（TERM 与 KILL 均无效，通常为进程卡在内核态 I/O）：本轮不拉起。` +
+            `⚠️ QQBot ${cause}本轮不拉起。` +
               (explicitStop ? "" : `同一进程连续 ${fenceRounds} 轮仍无法终止时将围栏它并拉起替身。`) +
               advice,
           )
@@ -762,14 +784,15 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
         fencedPid = pid
         const cleared = releaseLocksOfPid(pid, dirname(deps.paths.lockPath))
         audit(
-          `围栏：pid=${pid} 连续 ${rounds} 轮无法终止——已登记围栏（generation=${record.generation}），清其实例锁 ${cleared.length} 把${explicitStop ? "，保持停止" : "，拉起替身"}`,
+          `围栏：pid=${pid} 连续 ${rounds} 轮无法终止（${deniedNow ? "无权终止" : "杀不死"}）——已登记围栏（generation=${record.generation}），清其实例锁 ${cleared.length} 把${explicitStop ? "，保持停止" : "，拉起替身"}${killErrorNote}`,
         )
-        log(`[supervisor] 围栏：pid=${pid} 连续 ${rounds} 轮无法终止，已登记围栏${explicitStop ? "并保持停止" : "并拉起替身"}`)
+        log(`[supervisor] 围栏：pid=${pid} 连续 ${rounds} 轮无法终止，已登记围栏${explicitStop ? "并保持停止" : "并拉起替身"}${killErrorNote}`)
         // 围栏是比首轮「杀不动」更严重的状态跃迁（替身已拉起），不受其 30 分钟去抖吞没；
         // 围栏本身受重启强度上限约束，不会刷屏。
         delete state.alertedAt
         alertOnce(
-          `⚠️ QQBot 看门狗已围栏僵死进程 pid=${pid}（连续 ${rounds} 轮 TERM/KILL 无效）${explicitStop ? "并保持停止" : "并拉起替身"}；该进程解卡后将自行退出。${advice}`,
+          `⚠️ QQBot 看门狗已围栏无法终止的进程 pid=${pid}（连续 ${rounds} 轮 TERM/KILL 无效${killErrorNote}）${explicitStop ? "并保持停止" : "并拉起替身"}；` +
+            `该进程${deniedNow ? "将在数秒内" : "解卡后将"}自行退出。${advice}`,
         )
       }
       // 仅确认死亡才记「已杀」；围栏落下的进程未终止，killedPid 必须为空（审计真实性）
