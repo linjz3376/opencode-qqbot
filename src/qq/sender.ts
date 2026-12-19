@@ -1,17 +1,14 @@
-// @input:  ./api (sendC2CMessage, sendGroupMessage), ./types (MessageContext)
+// @input:  ./transport (getTransport：发送与被动序号，随 QQ_TRANSPORT 切换), ./api (类型 MessageResponse、SentMessageReceipt), ./types (MessageContext)
 // @output: replyToQQ, formatForQQ, formatForQQMarkdown, splitMessage
 // @pos:    qq层 - 消息发送 (Markdown格式化 + 分割 + 被动回复)
 //
 // QQ 机器人自定义 Markdown（msg_type=2）已对单聊/群聊全量开放，无需模板。
 // QQ markdown 能完整渲染标准语法: 表格、行内代码/代码块、加粗、标题、列表、链接、引用等。
 // 因此主路径直接透传 AI 的 markdown 原文，交给 QQ 渲染；仅在发送失败时回退纯文本。
-import {
-  sendC2CMessage,
-  sendGroupMessage,
-  getNextMsgSeq,
-  type MessageResponse,
-  type SentMessageReceipt,
-} from "./api.js"
+// 发送一律经传输层接缝：QQ_TRANSPORT 换实现时，本文件这条被动回复路径才会跟着换；
+// 直接引用 ./api 的发送函数会绕过接缝（SDK 换底第二步真机验收时实证过一次）。
+import { getTransport } from "./transport.js"
+import type { MessageResponse, SentMessageReceipt } from "./api.js"
 import type { MessageContext } from "./types.js"
 import { normalizeOutboundMarkdown, matchFence, type FenceToken } from "../core/markdown.js"
 import { stripInteractionTags } from "../core/notices.js"
@@ -313,12 +310,13 @@ async function sendChunk(
   msgSeq: number,
 ): Promise<MessageResponse | null> {
   const isGroup = ctx.type === "group" && ctx.groupId
+  const transport = getTransport()
 
   try {
     if (isGroup) {
-      return await sendGroupMessage(accessToken, ctx.groupId!, mdText, ctx.msgId, msgSeq, true)
+      return await transport.sendGroupMessage(accessToken, ctx.groupId!, mdText, ctx.msgId, msgSeq, true)
     } else {
-      return await sendC2CMessage(accessToken, ctx.userId, mdText, ctx.msgId, msgSeq, true)
+      return await transport.sendC2CMessage(accessToken, ctx.userId, mdText, ctx.msgId, msgSeq, true)
     }
   } catch (error) {
     // markdown 发送失败（如语法不被接受/内容违规）-> 回退纯文本
@@ -326,9 +324,9 @@ async function sendChunk(
   }
 
   if (isGroup) {
-    return await sendGroupMessage(accessToken, ctx.groupId!, plainText, ctx.msgId, msgSeq, false)
+    return await transport.sendGroupMessage(accessToken, ctx.groupId!, plainText, ctx.msgId, msgSeq, false)
   } else {
-    return await sendC2CMessage(accessToken, ctx.userId, plainText, ctx.msgId, msgSeq, false)
+    return await transport.sendC2CMessage(accessToken, ctx.userId, plainText, ctx.msgId, msgSeq, false)
   }
 }
 
@@ -384,9 +382,10 @@ export async function replyToQQ(
 
   const delays = staggerDelays(mdChunks.length, options?.staggerMs ?? 0)
   const receipts: SentMessageReceipt[] = []
+  const transport = getTransport()
   for (let i = 0; i < mdChunks.length; i++) {
     if (i > 0 && delays[i - 1]) await sleep(delays[i - 1])
-    const msgSeq = getNextMsgSeq(ctx.msgId)
+    const msgSeq = transport.getNextMsgSeq(ctx.msgId)
     // 纯文本分片可能与 markdown 分片数量不一致，按索引兜底取对应/最后一片
     const plainChunk = plainChunks[i] ?? plainChunks[plainChunks.length - 1] ?? mdChunks[i]
     let res: MessageResponse | null

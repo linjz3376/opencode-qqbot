@@ -85,6 +85,7 @@ export async function startSdkGateway(options: GatewayOptions, deps: SdkGatewayD
     if (msg.kind !== "c2c" && msg.kind !== "group") return
     const raw = msg.raw as unknown as C2CMessageEvent | GroupMessageEvent
     const message = msg.kind === "group" ? toGroupMessageContext(raw as GroupMessageEvent) : toC2CMessageContext(raw as C2CMessageEvent)
+    log.info(`[${appId}] 入站消息 ${msg.kind} id=${message.msgId}`)
     // 活跃期防重：同 id 并发/重入丢弃，处理完成后释放
     if (activeMsgIds.has(message.msgId)) return
     activeMsgIds.add(message.msgId)
@@ -130,11 +131,12 @@ export async function startSdkGateway(options: GatewayOptions, deps: SdkGatewayD
     getGatewayUrl: deps.getGatewayUrl,
     onReady: () => {
       noteGatewayOnline(appId)
+      log.info(`[${appId}] 网关已就绪（READY）`)
       options.onReady?.()
     },
     onResumed: () => {
       noteGatewayOnline(appId)
-      log.info("会话已恢复（RESUMED，断线期间事件已回补）")
+      log.info(`[${appId}] 会话已恢复（RESUMED，断线期间事件已回补）`)
     },
     onResuming: () => noteGatewayStatus(appId, "reconnecting", snapshot.reconnectAttempt),
     onIdentifying: () => noteGatewayStatus(appId, snapshot.readyCount > 0 ? "reconnecting" : "connecting", snapshot.reconnectAttempt),
