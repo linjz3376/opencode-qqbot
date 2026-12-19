@@ -2,9 +2,9 @@
 // @output: QQTransport, createHandwrittenTransport, getTransport, setTransport
 // @pos:    qq - 传输层接缝：业务只依赖本接口，不直接引用协议层实现
 //
-// 换官方 SDK（@tencent-connect/qqbot-nodejs）分三步：①抽接口（本文件，不改行为）；②SDK 实现，放在
-// 开关后、默认关；③ 本机真机全链路验收后切默认。接口按业务现有调用面定义，成员类型直接取自手写
-// 实现的函数类型，避免签名漂移；第二步的实现必须满足同一组签名。
+// 换官方 SDK（@tencent-connect/qqbot-nodejs）分三步：①抽接口（本文件，不改行为）；②SDK 实现，先放在开关后；
+// ③ 真机全链路验收通过后切为缺省（QQ_TRANSPORT=handwritten 回退到本文件装配的手写实现）。接口按业务现有调用面定义，
+// 成员类型直接取自手写实现的函数类型，避免签名漂移；第二步的实现必须满足同一组签名。
 import * as api from "./api.js"
 import { startGateway } from "./gateway.js"
 
@@ -25,7 +25,7 @@ export interface QQTransport {
   startGateway: typeof startGateway
 }
 
-/** 手写协议层实现（当前唯一实现）。 */
+/** 手写协议层实现（QQ_TRANSPORT=handwritten 时的回退实现；getTransport() 未显式设置时也是它）。 */
 export function createHandwrittenTransport(): QQTransport {
   return {
     registerAppEnv: api.registerAppEnv,

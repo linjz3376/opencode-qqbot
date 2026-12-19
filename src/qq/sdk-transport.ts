@@ -1,15 +1,16 @@
 // @input:  @tencent-connect/qqbot-nodejs/protocol（ApiClient、TokenManager、ApiError）、./api（请求体构造器、
 //          本地序号、底座登记、手写网关）、./transport（QQTransport）、../core/fence（围栏咽喉）
 // @output: sdkTransportEnabled, sdkGatewayEnabled, createSdkTransport
-// @pos:    qq - 传输层第二实现：REST 请求经官方 SDK 的 HTTP 客户端与 Token 管理；QQ_TRANSPORT=sdk-full 时网关也经官方 SDK
+// @pos:    qq - 传输层缺省实现：REST 请求经官方 SDK 的 HTTP 客户端与 Token 管理，网关也经官方 SDK
 //
-// SDK 换底第二步。请求体与路径复用手写层的构造器，两条路发出的字节一致；开关 QQ_TRANSPORT：sdk = 只换 REST，
-// sdk-full = REST 与网关都换，未设为手写实现，默认关。
+// SDK 换底第二步落地、第三步真机验收通过后切为缺省。请求体与路径复用手写层的构造器，两条路发出的字节一致。
+// 开关 QQ_TRANSPORT：未设或 sdk-full = REST 与网关都经官方 SDK（缺省）；sdk = 只换 REST；其余取值（handwritten、off，
+// 包括写错的值）一律手写实现，留作回退开关。
 // 读 SDK 1.1.0 源码确认的三处 REST 差异，在本层补齐：
 //   ① SDK 对 2xx 空响应体按「响应格式异常」抛错，而撤回接口成功时无响应体 → 按成功处理；
 //   ② SDK 的消息发送没有 429 退避重试 → 本层补，最多再试 2 次、指数退避封顶 30 秒（SDK 的错误对象不带 Retry-After）；
 //   ③ SDK 的请求没有围栏咽喉 → 本层每个请求前查围栏，被围栏的僵死实例不得外发。
-// 网关在 sdk-full 下交给 ./sdk-gateway.ts；缺省仍是手写实现。手写层的 token 后台刷新始终运行，供网关侧的互动响应用。
+// 网关在 sdk-full 下交给 ./sdk-gateway.ts；sdk 下仍是手写实现。手写层的 token 后台刷新始终运行，供 sdk 下的网关侧互动响应用。
 import { ApiClient, ApiError, TokenManager } from "@tencent-connect/qqbot-nodejs/protocol"
 import * as handwritten from "./api.js"
 import type { MessageResponse, SentMessageListener } from "./api.js"
@@ -25,18 +26,18 @@ const API_BASE_SANDBOX = "https://sandbox.api.sgroup.qq.com"
 const RETRY_MAX = 2
 const RETRY_CAP_MS = 30_000
 
-/** 传输层取值：sdk = 只换 REST；sdk-full = REST 与网关都换；其余为手写实现。 */
+/** 传输层取值：未设或 sdk-full = REST 与网关都经官方 SDK（缺省）；sdk = 只换 REST；其余取值一律手写实现。 */
 function transportChoice(env: NodeJS.ProcessEnv = process.env): "sdk" | "sdk-full" | "handwritten" {
   const raw = (env.QQ_TRANSPORT ?? "").trim().toLowerCase()
-  return raw === "sdk" ? "sdk" : raw === "sdk-full" ? "sdk-full" : "handwritten"
+  return raw === "" || raw === "sdk-full" ? "sdk-full" : raw === "sdk" ? "sdk" : "handwritten"
 }
 
-/** 开关：QQ_TRANSPORT 为 sdk 或 sdk-full 时启用本实现。 */
+/** 开关：QQ_TRANSPORT 未设或为 sdk、sdk-full 时启用本实现（未设即启用）。 */
 export function sdkTransportEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return transportChoice(env) !== "handwritten"
 }
 
-/** 开关：QQ_TRANSPORT=sdk-full 时网关也走 SDK 实现（见 ./sdk-gateway.ts）。 */
+/** 开关：网关也走 SDK 实现（未设即走；见 ./sdk-gateway.ts）。 */
 export function sdkGatewayEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return transportChoice(env) === "sdk-full"
 }
@@ -62,7 +63,7 @@ export interface SdkTransportOptions {
   retryBaseDelayMs?: number
   /** 测试注入：围栏检查（默认真实围栏） */
   fenced?: () => Promise<boolean>
-  /** 网关实现：handwritten（缺省）或 sdk（QQ_TRANSPORT=sdk-full） */
+  /** 网关实现：sdk（缺省，与产品的缺省取值一致）或 handwritten（QQ_TRANSPORT=sdk 时） */
   gateway?: "handwritten" | "sdk"
 }
 
@@ -223,6 +224,6 @@ export function createSdkTransport(opts: SdkTransportOptions = {}): QQTransport 
         listeners.delete(listener)
       }
     },
-    startGateway: opts.gateway === "sdk" ? sdkStartGateway : startGateway,
+    startGateway: opts.gateway === "handwritten" ? startGateway : sdkStartGateway,
   }
 }

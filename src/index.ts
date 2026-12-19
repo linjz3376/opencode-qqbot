@@ -235,10 +235,14 @@ async function main(): Promise<void> {
   }
 
   // ── 角色装配：每角色一套 token 刷新 / 会话映射 / bridge / 网关 ──
-  // 传输层开关（SDK 换底第二步）：QQ_TRANSPORT=sdk 时 REST 请求改经官方 SDK，sdk-full 时网关也改经官方 SDK；未设为手写实现
+  // 传输层选择（SDK 换底第三步后官方 SDK 为缺省）：QQ_TRANSPORT 未设或 sdk-full 时 REST 与网关都经官方 SDK；
+  // sdk 时只换 REST；其余取值（handwritten、off）两者都用手写实现
+  const transportSetting = (process.env.QQ_TRANSPORT ?? "").trim()
   if (sdkTransportEnabled()) {
     setTransport(createSdkTransport({ gateway: sdkGatewayEnabled() ? "sdk" : "handwritten" }))
-    console.log(`[index] 传输层：REST 经官方 SDK（QQ_TRANSPORT=${(process.env.QQ_TRANSPORT ?? "").trim()}），网关${sdkGatewayEnabled() ? "也经官方 SDK" : "仍为手写实现"}`)
+    console.log(`[index] 传输层：REST 经官方 SDK（QQ_TRANSPORT=${transportSetting || "未设，缺省"}），网关${sdkGatewayEnabled() ? "也经官方 SDK" : "仍为手写实现"}`)
+  } else {
+    console.log(`[index] 传输层：手写实现（QQ_TRANSPORT=${transportSetting}）`)
   }
   const roleBridges: Bridge[] = []
   const roleGateways: Array<{ stop: () => void }> = []
