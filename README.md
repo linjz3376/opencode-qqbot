@@ -193,7 +193,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | Variable | Default | Meaning |
 |---|---|---|
 | `QQ_ACTIVE_DAILY_LIMIT` | 100 | Proactive message daily quota (official QQ limit is 1000/day/relation; headroom kept) |
-| `QQ_PASSIVE_RIDE_WINDOW_MS` | 300000 | How long to "ride" a passive reply window before falling back to proactive |
+| `QQ_PASSIVE_RIDE_WINDOW_MS` | c2c 1800000 / group 300000 | How long to "ride" a passive reply window before falling back to proactive; when set it applies to both scopes (0 disables). Defaults follow official dsh-qqbot (c2c 30 min, group 5 min); a real-device check showed a c2c message 187 minutes old still accepting passive replies |
 | `QQ_STREAM_STAGGER_MS` | 300 | Stagger between split-reply chunks (0 = send all at once) |
 | `QQ_SESSION_IDLE_HOURS` | 6 | Idle session eviction threshold |
 | `QQ_INTERACTION_WATCH_SECONDS` | 12 | Always-on interaction watcher poll interval (0 = off) |

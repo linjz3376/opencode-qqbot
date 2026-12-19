@@ -266,6 +266,25 @@ export function releaseDeliveryAttempt(userId: string, text: string, at: number)
   })
 }
 
+// 骑被动窗口的缺省时长（2026-12-20 真机实证后定）：单聊 30 分钟、群聊 5 分钟。
+// 依据：官方 dsh-qqbot 的 msgid-cache 以「群 5 分钟 / 私聊 30 分钟」为平台被动窗口；本机实测平台对
+// 187 分钟前的单聊 msg_id 仍受理被动回复（更老的边界、过期后按主动还是被动计、群聊窗口均未测），
+// 30 分钟稳在受理范围内。QQ_PASSIVE_RIDE_WINDOW_MS 设了合法值时两种会话都用它（0=关闭骑行）。
+export const RIDE_WINDOW_DEFAULT_MS: Readonly<Record<"c2c" | "group", number>> = {
+  c2c: 30 * 60_000,
+  group: 5 * 60_000,
+}
+
+/** 某次投递可用的骑窗口时长：环境变量是合法非负数则优先，否则按会话类型取缺省。 */
+export function resolveRideWindowMs(
+  ctx: Pick<MessageContext, "type">,
+  override: string | undefined = process.env.QQ_PASSIVE_RIDE_WINDOW_MS,
+): number {
+  const n = override?.trim() ? Number(override) : NaN
+  if (Number.isFinite(n) && n >= 0) return Math.floor(n)
+  return RIDE_WINDOW_DEFAULT_MS[ctx.type === "group" ? "group" : "c2c"]
+}
+
 // B-msgid 纯函数（导出供测试，2026-10-29）：挑选可"骑"的被动 msg_id——
 // 同一聊天类型、时间戳在窗口内才有效；任何不对齐都返回 undefined（回落真主动）。
 export function selectRideMsgId(
@@ -326,12 +345,7 @@ export function createDelivery(
 
   // B-msgid（2026-10-29，被动目标缓存思路参考 dsh-qqbot 的 msgid-cache）：
   // 主动降级前尝试让发送"骑"该用户最近的被动 msg_id——平台窗口内接受则按被动计（不耗主动配额）。
-  // 窗口口径保守取 5 分钟（社区亦有 60 分钟说法；骑失败无副作用自动回落真主动，
-  // 故从保守值起步，可用 QQ_PASSIVE_RIDE_WINDOW_MS 调整）。
-  const RIDE_WINDOW_MS = (() => {
-    const n = Number(process.env.QQ_PASSIVE_RIDE_WINDOW_MS ?? "300000")
-    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 300_000
-  })()
+  // 窗口时长按会话类型取缺省、可用 QQ_PASSIVE_RIDE_WINDOW_MS 覆盖（见 resolveRideWindowMs）。
 
   // J-轻（2026-10-30，用户拍板固化）：伪流式错峰——多片回复片间间隔（默认 300ms），
   // 配合 B3 typing 指示，长答案逐段到达体感近打字机；0=关闭恢复一次性全发。
@@ -493,7 +507,7 @@ export function createDelivery(
       } catch (error) {
         if (error instanceof PartialReplyError) throw error
         console.warn(
-          "[bridge] 被动回复失败（可能超 5 分钟窗口），降级主动消息:",
+          "[bridge] 被动回复失败（被动窗口可能已过，或该消息的回复次数已超限），降级主动消息:",
           error instanceof Error ? error.message : error,
         )
       }
@@ -502,7 +516,7 @@ export function createDelivery(
     // B-msgid（参考 dsh-qqbot msgid-cache 的被动目标缓存思路，2026-10-29）：主动降级前尝试"骑"该用户最近
     // 的被动 msg_id——平台窗口内接受则按被动计（不耗主动配额、记 B1 账本）；
     // 骑失败无副作用，回落下方真主动流程。
-    const rideMsgId = selectRideMsgId(lastCtx.get(ctx.userId), ctx, Date.now(), RIDE_WINDOW_MS)
+    const rideMsgId = selectRideMsgId(lastCtx.get(ctx.userId), ctx, Date.now(), resolveRideWindowMs(ctx))
     if (rideMsgId) {
       try {
         const rideReceipts = await sendActive(ctx, text, rideMsgId)
