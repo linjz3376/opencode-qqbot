@@ -1,4 +1,4 @@
-// @input:  ../qq/api (getAccessToken, sendC2CMessage, sendGroupMessage, InlineKeyboard),
+// @input:  ../qq/transport (getAccessToken, sendC2CMessage, sendGroupMessage) + ../qq/api (InlineKeyboard 类型),
 //          ../qq/types (MessageContext, InteractionEvent),
 //          ./permission (formatPermissionPrompt, PendingPermission)
 // @output: encodeButtonData, decodeButtonData, buildApprovalKeyboard, sendApprovalCard,
@@ -19,7 +19,8 @@
 // 互动 ACK 必须 3 秒内先 ack 再业务（平台同 id 只受理一次，失败 ACK 可安全重试一次）。
 // 多角色：卡片发送用本角色 token/底座（getAccessToken 按 appId 分槽自动路由），
 // 不得跨角色代发。实测锚点：2026-11-17 20:17 测试角色审批卡全生命周期 ✅。
-import { getAccessToken, sendC2CMessage, sendGroupMessage, type InlineKeyboard, type KeyboardButton } from "../qq/api.js"
+import type { InlineKeyboard, KeyboardButton } from "../qq/api.js"
+import { getTransport } from "../qq/transport.js"
 import type { InteractionEvent, MessageContext } from "../qq/types.js"
 import type { PermissionDecision, PermissionRequest } from "../opencode/client.js"
 import { formatPermissionPrompt, type PendingPermission, type PermOrigin } from "./permission.js"
@@ -110,7 +111,7 @@ export async function sendApprovalCard(
   isCancelled?: () => boolean,
 ): Promise<boolean> {
   try {
-    const token = await getAccessToken(deps.appId, deps.clientSecret)
+    const token = await getTransport().getAccessToken(deps.appId, deps.clientSecret)
     // 死卡竞态防线：token 获取可能耗时，期间桌面端/引擎已处理——QQ API 前必须再查。
     if (isCancelled?.()) {
       console.log(`[card-approval] 发卡取消：请求已解决 user=${ctx.userId.slice(0, 8)}… request=${request.id}`)
@@ -124,9 +125,9 @@ export async function sendApprovalCard(
       return false
     }
     if (ctx.type === "group" && ctx.groupId) {
-      await sendGroupMessage(token, ctx.groupId, text, ctx.msgId, undefined, true, keyboard)
+      await getTransport().sendGroupMessage(token, ctx.groupId, text, ctx.msgId, undefined, true, keyboard)
     } else {
-      await sendC2CMessage(token, ctx.userId, text, ctx.msgId, undefined, true, keyboard)
+      await getTransport().sendC2CMessage(token, ctx.userId, text, ctx.msgId, undefined, true, keyboard)
     }
     console.log(`[card-approval] 审批卡片已发送 user=${ctx.userId.slice(0, 8)}… request=${request.id}`)
     return true

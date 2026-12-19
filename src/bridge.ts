@@ -8,7 +8,7 @@ import { join } from "path"
 import { homedir } from "os"
 import type { Config } from "./config.js"
 import type { MessageContext } from "./qq/types.js"
-import { addSentMessageListener, getAccessToken, sendC2CInputNotify, sendC2CMessage, sendGroupMessage } from "./qq/api.js"
+import { getTransport } from "./qq/transport.js"
 import { prepareQQAttachments, augmentPromptWithAttachments, purgeOldQQImages, purgeOldQQFiles } from "./qq/media.js"
 import { normalizeForCommandGate } from "./qq/gateway.js"
 import type { OpencodeClient, SessionMessage, PermissionRequest } from "./opencode/client.js"
@@ -792,7 +792,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       await safeDeliver(ctx, notice).catch(() => {})
       try {
         const prepared = ctx.preparedAttachments ?? await prepareQQAttachments(ctx.attachments, () =>
-          getAccessToken(config.qq.appId, config.qq.clientSecret),
+          getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret),
         )
         const { text: promptBody, files } = augmentPromptWithAttachments(ctx.content, prepared)
         const promptText =
@@ -1191,12 +1191,12 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     // 第四参 text：多题逐题发卡时是该题文案；缺省按单字段表单渲染
     sendFormCard: async (ctx, form, keyboard, text) => {
       try {
-        const token = await getAccessToken(config.qq.appId, config.qq.clientSecret)
+        const token = await getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret)
         const body = text ?? renderFormPrompt(form)
         if (ctx.type === "group" && ctx.groupId) {
-          await sendGroupMessage(token, ctx.groupId, body, ctx.msgId || undefined, undefined, true, keyboard)
+          await getTransport().sendGroupMessage(token, ctx.groupId, body, ctx.msgId || undefined, undefined, true, keyboard)
         } else {
-          await sendC2CMessage(token, ctx.userId, body, ctx.msgId || undefined, undefined, true, keyboard)
+          await getTransport().sendC2CMessage(token, ctx.userId, body, ctx.msgId || undefined, undefined, true, keyboard)
         }
         return true
       } catch (error) {
@@ -1635,13 +1635,13 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   startSendRequestConsumer({
     appId: config.qq.appId,
     ctxForUser,
-    getToken: () => getAccessToken(config.qq.appId, config.qq.clientSecret),
+    getToken: () => getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret),
     log: (line) => console.log(line),
   })
 
   // 已发消息索引 + qq.recall_message 的消费端：所有出站消息的回执进索引（撤回的所有权判定、
   // 识别「用户引用的是机器人自己的消息」）；撤回只作用于索引内、发给该用户自己的消息。
-  addSentMessageListener((info) => {
+  getTransport().addSentMessageListener((info) => {
     if (typeof info.response?.id !== "string" || !info.response.id) return
     const target =
       info.type === "group"
@@ -1656,7 +1656,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   startRecallRequestConsumer({
     appId: config.qq.appId,
     ctxForUser,
-    getToken: () => getAccessToken(config.qq.appId, config.qq.clientSecret),
+    getToken: () => getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret),
     log: (line) => console.log(line),
   })
 
@@ -2128,7 +2128,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     config,
     client,
     sessions,
-    getAccessToken: () => getAccessToken(config.qq.appId, config.qq.clientSecret),
+    getAccessToken: () => getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret),
     pendingSelections,
     watch: watchApi,
     mirror: mirrorApi,
@@ -2359,7 +2359,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         // 自检补强：入队即下载附件——QQ 签名 URL 短时效，drain 时下载必过期
         if (ctx.attachments?.length && !ctx.preparedAttachments) {
           ctx.preparedAttachments = await prepareQQAttachments(ctx.attachments, () =>
-            getAccessToken(config.qq.appId, config.qq.clientSecret),
+            getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret),
           )
         }
         const queued = msgQueue.push(lane, ctx.userId, anchorSid ?? undefined, ctx)
@@ -2400,8 +2400,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       // "对方正在输入"体感（官方 input_notify，仅 C2C；失败静默不阻塞主流程）
       // R 项：重派回合无真实 msgId（空串），跳过 typing 防无效请求
       if (ctx.type === "c2c" && ctx.msgId) {
-        void getAccessToken(config.qq.appId, config.qq.clientSecret)
-          .then((token) => sendC2CInputNotify(token, ctx.userId, ctx.msgId, 60))
+        void getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret)
+          .then((token) => getTransport().sendC2CInputNotify(token, ctx.userId, ctx.msgId, 60))
           .catch(() => {})
       }
 
@@ -2452,7 +2452,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         // 下载失败/类型不支持转成可见文字备注，绝不静默丢
         // Q1 自检补强：排队消息在入队时已预下载（防签名 URL 过期），直接复用
         const prepared = ctx.preparedAttachments ?? await prepareQQAttachments(ctx.attachments, () =>
-          getAccessToken(config.qq.appId, config.qq.clientSecret),
+          getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret),
         )
         const { text: promptBody, files } = augmentPromptWithAttachments(content, prepared)
         // 缺口 1：引用上文注入——让 AI 明确知道用户引用了哪条消息
@@ -2537,7 +2537,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           for (const p of extracted.paths) {
             try {
               const done = await sendLocalFile(ctx, p, {
-                getToken: () => getAccessToken(config.qq.appId, config.qq.clientSecret),
+                getToken: () => getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret),
               })
               await safeDeliver(ctx, `📎 ${done}`)
             } catch (error) {

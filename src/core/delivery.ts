@@ -8,14 +8,8 @@ import { join } from "path"
 import { createHash } from "node:crypto"
 import type { Config } from "../config.js"
 import type { MessageContext } from "../qq/types.js"
-import {
-  getAccessToken,
-  sendC2CMessage,
-  sendGroupMessage,
-  getNextMsgSeq,
-  type MessageResponse,
-  type SentMessageReceipt,
-} from "../qq/api.js"
+import type { MessageResponse, SentMessageReceipt } from "../qq/api.js"
+import { getTransport } from "../qq/transport.js"
 import { PartialReplyError, replyToQQ } from "../qq/sender.js"
 import { matchFence, normalizeOutboundMarkdown } from "./markdown.js"
 import { ReplyLimiter } from "./reply-limiter.js"
@@ -580,8 +574,8 @@ export function createDelivery(
         await new Promise((r) => setTimeout(r, waitMs))
       }
     }
-    const token = await getAccessToken(config.qq.appId, config.qq.clientSecret)
-    const seq = getNextMsgSeq(passiveMsgId ?? "")
+    const token = await getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret)
+    const seq = getTransport().getNextMsgSeq(passiveMsgId ?? "")
     const isGroup = ctx.type === "group" && ctx.groupId
     // 主动 markdown 同样走围栏归一（与被动回复同口径，防未闭合/空围栏对渲染成空卡片）
     const mdText = normalizeOutboundMarkdown(text)
@@ -596,19 +590,19 @@ export function createDelivery(
     }
     try {
       if (isGroup) {
-        const r = await sendGroupMessage(token, ctx.groupId!, mdText, passiveMsgId, seq, true)
+        const r = await getTransport().sendGroupMessage(token, ctx.groupId!, mdText, passiveMsgId, seq, true)
         return record(r)
       }
-      const r = await sendC2CMessage(token, ctx.userId, mdText, passiveMsgId, seq, true)
+      const r = await getTransport().sendC2CMessage(token, ctx.userId, mdText, passiveMsgId, seq, true)
       return record(r)
     } catch (error) {
       console.error("[bridge] 主动 markdown 发送失败，回退纯文本:", error)
     }
     if (isGroup) {
-      const r = await sendGroupMessage(token, ctx.groupId!, text, passiveMsgId, seq, false)
+      const r = await getTransport().sendGroupMessage(token, ctx.groupId!, text, passiveMsgId, seq, false)
       return record(r)
     }
-    const r = await sendC2CMessage(token, ctx.userId, text, passiveMsgId, seq, false)
+    const r = await getTransport().sendC2CMessage(token, ctx.userId, text, passiveMsgId, seq, false)
     return record(r)
   }
 
@@ -618,7 +612,7 @@ export function createDelivery(
     onSent?: OnSentMessage,
     content?: DeliveryContentOptions,
   ): Promise<void> {
-    const accessToken = await getAccessToken(config.qq.appId, config.qq.clientSecret)
+    const accessToken = await getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret)
     const scope = scopeKeyOf(ctx)
     // J-轻：伪流式错峰（多片时隔 300ms 逐段到达）。每片成功立即登记，后续片失败
     // 也不丢已发片的引用缓存/摘要锚点；严禁等整批成功后才补记。

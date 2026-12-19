@@ -1,4 +1,4 @@
-// @input:  ../qq/api (uploadQQMedia/sendQQMediaMessage/MediaFileType), ../qq/types, node:fs/path
+// @input:  ../qq/transport (uploadQQMedia/sendQQMediaMessage) + ../qq/api (MediaFileType), ../qq/types, node:fs/path
 // @output: isAllowedSendPath, fileTypeForPath, extractSendFileMarkers, sendLocalFile, MAX_SEND_BYTES
 // @pos:    core - 本地文件/图片发送到 QQ（生态观察缺口 4：bot→QQ 发图，用户拍板双通道）
 //
@@ -9,7 +9,8 @@ import { readFileSync, statSync } from "node:fs"
 import { resolve, extname, basename, sep, join } from "node:path"
 import { homedir } from "node:os"
 import { imageDir } from "../qq/media.js"
-import { uploadQQMedia, sendQQMediaMessage, MediaFileType } from "../qq/api.js"
+import { MediaFileType } from "../qq/api.js"
+import { getTransport } from "../qq/transport.js"
 import { storageRoot } from "./storage.js"
 import type { MessageContext } from "../qq/types.js"
 
@@ -144,11 +145,11 @@ export async function sendLocalFile(
   const token = await deps.getToken()
   const fileType = fileTypeForPath(trimmed)
   const name = basename(trimmed)
-  const uploaded = await uploadQQMedia(token, ctx, {
+  const uploaded = await getTransport().uploadQQMedia(token, ctx, {
     fileType,
     fileData: readFileSync(trimmed).toString("base64"),
     fileName: fileType === MediaFileType.FILE ? name : undefined,
   })
-  await sendQQMediaMessage(token, ctx, uploaded.file_info, name)
+  await getTransport().sendQQMediaMessage(token, ctx, uploaded.file_info, name)
   return `已发送：${name}`
 }

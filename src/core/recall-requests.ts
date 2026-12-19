@@ -1,5 +1,5 @@
 // @input:  fs/path/crypto + ./storage（storageRoot）+ ./send-requests（findQQBinding、awaitSendResult）
-//          + ./sent-index + ../qq/api（recallC2CMessage）
+//          + ./sent-index + ../qq/transport（recallC2CMessage）
 // @output: RecallRequest, RecallResult, RECALL_LAST_MAX, recallRequestsDirFor, writeRecallRequest, planRecall,
 //          startRecallRequestConsumer, executeQQRecall
 // @pos:    core - AI→QQ 撤回请求的文件队列协议（qq.recall_message 工具化）
@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto"
 import { storageRoot } from "./storage.js"
 import { awaitSendResult, findQQBinding } from "./send-requests.js"
 import { getSentIndex, RECALL_WINDOW_MS, sentTargetOf, type SentIndex, type SentTarget } from "./sent-index.js"
-import { recallC2CMessage } from "../qq/api.js"
+import { getTransport } from "../qq/transport.js"
 import type { MessageContext } from "../qq/types.js"
 
 export const RECALL_LAST_MAX = 5
@@ -73,7 +73,7 @@ export function planRecall(
 /** 真实撤回：工具按会话绑定的 QQ 用户投递，只支持单聊；群聊目标如实拒绝。 */
 async function carryOutRecall(ctx: MessageContext, messageId: string, getToken: () => Promise<string>): Promise<void> {
   if (ctx.type !== "c2c") throw new Error("只支持撤回单聊里发给你的消息")
-  await recallC2CMessage(await getToken(), ctx.userId, messageId)
+  await getTransport().recallC2CMessage(await getToken(), ctx.userId, messageId)
 }
 
 export interface RecallRequestConsumerOptions {

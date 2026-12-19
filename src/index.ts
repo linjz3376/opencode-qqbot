@@ -13,11 +13,9 @@ import { createClient, healthCheck, type OpencodeClient } from "./opencode/clien
 import { discoverOpencode, persistDiscovery, readLastDiscovered, resolveInitialBaseUrl } from "./core/discovery.js"
 import { formatStartupError, startupDiagnosticBundle } from "./core/start-error.js"
 import { startLinkWatch } from "./core/linkwatch.js"
-import { getAccessToken, sendC2CMessage, getNextMsgSeq, registerAppEnv } from "./qq/api.js"
+import { getTransport } from "./qq/transport.js"
 import { SessionManager } from "./opencode/sessions.js"
-import { startGateway } from "./qq/gateway.js"
 import { createReplayGuard, type ReplayGuard } from "./core/replay-guard.js"
-import { startBackgroundTokenRefresh, stopBackgroundTokenRefresh } from "./qq/api.js"
 import { createBridge, type Bridge } from "./bridge.js"
 import { waitInstanceLock, acquireInstanceLock, INSTANCE_LOCK_DISABLED_ENV, type InstanceLock } from "./core/instance-lock.js"
 import { readPackageVersion, writeRuntimeVersion } from "./core/version-upgrade.js"
@@ -222,13 +220,13 @@ async function main(): Promise<void> {
   const alarm = async (text: string): Promise<void> => {
     const uid = alarmRole.allowedUsers[0]
     if (!uid) return
-    const token = await getAccessToken(alarmRole.appId, alarmRole.clientSecret)
-    const seq = getNextMsgSeq("")
+    const token = await getTransport().getAccessToken(alarmRole.appId, alarmRole.clientSecret)
+    const seq = getTransport().getNextMsgSeq("")
     try {
-      await sendC2CMessage(token, uid, text, undefined, seq, true)
+      await getTransport().sendC2CMessage(token, uid, text, undefined, seq, true)
     } catch (error) {
       console.warn("[index] 告警 markdown 发送失败，回退纯文本:", error instanceof Error ? error.message : error)
-      await sendC2CMessage(token, uid, text, undefined, seq, false)
+      await getTransport().sendC2CMessage(token, uid, text, undefined, seq, false)
     }
   }
 
@@ -239,8 +237,8 @@ async function main(): Promise<void> {
   for (const role of roles) {
     // §2.3 失效模式：单角色启动失败不拖垮其余角色（降级=该角色不在线，日志明示）
     try {
-    registerAppEnv(role.appId, role.sandbox)
-    startBackgroundTokenRefresh(role.appId, role.clientSecret)
+    getTransport().registerAppEnv(role.appId, role.sandbox)
+    getTransport().startBackgroundTokenRefresh(role.appId, role.clientSecret)
     const roleConfig = roleConfigOf(role)
     // 多角色：会话映射按角色分文件；legacy 模式缺省路径零变化
     const sessions = new SessionManager(
@@ -252,7 +250,7 @@ async function main(): Promise<void> {
     // 入站重放闸（DEF-20261110-2）：平台重放的同 id 消息在窗口内只处理一次，处理失败才允许再来
     const replayGuard = createReplayGuard({ filePath: multiRole ? storageFile("replay-guard.json", role.appId) : undefined })
     roleReplayGuards.push(replayGuard)
-    const gateway = await startGateway({
+    const gateway = await getTransport().startGateway({
       appId: role.appId,
       clientSecret: role.clientSecret,
       stateFile: multiRole ? storageFile("gateway-state.json", role.appId) : undefined,
@@ -301,7 +299,7 @@ async function main(): Promise<void> {
     linkWatch.stop()
     for (const g of roleGateways) g.stop()
   for (const r of roleReplayGuards) r.close()
-    stopBackgroundTokenRefresh()
+    getTransport().stopBackgroundTokenRefresh()
     setTimeout(() => process.exit(0), 0)
   }
 
@@ -313,6 +311,6 @@ main().catch((error) => {
   // DEF-20261120-01a：非 Error 抛出必须可读（{} 事故），诊断包定位拉起通道环境 delta
   console.error("[index] 启动失败:", formatStartupError(error))
   console.error("[index] 启动失败诊断包:", startupDiagnosticBundle())
-  stopBackgroundTokenRefresh()
+  getTransport().stopBackgroundTokenRefresh()
   process.exit(1) // 锁文件随之成僵尸，30s 后待命实例自动接管
 })
