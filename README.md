@@ -32,7 +32,7 @@ Built for production, not just message bridging: a self-healing watchdog, an aud
 | Duplicate-proof delivery | Two-layer dedup: cross-process atomic msgId claim + same-content in-flight fingerprint; long identical replies deduped outbound for 24h; "received" ack bubble off by default (`QQ_ACK_RECEIPT=1` to enable) |
 | Restart recovery | Gateway session/seq persisted — restart prefers RESUME (server only backfills the disconnect window, no backlog replay); the in-flight ledger reconciles on startup: answered→re-delivered, running→re-attached, queued→notified (never mis-dispatched) |
 | Rendering fidelity | Ordered lists auto-convert `1.` → `1、` (QQ's renderer renumbers `N.` across paragraphs; `N、` is faithful), code blocks untouched, idempotent |
-| Self-healing | Startup race backoff, port-drift auto-discovery with hot base-swap, patrol alerts (QQ proactive messages), a production watchdog (OTP-style restart intensity, dual-signal liveness, 10s post-spawn re-spawn), single-instance lock with heartbeat + 60s self-check |
+| Self-healing | Startup race backoff, port-drift auto-discovery with hot base-swap, patrol alerts (QQ proactive messages), a production watchdog (OTP-style restart intensity, dual-signal liveness, 10s post-spawn re-spawn), zombie fencing (a frozen process that still survives TERM/KILL on the second patrol round is fenced: its locks are released, a replacement starts, and it exits by itself once it unfreezes), single-instance lock with heartbeat + 60s self-check |
 | Auditability | Every watchdog kill decision lands in a dedicated JSONL audit log (`~/.openqq/kills.log`): the rationale (health snapshot), the action (pid + TERM/KILL escalation), and the consequence (new pid + restart counter) |
 | Security | fail-closed allowlist admission (non-listed users always rejected), download-domain allowlist, secret masking in logs, push content redaction, dangerous-command approval driven by OpenCode's permission rules (four-button cards) |
 
@@ -93,7 +93,7 @@ QQ_SANDBOX=false
 
 ### Start
 
-- **Plugin flavor**: nothing to start manually — once the plugin is installed and credentials are set, the plugin's patrol launches the bot; it also recovers when the OpenCode service restarts.
+- **Plugin flavor**: nothing to start manually — once the plugin is installed and credentials are set, the plugin's patrol launches the bot; it also recovers when the OpenCode service restarts. The patrol only exists while OpenCode keeps the project's location services loaded (idle locations are evicted after about an hour): a healthy bot keeps re-booting the location through its own engine calls, a hung or dead bot cannot — on always-on machines also register the independent watchdog task (`openqq service install`).
 - **Standalone flavor**: run `openqq` in the foreground; for daemon mode pick your OS (Windows: Task Scheduler via `openqq service install`; Linux: `systemd --user`; macOS: launchd or `nohup`).
 
 ### Stop and uninstall (to avoid confusion)
@@ -103,6 +103,8 @@ QQ_SANDBOX=false
 - **Full shutdown**: `openqq service uninstall --stop-bot` (remove autostart, then stop the bot through the same supervised path).
 - **Plugin removal boundary**: `opencode plugin remove @linjz/opencode-qqbot` removes only the in-host bootstrap and patrol; it **does not stop an already independent bot process**. Run `openqq service uninstall --stop-bot` for a complete shutdown.
 - **Orphan retirement**: a supervisor-spawned bot retires itself when every guardian (plugin patrol / scheduled task) has been gone beyond `QQ_ORPHAN_GRACE_MS` (default 30 min, 0 disables) without a lease renewal — no more silent wild processes; a manually run foreground `openqq` is not armed. The plugin side also self-retires: if its cache directory is removed or drifts, the patrol stops and never spawns again.
+- **Patrol coverage**: the plugin patrol is bound to OpenCode's location lifecycle (evicted after about an hour idle, back when the location boots again), so a hung or dead bot — which cannot re-boot the location — has no supervisor until something else does. `/status` shows the current supervisor line (`巡检：…在值` or `无人值守`), and the unified log records `[plugin] 巡检就绪` / `[plugin] 巡检卸任` so a silent period is explainable. The scheduled watchdog task is independent of that lifecycle and takes priority over the plugin patrol through the supervisor lease; on plugin load an already-registered task whose target went missing or stale is re-registered automatically (repair only — the plugin never installs the task for you).
+- **Zombie fencing**: a bot process whose event loop is frozen and that survives TERM→KILL is first recorded and reported; if the same pid survives the next patrol round as well, the watchdog fences it — writes `~/.openqq/fence.json`, releases every instance lock held by that pid and starts a replacement. The fenced process is only allowed to exist, not to act: once it unfreezes, a 5-second fence check plus the outbound choke points (QQ REST requests, gateway connect) make it exit before it can talk to anyone, and a pid that merely got reused later is never affected. `openqq stop` fences on the first failed round and leaves the hold in place.
 - **Do not patch the plugin cache**: copies under `~/.cache/opencode/npm/...` are replaced by a new timestamped directory on `plugin update`, silently dropping local patches; unpinned `@latest` also auto-updates every 24h — pin an exact version or expect to re-apply (the bot warns at startup when multiple cache generations coexist).
 - **Migrate standalone back to the plugin**: `openqq service uninstall` (remove autostart) → `openqq restart` (idle; the plugin patrol takes over keep-alive) → optionally `npm uninstall -g @linjz/opencode-qqbot` (the next launch runs the plugin copy). Registering the plugin alone does NOT convert the machine — the service channel still wins the election until the autostart is removed; `openqq-setup` auto-detects this and prints the guidance after default registration.
 
@@ -283,10 +285,10 @@ openqq restart                            # wait for idle → stop → start (re
 openqq restart --force                    # skip idle wait (maintenance window)
 openqq watchdog --once                    # single patrol (autostart / systemd timer / launchd)
 openqq watchdog --loop --interval-min 10  # resident loop
-openqq service install|uninstall|status   # autostart registration: win32=schtasks / linux=systemd user / darwin=launchd
+openqq service install [--interval-min N]|uninstall|status   # watchdog task: win32=schtasks / linux=systemd user / darwin=launchd
 ```
 
-Liveness = lock-file pid + `process.kill(pid, 0)` + heartbeat freshness (>5min stale triggers restart, 60s grace during startup).
+Liveness = lock-file pid + `process.kill(pid, 0)` + heartbeat freshness (>5min stale triggers restart, 60s grace during startup). A process that cannot be terminated is fenced on the second patrol round (see Zombie fencing).
 `~/.openqq/` holds **runtime data only** (`.env`, ledgers, unified log `openqq.log`, `heartbeat`); the kill-decision audit line lives in `kills.log`.
 
 ## Troubleshooting
@@ -294,7 +296,9 @@ Liveness = lock-file pid + `process.kill(pid, 0)` + heartbeat freshness (>5min s
 | Symptom | Check first |
 |---|---|
 | QQ not responding | Unified log `~/.openqq/openqq.log` (bot output and watchdog audits in one file, 20MB × 4 generations, 100MB budget) |
-| Process疑似 frozen | `openqq watchdog --once` — judges and self-heals in one pass (kill residue, then relaunch) |
+| Process suspected frozen | `openqq watchdog --once` — judges and self-heals in one pass (kill residue, then relaunch); a process that cannot be killed is fenced on the second round: the replacement starts and the fenced process exits by itself once it unfreezes (`kills.log` shows `unterminated` entries) |
+| `/status` shows `巡检：⚠️ 无人值守` | No supervisor is on duty — the plugin patrol retires with the location eviction; on an always-on machine register the watchdog task (`openqq service install`) |
+| `service status` reports a broken task | The registered task points to a pruned plugin cache generation or a missing runtime — run `openqq service install` again (the plugin also repairs it on its next load) |
 | ECONNREFUSED | Desktop service port drift — restarting the bot auto-discovers the new port (`~/.openqq/last-discovered.json` trail) |
 | Desktop popup blocking a task | The background wait sends stall notices with recent actions; `/stop` aborts |
 | Log shows "instance standing by" | Single-instance lock active — another instance holds the lock (the 60s self-check converges twins on lock changes; normally nothing to do) |

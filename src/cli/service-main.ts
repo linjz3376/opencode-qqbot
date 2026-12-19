@@ -6,6 +6,7 @@
 // 本文件生成三平台的注册配置；不引入 .ps1/.vbs/.bat 作为运行时代码。
 import { execFile, spawn, spawnSync } from "child_process"
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "fs"
+import { readFile as readFileAsync } from "fs/promises"
 import { homedir, tmpdir } from "os"
 import { join } from "path"
 import { fileURLToPath } from "url"
@@ -221,14 +222,14 @@ const unescapeXml = (s: string): string =>
 
 const stripQuotes = (s: string): string => (s.length >= 2 && s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s)
 
-/** 计划任务动作（schtasks /Query /XML 的 Exec 段）。 */
+/** 注册项动作（计划任务 XML / systemd unit+timer / launchd plist 解析后的统一形态）。 */
 export interface TaskAction {
-  /** Command 段：直调形态=运行时；conhost --headless 包装形态=conhost.exe */
+  /** 命令段：直调形态=运行时；conhost --headless 包装形态=conhost.exe（systemd/launchd 恒等于运行时） */
   command: string
   /** 实际执行看门狗脚本的运行时（包装形态取 Arguments 首个引号段） */
   runtimeCmd: string
   scriptPath: string
-  /** Repetition Interval（PTnM）；解析不出为 null */
+  /** 巡检周期（分钟）；解析不出为 null */
   intervalMin: number | null
 }
 
@@ -249,6 +250,39 @@ export function parseTaskActionXml(xml: string): TaskAction | null {
     scriptPath: script,
     intervalMin: interval ? Number(interval) : null,
   }
+}
+
+/** systemd user unit + timer 文本解析：ExecStart="运行时" "脚本" --once；周期取 timer 的 OnUnitActiveSec=Nmin。 */
+export function parseSystemdAction(text: string): TaskAction | null {
+  const exec = /^ExecStart=(.+)$/m.exec(text)?.[1] ?? ""
+  const quoted = [...exec.matchAll(/"([^"]+)"/g)].map((m) => m[1]!)
+  const script = quoted.find((q) => q.endsWith("openqq-watchdog.js"))
+  if (!script) return null
+  const minutes = /OnUnitActiveSec=(\d+)min/.exec(text)?.[1]
+  return { command: quoted[0] ?? script, runtimeCmd: quoted[0] ?? script, scriptPath: script, intervalMin: minutes ? Number(minutes) : null }
+}
+
+/** launchd plist 解析：ProgramArguments 数组里脚本之前的那一项=运行时；周期取 StartInterval 秒。 */
+export function parseLaunchdAction(text: string): TaskAction | null {
+  const strings = [...text.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1]!)
+  const scriptIndex = strings.findIndex((s) => s.endsWith("openqq-watchdog.js"))
+  if (scriptIndex < 1) return null
+  const seconds = /<key>StartInterval<\/key>\s*<integer>(\d+)<\/integer>/.exec(text)?.[1]
+  const runtimeCmd = strings[scriptIndex - 1]!
+  return {
+    command: runtimeCmd,
+    runtimeCmd,
+    scriptPath: strings[scriptIndex]!,
+    intervalMin: seconds ? Number(seconds) / 60 : null,
+  }
+}
+
+/** 按平台解析已注册自启项的配置文本。 */
+export function parseAutostartAction(text: string, platform: NodeJS.Platform): TaskAction | null {
+  if (platform === "win32") return parseTaskActionXml(text)
+  if (platform === "linux") return parseSystemdAction(text)
+  if (platform === "darwin") return parseLaunchdAction(text)
+  return null
 }
 
 /** npm 插件缓存代次锚点：…/opencode-qqbot@<tag>/<时间戳>/…（@latest 自动更新即换时间戳目录） */
@@ -272,12 +306,14 @@ export function watchdogTaskHealReason(
   if (!exists(taskScript)) return "missing"
   const task = CACHE_GENERATION.exec(taskScript)
   const current = CACHE_GENERATION.exec(currentScript)
-  if (task && current && norm(task[1]!) === norm(current[1]!) && Number(task[2]) < Number(current[2])) return "stale"
+  // tag 目录比较对斜杠方向不敏感（Windows 反斜杠 / POSIX 正斜杠；解析出的注册项与当前入口可能异源）
+  const sameTag = (a: string | undefined, b: string | undefined): boolean => !!a && !!b && norm(a).replace(/\\/g, "/") === norm(b).replace(/\\/g, "/")
+  if (task && current && sameTag(task[1], current[1]) && Number(task[2]) < Number(current[2])) return "stale"
   return null
 }
 
 export interface WatchdogTaskHealDeps {
-  /** 计划任务 XML；null=未注册或不可查询 */
+  /** 已注册自启项的配置文本（win32=计划任务 XML；linux=service unit+timer；darwin=plist）；null=未注册或不可读 */
   query: () => Promise<string | null>
   /** 重注册（生产=本代次 CLI 的 service install --interval-min <原周期>）；返回输出供日志 */
   reinstall: (intervalMin: number | null) => Promise<string>
@@ -286,28 +322,30 @@ export interface WatchdogTaskHealDeps {
   platform?: NodeJS.Platform
 }
 
-/** 只修不装：任务已注册且目标失效/旧代次时，按当前入口重注册（保留原巡检周期）。返回修复原因；
+/** 只修不装：自启项已注册且目标失效/旧代次时，按当前入口重注册（保留原巡检周期）。返回修复原因；
  *  null=无需修复或不可修复。未注册绝不安装（安装须用户显式执行）。
- *  非 Windows 暂不处理（systemd/launchd 同源失效另行跟进）。 */
+ *  三平台同源：计划任务 XML、systemd unit、launchd plist 都钉缓存代次的绝对路径，插件更新换代次后
+ *  旧目录被清理即每轮静默失败。 */
 export async function healWatchdogTask(entryUrl: string, deps: WatchdogTaskHealDeps): Promise<WatchdogTaskHealReason | null> {
-  if ((deps.platform ?? process.platform) !== "win32") return null
+  const platform = deps.platform ?? process.platform
+  if (platform !== "win32" && platform !== "linux" && platform !== "darwin") return null
   let currentScript: string
   try {
     currentScript = fileURLToPath(new URL("./openqq-watchdog.js", entryUrl))
   } catch {
     return null
   }
-  const xml = await deps.query().catch(() => null)
-  if (!xml) return null
-  const task = parseTaskActionXml(xml)
+  const text = await deps.query().catch(() => null)
+  if (!text) return null
+  const task = parseAutostartAction(text, platform)
   if (!task) return null
-  const reason = watchdogTaskHealReason(task.scriptPath, currentScript, { exists: deps.exists, platform: deps.platform })
+  const reason = watchdogTaskHealReason(task.scriptPath, currentScript, { exists: deps.exists, platform })
   if (!reason) return null
   const output = await deps
     .reinstall(task.intervalMin)
     .catch((error) => `重注册失败：${error instanceof Error ? error.message : String(error)}`)
   const s4uNote =
-    classifyTaskXml(xml) === "s4u"
+    platform === "win32" && classifyTaskXml(text) === "s4u"
       ? "\n原形态为 S4U：其注册需管理员令牌，未提权重注册会回落 conhost --headless；如需 S4U 请在提权终端重跑 openqq service install"
       : ""
   deps.log(
@@ -323,6 +361,29 @@ function queryTaskXml(): Promise<string | null> {
       resolve(error ? null : decodeChildOutput(stdout))
     })
   })
+}
+
+async function readTextIfPresent(path: string): Promise<string | null> {
+  try {
+    return await readFileAsync(path, "utf-8")
+  } catch {
+    return null
+  }
+}
+
+/** 异步读取已注册自启项的配置文本（三平台）；未注册/不可读 → null。 */
+function queryRegisteredAutostart(): Promise<string | null> {
+  if (process.platform === "win32") return queryTaskXml()
+  if (process.platform === "linux") {
+    return (async () => {
+      const service = await readTextIfPresent(join(systemdDir(), `${SYSTEMD_UNIT}.service`))
+      if (service === null) return null
+      const timer = await readTextIfPresent(join(systemdDir(), `${SYSTEMD_UNIT}.timer`))
+      return `${service}\n${timer ?? ""}`
+    })()
+  }
+  if (process.platform === "darwin") return readTextIfPresent(launchdPath())
+  return Promise.resolve(null)
 }
 
 /** 用本代次 CLI 重注册（与手工 openqq service install 同源；透传原周期）；子进程输出在 close 后一次解码。 */
@@ -354,7 +415,7 @@ function reinstallViaCli(entryUrl: string, intervalMin: number | null): Promise<
 /** 插件加载入口：已注册的看门狗任务目标失效/旧代次时，用本代次 CLI 重注册。 */
 export function healWatchdogTaskFromPlugin(entryUrl: string, log: (line: string) => void): Promise<WatchdogTaskHealReason | null> {
   return healWatchdogTask(entryUrl, {
-    query: queryTaskXml,
+    query: queryRegisteredAutostart,
     reinstall: (intervalMin) => reinstallViaCli(entryUrl, intervalMin),
     log,
   })
@@ -441,7 +502,10 @@ export function serviceInstall(spec: ServiceSpec, platform = process.platform): 
   if (platform === "darwin") {
     const path = launchdPath()
     mkdirSync(join(homedir(), "Library", "LaunchAgents"), { recursive: true })
+    // 重注册：已加载的旧定义须先卸载，否则 launchctl 报已加载、新参数不生效
+    const reregistering = existsSync(path)
     writeFileSync(path, buildLaunchdPlist(spec))
+    if (reregistering) run("launchctl", ["unload", "-w", path])
     return run("launchctl", ["load", "-w", path])
   }
   return { ok: false, detail: `不支持的平台：${platform}` }
@@ -464,39 +528,56 @@ export function serviceUninstall(platform = process.platform): CommandResult {
   return { ok: false, detail: `不支持的平台：${platform}` }
 }
 
-export function serviceStatus(platform = process.platform): CommandResult {
+/** 已注册自启项指向的目标是否已不存在（三平台共用）：返回面向用户的失效说明；完好返回 null。 */
+export function brokenAutostartDetail(action: TaskAction | null, exists: (p: string) => boolean = existsSync): string | null {
+  if (!action) return null
+  if (!exists(action.scriptPath)) return `看门狗脚本已不存在：${action.scriptPath}`
+  if (action.command !== action.runtimeCmd && !exists(action.command)) return `包装命令已不存在：${action.command}`
+  if (!exists(action.runtimeCmd)) return `运行时已不存在：${action.runtimeCmd}`
+  return null
+}
+
+const BROKEN_AUTOSTART_HINT = "（插件缓存代次被清理或运行时被移动/卸载；自启项每轮静默失败，等于没有看门狗）请重新 openqq service install"
+
+function readTextSync(path: string): string | null {
+  try {
+    return readFileSync(path, "utf-8")
+  } catch {
+    return null
+  }
+}
+
+export function serviceStatus(
+  platform = process.platform,
+  dirs: { systemdDir?: string; launchdPath?: string; exists?: (p: string) => boolean } = {},
+): CommandResult {
+  const exists = dirs.exists ?? existsSync
   if (platform === "win32") {
     const q = run("schtasks", ["/Query", "/TN", WIN_TASK_NAME])
     const form = q.ok ? `注册形态: ${FORM_LABEL[registeredForm(platform)]}` : "任务未注册"
     if (!q.ok) return { ...q, detail: `${q.detail}\n${form}` }
     // 已注册但目标失效：任务每轮静默失败、等于没有看门狗——必须显式报出，不得混同「未注册」。
-    const action = parseTaskActionXml(run("schtasks", ["/Query", "/TN", WIN_TASK_NAME, "/XML"]).detail)
-    const missing = !action
-      ? null
-      : !existsSync(action.scriptPath)
-        ? `看门狗脚本已不存在：${action.scriptPath}`
-        : !existsSync(action.command)
-          ? `任务命令已不存在：${action.command}`
-          : !existsSync(action.runtimeCmd)
-            ? `运行时已不存在：${action.runtimeCmd}`
-            : null
-    if (action && missing) {
-      return {
-        ok: false,
-        taskBroken: true,
-        detail: `${q.detail}\n${form}\n⚠️ ${missing}\n（插件缓存代次被清理或运行时被移动/卸载；任务每轮静默失败，等于没有看门狗）请重新 openqq service install`,
-      }
-    }
+    const broken = brokenAutostartDetail(parseTaskActionXml(run("schtasks", ["/Query", "/TN", WIN_TASK_NAME, "/XML"]).detail), exists)
+    if (broken) return { ok: false, taskBroken: true, detail: `${q.detail}\n${form}\n⚠️ ${broken}\n${BROKEN_AUTOSTART_HINT}` }
     return { ...q, detail: `${q.detail}\n${form}` }
   }
   if (platform === "linux") {
-    const exists = existsSync(join(systemdDir(), `${SYSTEMD_UNIT}.timer`))
+    const dir = dirs.systemdDir ?? systemdDir()
+    const servicePath = join(dir, `${SYSTEMD_UNIT}.service`)
+    const timerPath = join(dir, `${SYSTEMD_UNIT}.timer`)
     const active = run("systemctl", ["--user", "is-active", `${SYSTEMD_UNIT}.timer`])
-    return { ok: exists && active.ok, detail: `unit 文件存在=${exists}\n${active.detail}` }
+    if (!exists(timerPath)) return { ok: false, detail: `unit 文件存在=false\n${active.detail}` }
+    const broken = brokenAutostartDetail(parseSystemdAction(`${readTextSync(servicePath) ?? ""}\n${readTextSync(timerPath) ?? ""}`), exists)
+    if (broken) return { ok: false, taskBroken: true, detail: `unit 文件存在=true\n⚠️ ${broken}\n${BROKEN_AUTOSTART_HINT}` }
+    return { ok: active.ok, detail: `unit 文件存在=true\n${active.detail}` }
   }
   if (platform === "darwin") {
-    const path = launchdPath()
-    return { ok: existsSync(path), detail: `${path} 存在=${existsSync(path)}\n${run("launchctl", ["list", LAUNCHD_LABEL]).detail}` }
+    const path = dirs.launchdPath ?? launchdPath()
+    const list = run("launchctl", ["list", LAUNCHD_LABEL]).detail
+    if (!exists(path)) return { ok: false, detail: `${path} 存在=false\n${list}` }
+    const broken = brokenAutostartDetail(parseLaunchdAction(readTextSync(path) ?? ""), exists)
+    if (broken) return { ok: false, taskBroken: true, detail: `${path} 存在=true\n⚠️ ${broken}\n${BROKEN_AUTOSTART_HINT}` }
+    return { ok: true, detail: `${path} 存在=true\n${list}` }
   }
   return { ok: false, detail: `不支持的平台：${platform}` }
 }

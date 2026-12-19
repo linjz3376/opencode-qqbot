@@ -340,6 +340,8 @@ actual  = mirrorUnsubs.keys()
 | bot-control | 生命周期原语：等空闲、在途计数、拉起（杀/停不在此实现，见 §3.9.1） |
 | bot-launcher | 运行时探测（bun/node）+ detached 拉起（windowsHide、环境剥离 QQ_*/OPENCODE_*/ALLOWED_USERS，**.env 单点**）；插件 dist 整目录部署 + 哈希对账（版本同一性）；进程内文件日志常开（core/file-log 双写 bot.out.log）；bot 入口解析按安装形态两套候选（插件形态 resolveBotEntry / CLI 形态 resolveInstalledBotEntry，含 dev 源码兜底） |
 | discovery | OpenCode 端口自动发现（netstat/ss 三分支+降级，401 诊断"凭据不匹配"） |
+| supervisor-election / patrol-audit | 监督通道租约选主（service > plugin，`/status` 巡检行的数据源）；巡检就绪/卸任审计文案（逐插件实例各记一次，写统一日志） |
+| fence | 僵尸围栏：围栏记录读写（`~/.openqq/fence.json`）、真身判定（pid 相等且进程启动早于围栏写入）、bot 侧守卫（5s 定时器 + 出站咽喉点，异步读、2s 缓存） |
 
 #### 3.9.1 杀与重启（系统唯一权威）
 
@@ -347,8 +349,8 @@ actual  = mirrorUnsubs.keys()
 
 | 入口 | 形态 |
 |---|---|
-| 计划任务看门狗 | 每 10min `--once`（schtasks 注册，常驻兜底） |
-| 插件引导器巡检 | OpenCode 宿主内每 5min（OpenCode 在线时的主通道） |
+| 计划任务看门狗 | 每 10min `--once`（`openqq service install` 注册；独立于 OpenCode 的常驻兜底，常驻机器必装） |
+| 插件引导器巡检 | OpenCode 宿主内每 5min；**仅随 location services 存活**——location 空闲约 1h 被驱逐即卸载、巡检停止，location 重新启动（插件重新加载）才恢复 |
 | `openqq restart [--force]` | 人工/脚本请求式重启，复用同一 grace-kill + spawn 原语与强度约束 |
 | `openqq stop [--timeout-min N]` | 人工受控停止：默认等在途空闲，manual-stop 优雅杀后不拉起、不计重启强度账，并立 supervisor-hold（健康巡检不复活，restart 解除） |
 | `openqq service uninstall --stop-bot` | 完整卸载组合：先注销自启，再按同一 manual-stop 停止 bot |
@@ -369,10 +371,19 @@ actual  = mirrorUnsubs.keys()
 | 心跳新鲜 | 不动（绝大多数巡检走这里，零副作用） |
 | 无锁 / 锁 pid 已死 | 清锁 → 拉起 |
 | pid 活 + 心跳 >5min | 优雅杀：SIGTERM → 等 8s → SIGKILL → **确认死亡才拉** |
+| 同上，KILL 后仍存活（第 1 轮） | 登记判据（`supervisor.json.unkillable`）+ kills.log `unterminated` + QQ 告警（30min 去抖），本轮不拉起 |
+| 同上，同 pid 连续第 2 轮且距首轮满 4min | **围栏**：写 `fence.json` → 按 pid 清其全部实例锁 → 拉替身；审计标「围栏拉新」，告警不受首轮去抖 |
 | 距上次重启 <2min | 冷却跳过（防多入口互踢、防误杀瞬时态） |
 | 15min 内已重启 ≥3 次 | **give-up**：停止循环 + QQ 告警（30min 去抖）——同因反复死亡时上报人工，不当重启永动机 |
 
-**不变约束**：绝不自杀（killPid=自身拒杀）；确认死亡才拉（严禁边杀边拉）；杀不掉（权限/系统级）→ 放弃本轮并留审计；监督者认领锁互斥（多入口不双开）。
+**不变约束**：绝不自杀（killPid=自身拒杀）；确认死亡才拉（严禁边杀边拉）；杀不掉（权限/系统级）→ 首轮放弃并留审计上报，连续两轮杀不动 → 围栏后拉替身（见下）；监督者认领锁互斥（多入口不双开）。
+
+**僵尸围栏**：僵尸=主线程冻死且 TERM/KILL 均无法终止的进程（线程卡在内核态 I/O，监督者对它无能为力）。永不拉起会让停机等于僵尸寿命，带着它拉替身又违反单实例——折中为「让僵尸不再重要」，单实例的表述随之精确化为**任何时刻可对外动作的 bot 恰好 1 个**：
+
+- **监督者侧**：首轮杀不动只登记判据并上报（给瞬时卡顿一个巡检周期自行退出）；同 pid 连续两轮且距首轮满 4min → 写围栏记录（fencedPid/generation/reason/at）、按 pid 清扫其全部实例锁、拉替身并照记重启强度账。manual-stop 的停止意图即权威，首轮即围栏并立 hold、不拉起。围栏记录在 fencedPid 消失后由下一轮巡检退役（pid 被复用时按 7 天 TTL 兜底）。
+- **bot 侧**（被围栏进程解卡后）：围栏守卫用异步读（咽喉点不引入主线程同步 I/O），5s 定时器 + 出站咽喉点（`apiRequest` 全部 QQ REST 请求、网关 `connect`）命中即退出。咽喉点带 2s 缓存：解卡后最早的动作若落在缓存窗口外，会先等一次真实读取——读取完成之前过期的围栏定时器早已触发退出。围栏真身判定 = pid 相等且进程启动时刻早于围栏写入（容差 2s），复用同一 pid 的后继进程永不受影响。
+- **兜底**：instance-lock 的持锁自检（锁被别的存活 pid 持有 → 60s 内自杀）是第二道防线；持锁者只 touch 不改内容，僵尸解卡不会篡改替身的锁。
+- **残余风险（已知、未处理）**：状态落盘没有统一入口（十余处各自同步写）。僵尸若恰好冻在某个落盘调用中途，解卡后该次写入会以冻结前的旧数据完成，覆盖替身写入的较新内容；替身下一次变更即自愈，重启时会读到较旧状态。咽喉点不覆盖文件写入。
 
 **矩阵输入（判活判据）**：心跳文件 5min 未刷新 = 事件循环僵死（缺失≠陈旧：启动中心跳未落盘视为未恢复，不判死，语义等效原 60s 启动宽限）；loop-lag 漂移遥测（>5s 落日志告警）；锁 mtime 30s 心跳独立证锁活性。强度账落盘 `supervisor.json`（重启时间戳滑动窗口）；**诛杀决策专线 `kills.log`**（JSONL 机器可解析：判据快照/动作升级链/后果强度账三段——诛杀归因免在全域日志里捞沙，与统一日志同口径轮转）。遗留 `decideWatchdog`/`healOnce` 仅测试引用，生产唯一入口 superviseOnce。
 
@@ -381,15 +392,17 @@ actual  = mirrorUnsubs.keys()
 - `index.ts`：抢锁→写心跳→401 快速失败（连续 3 次认证被拒即退出释放锁）→连接检查→bridge→gateway；优雅关闭清定时器。
 - `openqq-main.ts` → `openqq-cli.js`：请求式重启/停止入口（杀/拉/停设计见 §3.9.1）；restart `--force` 跳过等空闲，stop 默认等空闲。
 - `watchdog-main.ts` → `openqq-watchdog.js`：计划任务侧巡检入口（`--once` / `--loop`，设计见 §3.9.1）。
-- `service-main.ts`：自启注册（win32=schtasks / linux=systemd user / darwin=launchd，三平台生成器纯函数可测）；经 `openqq-cli service` 子命令路由。
+- `service-main.ts`：自启注册（win32=schtasks / linux=systemd user / darwin=launchd，三平台生成器纯函数可测）；经 `openqq-cli service` 子命令路由。看门狗任务自愈：注册项钉的是缓存代次绝对路径，插件更新换代次后旧目录被清理即静默失效——插件加载时发现已注册任务的目标缺失或指向同 tag 旧代次，用本代次 CLI 重注册（`--interval-min` 透传原周期；只修不装，未注册绝不安装）；`service status` 把「已注册但目标失效」报为 FAIL，不混同「未注册」。
 - `notify.ts` → `openqq notify`：通知出队，独立可用。
-- `plugin-entry.ts`：宿主内巡检入口（5min 调 superviseOnce，设计见 §3.9.1）；缺凭据/运行时按状态变化告警；**unload 绝不碰 bot**（插件重载=免费看门狗）；内嵌 `QQ_EVENT_PROBE` 事件探针（.env 开关，订阅全量事件落 `~/.openqq/opencode-events.jsonl`，5MB 单代轮转，诊断用）。
+- `plugin-entry.ts`：宿主内巡检入口（5min 调 superviseOnce，设计见 §3.9.1）；缺凭据/运行时按状态变化告警；**unload 绝不碰 bot**；巡检随 location services 存活，就绪/卸任写统一日志审计行（`[plugin] 巡检就绪` / `[plugin] 巡检卸任`），沉默期可解释；内嵌 `QQ_EVENT_PROBE` 事件探针（.env 开关，订阅全量事件落 `~/.openqq/opencode-events.jsonl`，5MB 单代轮转，诊断用）。
 
 ## 4. 关键设计决策
 
 | 决策 | 内容 | 理由 |
 |---|---|---|
 | 单实例 + 锁仲裁 | 锁文件 pid 是唯一真相；心跳独立证活；持锁自检自杀 | QQ 网关单活跃连接协议约束；防多实例互踢与"暗 believer" |
+| 僵尸围栏 | 杀不动的进程不再阻塞替身：监督者两轮后登记围栏、清其锁、拉替身；被围栏进程解卡后自退且出站咽喉不放行 | 停机不应等于僵尸寿命；「恰好一个可对外动作的实例」比「恰好一个进程」既准确又可执行 |
+| 巡检覆盖面 | 插件巡检只随 OpenCode location 存活（空闲约 1h 被驱逐）；健康的 bot 以自身引擎访问唤起 location，失能的 bot 不能 | 看护者不能依赖被看护者的健康——常驻机器必须另有独立看门狗任务（service > plugin 租约选主） |
 | 受理幂等 K1/K2 | msgId 跨进程原子认领 + 内容指纹窗口去重 | 网关 backlog 重放、消息重推、启动对账重派都必须收敛到"同内容不重复投递" |
 | 网关状态持久化 | session/seq 落盘，重启优先 RESUME | 重启 IDENTIFY 失忆会引发 backlog 重放，与幂等/台账叠加成风暴 |
 | 杀/重启归一 | 唯一权威与完整机制**只出在 §3.9.1**（superviseOnce：优雅杀+冷却+强度上限+give-up 告警） | kill+spawn 分散多处 = 互杀与边杀边拉的根源；所有重启必须受控 |

@@ -107,9 +107,16 @@ opencode plugin add @linjz/opencode-qqbot        # 或在 opencode.json(c) 的 p
 npx -p @linjz/opencode-qqbot openqq-setup        # 手机 QQ 扫码绑定，自动写 ~/.openqq/.env
                                                  # （2026-11-28 起：setup 默认自动执行插件注册（幂等，等价 plugin add）；
                                                  #  --standalone 显式转独立部署——owner 裁定：默认插件形态，独立须声明）
-openqq service install                           # 自启注册（win=计划任务 / linux=systemd / mac=launchd）
+openqq service install                           # 注册独立看门狗任务（win=计划任务 / linux=systemd / mac=launchd）——常驻机器必做
 ```
-- 常驻：插件引导器在 OpenCode 在线时自动拉起 bot 并巡检（看门狗内嵌）；serve 重启自动恢复。
+- 常驻：插件引导器在 OpenCode location 加载期间拉起 bot 并巡检（看门狗内嵌）；serve 重启自动恢复。
+  插件随 location services 存活——location 空闲约 1 小时被驱逐即卸载、巡检停止，location 重新启动才恢复。
+  健康的 bot 会以自身的引擎访问不断唤起 location；失能（僵死或死亡）的 bot 不能，届时无人拉起。
+  **常驻机器必须另注册独立看门狗任务**（`openqq service install`，与插件巡检经租约选主共存，service 优先）；
+  `openqq service status` 核验任务在位且目标有效。
+- 杀不动的僵死进程：不要用任务管理器或裸杀硬来，也无需重启机器——看门狗对同一进程连续两轮 TERM/KILL
+  无效即自动围栏（登记围栏、清其实例锁、拉替身），被围栏进程解卡后自行退出；确认看 `kills.log` 的
+  `unterminated` 条目与统一日志的「围栏拉新」。
 - 生命周期边界：插件移除只停止宿主内引导/巡检，不停止已独立运行的 bot；`openqq stop` 会立
   supervisor-hold（巡检不复活，`openqq restart` 解除）；完整停用用 `openqq service uninstall --stop-bot`。
 - 升级：`opencode plugin add @linjz/opencode-qqbot@latest`（重装同目录即更新），
@@ -131,7 +138,7 @@ openqq watchdog --loop --interval-min 10      # 或注册自启：openqq service
 
 ### 4.4 应用者排障入口
 `/status`（服务器/鉴权/会话/队列/日志新鲜度）→ `/queue` `/ledger` → 日志
-统一日志 `~/.openqq/openqq.log`（bot 输出与看门狗审计同文件：`主动杀`/`验尸拉新`/`装配`/`Gateway 就绪` 一条时间线归因；滚动 20MB×4 代、总预算 100MB）；
+统一日志 `~/.openqq/openqq.log`（bot 输出与看门狗审计同文件：`主动杀`/`验尸拉新`/`围栏拉新`/`装配`/`Gateway 就绪`/`[plugin] 巡检就绪`/`[plugin] 巡检卸任` 一条时间线归因；滚动 20MB×4 代、总预算 100MB）；
 杀戮决策专线 `~/.openqq/kills.log`（JSONL 机器可解析，审计三问：判据快照/动作升级链/后果强度账——诛杀归因免在全域日志里捞沙，同口径轮转）。
 
 ---
@@ -148,7 +155,9 @@ openqq watchdog --loop --interval-min 10      # 或注册自启：openqq service
 3. **部署窗口纪律**：即 §3.3——禁止在长回合（>5min）中反复 restart（心跳陈旧会触发看门狗
    优雅杀，与人工重启叠加成连环死亡）。
 4. **归因义务**：任何死亡后先查 `~/.openqq/openqq.log`（统一日志）尾部——`主动杀`=看门狗合法动刀（附原因）；
-   `验尸拉新`=外部/系统级死因，结合死亡时刻操作记录归因，不得一句「又掉线了」了事。
+   `验尸拉新`=外部/系统级死因；`围栏拉新`=替身接替杀不动的僵死进程（原进程解卡后自退）；
+   `[plugin] 巡检卸任` 之后到 `[plugin] 巡检就绪` 之前没有任何巡检者（location 被驱逐），结合死亡时刻操作记录归因，
+   不得一句「又掉线了」了事。
 5. **多会话协同**：见 §3.2 第 4 条三件套。
 
 ---

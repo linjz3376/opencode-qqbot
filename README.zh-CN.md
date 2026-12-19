@@ -30,7 +30,7 @@
 | 投递幂等 | 双层去重：同 msgId 跨进程原子占位 + 同内容在途指纹（窗口=并发在途；已完成消息的重发按重发处理）；同文长回复 24h 出站去重；「已收到」受理回执默认关（`QQ_ACK_RECEIPT=1` 调试召回） |
 | 重启恢复 | 网关 session/seq 落盘，重启优先 RESUME（服务端只补断线窗口，不重放 backlog）；在途台账启动对账——已答补投、在跑重挂、排队挂失只通知永不误派 |
 | 渲染保真 | 出站有序列表 `1.` 自动转 `1、`（QQ 渲染器对 `N.` 型会跨段续编，实测 `N、`/`一、` 完全保真），代码块内不动、幂等 |
-| 自恢复 | 开机竞态退避、端口漂移自动发现与热换基、巡检告警（QQ 主动消息）、看门狗进程守护、单实例锁心跳 + 60s 周期自检（锁被他人接管/锁文件消失 → 自杀退出，杜绝多实例暗跑） |
+| 自恢复 | 开机竞态退避、端口漂移自动发现与热换基、巡检告警（QQ 主动消息）、看门狗进程守护、僵尸围栏（主线程冻死且 TERM/KILL 都杀不动的进程，连续两轮后登记围栏：清其锁、拉替身，原进程解卡后自行退出）、单实例锁心跳 + 60s 周期自检（锁被他人接管/锁文件消失 → 自杀退出，杜绝多实例暗跑） |
 | 安全 | fail-closed 名单准入（名单外一律拒绝）、下载域白名单、日志密钥打码、推送内容脱敏、危险命令审批由 opencode 权限表驱动（QQ 端四键直达） |
 
 ### v0.3.18 新特性
@@ -88,7 +88,7 @@ QQ_SANDBOX=false
 
 ### 启动
 
-- **插件形态**：无需手动启动——装好插件 + 配好凭据后，插件巡检自动拉起 bot；opencode 服务重启也会自动恢复。
+- **插件形态**：无需手动启动——装好插件 + 配好凭据后，插件巡检自动拉起 bot；opencode 服务重启也会自动恢复。巡检只在 OpenCode 加载着该项目的 location services 期间存在（location 空闲约 1 小时即被驱逐）：健康的 bot 会以自身的引擎访问不断唤起 location，僵死或死亡的 bot 不能——常驻机器请同时注册独立看门狗任务（`openqq service install`）。
 - **独立部署形态**：`openqq` 前台运行；常驻按 OS 自选（Windows：`openqq service install` 注册计划任务；Linux `systemd --user`；macOS launchd 或 `nohup`）。
 
 ### 停止与卸载（避免误解）
@@ -98,6 +98,8 @@ QQ_SANDBOX=false
 - **完整停用**：`openqq service uninstall --stop-bot`（先注销自启，再受控停止 bot）。
 - **插件移除边界**：`opencode plugin remove @linjz/opencode-qqbot` 只移除 OpenCode 宿主内的引导与巡检，**不会停止已独立运行的 bot**；要彻底停用请再执行 `openqq service uninstall --stop-bot`。
 - **孤儿退役**：受监督拉起的 bot 在监护人（插件巡检/计划任务）全部失联且超 `QQ_ORPHAN_GRACE_MS`（默认 30 分钟，0 关闭）未续约时自动退役——杜绝「无自启、无看门狗、无人知晓」的野进程；手动前台 `openqq` 不武装此判定。插件侧另有卸任自检：插件缓存目录被移除/漂移时，巡检自动停止并不再拉起 bot。
+- **巡检覆盖面**：插件巡检绑在 OpenCode 的 location 生命周期上（空闲约 1 小时被驱逐，location 重新启动才回来），僵死或死亡的 bot 无法靠自己的引擎访问唤起 location，就没有任何巡检者会拉它。`/status` 的巡检行实时显示当值情况（`巡检：…在值` 或 `无人值守`），统一日志记录 `[plugin] 巡检就绪` / `[plugin] 巡检卸任`，沉默期可解释。计划任务看门狗独立于该生命周期，并经监督租约优先于插件巡检；插件加载时若发现已注册任务的目标失效或指向旧代次，会自动重注册（只修不装——插件绝不会替你安装任务）。
+- **僵尸围栏**：主线程冻死且 TERM→KILL 之后仍存活的进程，首轮只登记判据并上报；同一 pid 下一轮仍杀不动，看门狗即围栏它——写 `~/.openqq/fence.json`、按 pid 清掉它持有的全部实例锁、拉起替身。被围栏的进程只允许存在、不允许动作：解卡后 5 秒内的围栏检查与出站咽喉（QQ REST 请求、网关建连）会让它在对外动作之前退出；之后复用了同一 pid 的进程不受影响。`openqq stop` 遇杀不动则首轮即围栏并保持 hold。
 - **不要给插件缓存打本地补丁**：`~/.cache/opencode/npm/...` 下的插件实体在 `plugin update` 后换新目录，补丁静默失效；`@latest` 未钉版本每 24h 自动更新也会冲掉——钉精确版本或接受重打（bot 启动检测到多份缓存并存会打 warn）。
 - **独立部署迁回插件形态**：`openqq service uninstall`（摘除自启）→ `openqq restart`（等空闲，插件巡检接管保活）→ 可选 `npm uninstall -g @linjz/opencode-qqbot`（下次拉起即插件副本）。只注册插件而不摘 service 自启时，service 通道仍在选举中优先——扭转不生效；`openqq-setup` 默认注册时会自动检出并给出本指引。
 
@@ -279,10 +281,10 @@ openqq restart                            # 等空闲 → 停 → 拉（旧 safe
 openqq restart --force                    # 跳过空闲等待（维护窗口）
 openqq watchdog --once                    # 单次巡检（自启项 / systemd timer / launchd 调用）
 openqq watchdog --loop --interval-min 10  # 常驻循环
-openqq service install|uninstall|status   # 自启注册：win32=schtasks / linux=systemd user / darwin=launchd
+openqq service install [--interval-min N]|uninstall|status   # 看门狗任务：win32=schtasks / linux=systemd user / darwin=launchd
 ```
 
-判活 = 锁文件 pid + `process.kill(pid, 0)` + 心跳新鲜度（>5 分钟触发重启，启动期有 60s 宽限）。
+判活 = 锁文件 pid + `process.kill(pid, 0)` + 心跳新鲜度（>5 分钟触发重启，启动期有 60s 宽限）。杀不动的进程在第二轮巡检被围栏（见「僵尸围栏」）。
 `~/.openqq/` **只放运行时数据**（`.env`、台账、统一日志 `openqq.log`、`heartbeat`），不放任何脚本。
 
 ## 排障
@@ -290,7 +292,9 @@ openqq service install|uninstall|status   # 自启注册：win32=schtasks / linu
 | 症状 | 先看 |
 |---|---|
 | QQ 无响应 | 统一日志 `~/.openqq/openqq.log`（bot 输出与看门狗审计同文件，滚动 20MB×4 代、总预算 100MB） |
-| 进程疑似僵死 | `openqq watchdog --once` —— 一次判定并自愈（先杀残留再拉起） |
+| 进程疑似僵死 | `openqq watchdog --once` —— 一次判定并自愈（先杀残留再拉起）；杀不动的进程第二轮被围栏：替身拉起，原进程解卡后自行退出（`kills.log` 有 `unterminated` 条目） |
+| `/status` 显示 `巡检：⚠️ 无人值守` | 当前没有巡检者——插件巡检随 location 驱逐而卸任；常驻机器请注册看门狗任务（`openqq service install`） |
+| `service status` 报任务失效 | 已注册任务指向的插件缓存代次被清理或运行时缺失——重跑 `openqq service install`（插件下次加载时也会自动修复） |
 | ECONNREFUSED | 桌面服务端口漂移——重启 bot 会自动发现新端口（`~/.openqq/last-discovered.json` 留痕） |
 | 桌面弹窗卡住任务 | 后台等待会发带任务的停滞通告（含最近动作与无进展时长）；`/stop` 可终止 |
 | 日志见「已有实例待命」 | 单实例锁生效中——另一实例持锁（60s 自检会在锁异动时收敛双活，正常无需处理） |
