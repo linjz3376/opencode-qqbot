@@ -199,7 +199,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_INTERACTION_WATCH_SECONDS` | 12 | Always-on interaction watcher poll interval (0 = off) |
 | `QQ_INBOUND_DEDUPE_HOURS` | 24 | Replay guard window: a message the platform delivers again (RESUME catch-up, retries) is processed once within the window; a handler that fails releases its claim (0 = off) |
 | `QQ_BUTTON_GROUP` | form | Question cards put their buttons in one group, so QQ grays out the rest after a tap. `all` also groups approval cards (the platform has rejected that 2x2 layout before); `0` turns grouping off |
-| `QQ_TRANSPORT` | off | REST calls go through the official SDK (`@tencent-connect/qqbot-nodejs`) HTTP client and token manager; the gateway stays on the hand-written layer. Set `sdk` to enable |
+| `QQ_TRANSPORT` | off | `sdk`: REST calls go through the official SDK (`@tencent-connect/qqbot-nodejs`) HTTP client and token manager; `sdk-full`: the WebSocket gateway as well (connect, heartbeat, reconnect, session resume). Unset: the hand-written layer for both |
 | `QQ_BUSY_DEFAULT` | `steer` | Busy-time delivery, aligned with the official TUI (Enter steers): new messages merge into the running turn. Set `queue` for client-side FIFO queuing (legacy behavior) |
 | `QQ_REDISPATCH_MAX_AGE_MS` | 7200000 | Startup-reconcile auto-redispatch window for lost messages (0 = notify only; capped by the 24h ledger trim) |
 | `QQ_ACK_RECEIPT` | off | "Received, working on it" ack bubble (set `true`/`on`/`1` for debugging) |

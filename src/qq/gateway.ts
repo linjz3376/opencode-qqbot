@@ -1,5 +1,6 @@
 // @input:  ws, ./api (getAccessToken, getGatewayUrl, acknowledgeInteraction), ./types (MessageContext, InteractionEvent), ../core/gateway-unhandled
-// @output: startGateway, handleDispatchEvent, MessageHandler
+// @output: startGateway, handleDispatchEvent, MessageHandler, toC2CMessageContext, toGroupMessageContext,
+//          registerGatewayStatus, noteGatewayStatus, noteGatewayOnline, allGatewayStatuses, formatGatewayStatus
 // @pos:    qq层 - QQ Bot WebSocket Gateway 状态机 (心跳/重连/消息分发)
 import WebSocket from "ws"
 import { acknowledgeInteraction, clearTokenCache, getAccessToken, getGatewayUrl } from "./api.js"
@@ -75,6 +76,16 @@ function markOnline(appId: string): void {
   snapshot.since = Date.now()
   snapshot.reconnectAttempt = 0
   snapshot.readyCount += 1
+}
+
+/** 连接状态回灌入口（供网关第二实现使用）：状态变化时刷新进入时刻，给了重连次数就一并写入。 */
+export function noteGatewayStatus(appId: string, status: GatewayConnection, reconnectAttempt?: number): void {
+  setStatus(appId, status, reconnectAttempt)
+}
+
+/** 就绪回灌入口（READY 或 RESUMED）：在线、重连次数清零、就绪计数加一。 */
+export function noteGatewayOnline(appId: string): void {
+  markOnline(appId)
 }
 
 /** 全部角色的连接状态快照（只读副本）。 */
@@ -338,7 +349,8 @@ export function referencedMessageId(
   return official || event.message_reference?.message_id
 }
 
-function toC2CMessageContext(event: C2CMessageEvent): MessageContext {
+/** 单聊消息 → MessageContext（导出供网关第二实现复用：入站装配与手写层逐字段一致）。 */
+export function toC2CMessageContext(event: C2CMessageEvent): MessageContext {
   return {
     type: "c2c",
     userId: event.author.user_openid,
@@ -353,7 +365,8 @@ function toC2CMessageContext(event: C2CMessageEvent): MessageContext {
   }
 }
 
-function toGroupMessageContext(event: GroupMessageEvent): MessageContext {
+/** 群消息 → MessageContext（导出供网关第二实现复用）。 */
+export function toGroupMessageContext(event: GroupMessageEvent): MessageContext {
   return {
     type: "group",
     userId: event.author.member_openid,

@@ -17,7 +17,7 @@ import { getTransport } from "./qq/transport.js"
 import { SessionManager } from "./opencode/sessions.js"
 import { createReplayGuard, type ReplayGuard } from "./core/replay-guard.js"
 import { setTransport } from "./qq/transport.js"
-import { createSdkTransport, sdkTransportEnabled } from "./qq/sdk-transport.js"
+import { createSdkTransport, sdkGatewayEnabled, sdkTransportEnabled } from "./qq/sdk-transport.js"
 import { createBridge, type Bridge } from "./bridge.js"
 import { waitInstanceLock, acquireInstanceLock, INSTANCE_LOCK_DISABLED_ENV, type InstanceLock } from "./core/instance-lock.js"
 import { readPackageVersion, writeRuntimeVersion } from "./core/version-upgrade.js"
@@ -233,10 +233,10 @@ async function main(): Promise<void> {
   }
 
   // ── 角色装配：每角色一套 token 刷新 / 会话映射 / bridge / 网关 ──
-  // 传输层开关（SDK 换底第二步）：QQ_TRANSPORT=sdk 时 REST 请求改经官方 SDK，网关仍为手写实现；未设为手写实现
+  // 传输层开关（SDK 换底第二步）：QQ_TRANSPORT=sdk 时 REST 请求改经官方 SDK，sdk-full 时网关也改经官方 SDK；未设为手写实现
   if (sdkTransportEnabled()) {
-    setTransport(createSdkTransport())
-    console.log("[index] 传输层：REST 经官方 SDK（QQ_TRANSPORT=sdk），网关仍为手写实现")
+    setTransport(createSdkTransport({ gateway: sdkGatewayEnabled() ? "sdk" : "handwritten" }))
+    console.log(`[index] 传输层：REST 经官方 SDK（QQ_TRANSPORT=${(process.env.QQ_TRANSPORT ?? "").trim()}），网关${sdkGatewayEnabled() ? "也经官方 SDK" : "仍为手写实现"}`)
   }
   const roleBridges: Bridge[] = []
   const roleGateways: Array<{ stop: () => void }> = []
