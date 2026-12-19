@@ -507,6 +507,18 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
   try {
     const health = readBotHealth(deps.paths, now)
     const state = readJson<SupervisorState>(statePath, { restartLog: [] })
+    // 告警去抖：30 分钟内只报一次（计划任务每 10 分钟一轮，防止轰炸）
+    const alertOnce = (message: string): void => {
+      const lastAlert = state.alertedAt ?? 0
+      if (now - lastAlert <= 30 * 60_000) return
+      try {
+        deps.alert?.(message)
+        state.alertedAt = now
+        writeFileSync(statePath, JSON.stringify(state))
+      } catch {
+        /* 上报失败不阻断 */
+      }
+    }
     const holdPath = deps.holdPath ?? defaultHoldPath()
     const hold = readSupervisorHold(holdPath)
 
@@ -612,17 +624,7 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
       const message = `⚠️ QQBot 看门狗已达重启强度上限：${action.restarts} 次/${Math.round(policy.windowMs / 60_000)} 分钟仍不健康（同因反复死亡）。降频重试继续——巡检不会停，强度窗口滑动后自动恢复，引擎/环境自愈即自行好转；若持续收到此告警，请检查 ~/.openqq/openqq.log（bot 与看门狗统一日志）。`
       audit(`give-up：${message}`)
       log(`[supervisor] give-up：${action.restarts} 次重启仍异常，降频重试继续并上报（不再永动猛拉）`)
-      // 告警去抖：30 分钟内只报一次（计划任务每 10 分钟一轮，防止轰炸）
-      const lastAlert = state.alertedAt ?? 0
-      if (now - lastAlert > 30 * 60_000) {
-        try {
-          deps.alert?.(message)
-          state.alertedAt = now
-          writeFileSync(statePath, JSON.stringify(state))
-        } catch {
-          /* 上报失败不阻断 */
-        }
-      }
+      alertOnce(message)
       return { action: "give-up", detail: message, killedPid: null, spawnedPid: null }
     }
 
@@ -673,7 +675,31 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
         }
       }
       if (alive) {
+        // 杀不动（TERM→KILL 后仍存活，通常为进程卡在内核态 I/O）：单实例约束下不拉替身，
+        // 但必须留决策审计并上报——此前只写统一日志一行，kills.log 无记录、操作者无感知，
+        // 僵尸存活期即停机期却无人知情。
+        const message =
+          `⚠️ QQBot 看门狗无法终止僵死进程 pid=${pid}（TERM 与 KILL 均无效，通常为进程卡在内核态 I/O）：` +
+          "按单实例约束本轮不拉起，巡检继续重试；该进程自行退出后下一轮自动恢复。若持续未恢复，请到机器上检查该进程（必要时重启机器）。"
+        appendKillLog({
+          kind: "decision",
+          reason: `${action.reason}；目标 pid=${pid} TERM/KILL 均未终止`,
+          health: {
+            lockPid: health.lockPid,
+            pidAlive: health.pidAlive,
+            heartbeatAgeMs: health.heartbeatAgeMs,
+            lockAgeMs: health.lockAgeMs,
+          },
+          killedPid: null,
+          killEscalation: "unterminated",
+          spawnedPid: null,
+          restartIntensity: `${state.restartLog.length}/${policy.maxRestarts}`,
+          livenessVerdict: "unterminated",
+          at: Date.now(),
+        })
         audit(`give-up-kill：pid=${pid} 无法终止（权限/系统级），本次不拉起`)
+        log(`[supervisor] give-up-kill：pid=${pid} 无法终止（权限/系统级），本轮不拉起并已上报`)
+        alertOnce(message)
         return { action: "give-up", detail: `pid=${pid} 无法终止`, killedPid: null, spawnedPid: null }
       }
       killedPid = pid

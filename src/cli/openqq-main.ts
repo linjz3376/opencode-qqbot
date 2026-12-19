@@ -5,7 +5,7 @@
 // 用法：
 //   node dist/openqq-cli.js restart [--force] [--timeout-min 60]
 //   node dist/openqq-cli.js stop [--timeout-min 60]
-//   node dist/openqq-cli.js service install|uninstall [--stop-bot] |status
+//   node dist/openqq-cli.js service install [--interval-min N]|uninstall [--stop-bot] |status
 // 2026-11-09 架构红线：取代 safe-restart.ps1 / start-openqq.ps1 / watchdog.ps1，全 TS 跨平台。
 import { existsSync } from "fs"
 import { dirname, join } from "path"
@@ -79,12 +79,16 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "service") {
-    const spec: ServiceSpec = {
-      runtimeCmd: runtimeCommand(),
-      scriptPath: sibling("openqq-watchdog.js"),
-      intervalMin: DEFAULT_INTERVAL_MIN,
+    if (sub === "install") {
+      // --interval-min N：巡检周期（缺省 10 分钟）；看门狗任务自愈重注册时透传原周期
+      const intervalMin = Number(parseFlag(process.argv.slice(2), "--interval-min"))
+      const spec: ServiceSpec = {
+        runtimeCmd: runtimeCommand(),
+        scriptPath: sibling("openqq-watchdog.js"),
+        intervalMin: Number.isInteger(intervalMin) && intervalMin > 0 ? intervalMin : DEFAULT_INTERVAL_MIN,
+      }
+      return printResult("service install", serviceInstall(spec))
     }
-    if (sub === "install") return printResult("service install", serviceInstall(spec))
     if (sub === "uninstall") {
       const uninstall = serviceUninstall()
       printResult("service uninstall", uninstall)
@@ -104,20 +108,29 @@ async function main(): Promise<void> {
     }
     if (sub === "status") {
       const r = serviceStatus()
-      // P3-2（2026-11-29 对方报告）：插件形态下「未注册 service」是正常态（patrol 保活），
-      // 报 FAIL+exit 1 有误导性——检出插件形态则 INFO 级输出并 exit 0。
+      // status 是诊断命令：运行时解析失败也要能出结果（失效任务恰恰常伴随运行时/路径异常）
+      const target = (() => {
+        try {
+          return `runtime=${runtimeCommand()}\nscript=${sibling("openqq-watchdog.js")}`
+        } catch (error) {
+          return `runtime=解析失败（${error instanceof Error ? error.message : String(error)}）`
+        }
+      })()
+      const detail = `${target}\n${r.detail}`
+      // 已注册但目标失效=真故障：FAIL+exit 1，不落入下方「未注册」的 INFO 分支
+      if (r.taskBroken) return printResult("service status", { ok: false, detail })
+      // P3-2（2026-11-29 对方报告）：插件形态下「未注册 service」是可选项，不报 FAIL+exit 1——
+      // 检出插件形态则 INFO 级输出并 exit 0。插件巡检只在 OpenCode location 加载期间运行
+      //（空闲约 1 小时被驱逐后卸任，bot 失能时无人拉起），常驻机器建议另注册看门狗任务。
       if (!r.ok && detectPluginFormInstalled()) {
         console.log(
-          `[service status] INFO\n未注册 OS 自启——插件形态下属正常（由插件 patrol 保活）；如需独立部署自启：openqq service install\n${r.detail}`,
+          `[service status] INFO\n未注册 OS 自启——插件形态下属可选：插件巡检只在 OpenCode location 加载期间运行（空闲约 1 小时被驱逐后卸任，bot 失能时无人拉起），常驻机器建议 openqq service install 注册看门狗任务\n${detail}`,
         )
         return
       }
-      return printResult("service status", {
-        ok: r.ok,
-        detail: `runtime=${spec.runtimeCmd}\nscript=${spec.scriptPath}\n${r.detail}`,
-      })
+      return printResult("service status", { ok: r.ok, detail })
     }
-    console.error("用法：openqq service install|uninstall [--stop-bot]|status")
+    console.error("用法：openqq service install [--interval-min N]|uninstall [--stop-bot]|status")
     process.exitCode = 2
     return
   }

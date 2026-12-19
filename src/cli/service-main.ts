@@ -4,10 +4,12 @@
 //
 // 2026-11-09 架构红线：平台差异只允许出现在「注册自启项」这一处。
 // 本文件生成三平台的注册配置；不引入 .ps1/.vbs/.bat 作为运行时代码。
-import { spawnSync } from "child_process"
+import { execFile, spawn, spawnSync } from "child_process"
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "fs"
 import { homedir, tmpdir } from "os"
 import { join } from "path"
+import { fileURLToPath } from "url"
+import { resolveRuntime, resolveRuntimeCommand } from "../core/bot-launcher.js"
 
 export const WIN_TASK_NAME = "OpenQQBotWatchdog"
 export const SYSTEMD_UNIT = "openqq-watchdog"
@@ -24,6 +26,8 @@ export interface ServiceSpec {
 export interface CommandResult {
   ok: boolean
   detail: string
+  /** 自启项已注册但指向的运行时/脚本已不存在（每轮静默失败）：真故障，不得按「未注册」降级为提示 */
+  taskBroken?: boolean
 }
 
 /** 子进程输出解码（P3-2，2026-11-29）：zh-CN Windows 的 schtasks 等系统命令输出 GBK，
@@ -210,6 +214,152 @@ export function launchdPath(): string {
   return join(homedir(), "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`)
 }
 
+// ---------- 看门狗任务自愈（插件加载时只修不装） ----------
+
+const unescapeXml = (s: string): string =>
+  s.replace(/&quot;/g, '"').replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&amp;/g, "&")
+
+const stripQuotes = (s: string): string => (s.length >= 2 && s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s)
+
+/** 计划任务动作（schtasks /Query /XML 的 Exec 段）。 */
+export interface TaskAction {
+  /** Command 段：直调形态=运行时；conhost --headless 包装形态=conhost.exe */
+  command: string
+  /** 实际执行看门狗脚本的运行时（包装形态取 Arguments 首个引号段） */
+  runtimeCmd: string
+  scriptPath: string
+  /** Repetition Interval（PTnM）；解析不出为 null */
+  intervalMin: number | null
+}
+
+/** 计划任务 XML 动作解析。两种注册形态的实测差异：直调形态 Command=运行时、引号段=脚本；
+ *  conhost 包装形态 Command 带引号、Arguments=--headless "运行时" "脚本"——按脚本名定位，
+ *  Command 一律去引号（带引号的路径过不了 existsSync）。 */
+export function parseTaskActionXml(xml: string): TaskAction | null {
+  const cmd = /<Command>([^<]*)<\/Command>/.exec(xml)?.[1]
+  const argsRaw = /<Arguments>([^<]*)<\/Arguments>/.exec(xml)?.[1]
+  const quoted = argsRaw ? [...unescapeXml(argsRaw).matchAll(/"([^"]+)"/g)].map((m) => m[1]!) : []
+  const script = quoted.find((q) => q.endsWith("openqq-watchdog.js"))
+  if (!cmd || !script) return null
+  const command = stripQuotes(unescapeXml(cmd))
+  const interval = /<Interval>PT(\d+)M<\/Interval>/.exec(xml)?.[1]
+  return {
+    command,
+    runtimeCmd: /conhost\.exe$/i.test(command) ? (quoted[0] ?? command) : command,
+    scriptPath: script,
+    intervalMin: interval ? Number(interval) : null,
+  }
+}
+
+/** npm 插件缓存代次锚点：…/opencode-qqbot@<tag>/<时间戳>/…（@latest 自动更新即换时间戳目录） */
+const CACHE_GENERATION = /^(.*[\\/]opencode-qqbot@[^\\/]+)[\\/](\d+)[\\/]/
+
+export type WatchdogTaskHealReason = "missing" | "stale"
+
+/** 已注册看门狗任务是否需按当前入口重注册：
+ *  - missing：任务指向的脚本已不存在（缓存代次被清理，任务每轮静默失败）
+ *  - stale：任务指向同一插件缓存 tag 下更旧的代次（仍跑旧代码，且旧目录随时会被清理）
+ *  不重注册：路径一致 / 任务代次不旧于当前 / 当前入口脚本不存在（不能指向空路径）/
+ *  任务不属于插件缓存（独立部署的全局安装等由用户自管）。 */
+export function watchdogTaskHealReason(
+  taskScript: string,
+  currentScript: string,
+  deps: { exists?: (p: string) => boolean; platform?: NodeJS.Platform } = {},
+): WatchdogTaskHealReason | null {
+  const exists = deps.exists ?? existsSync
+  const norm = (p: string): string => ((deps.platform ?? process.platform) === "win32" ? p.toLowerCase() : p)
+  if (norm(taskScript) === norm(currentScript) || !exists(currentScript)) return null
+  if (!exists(taskScript)) return "missing"
+  const task = CACHE_GENERATION.exec(taskScript)
+  const current = CACHE_GENERATION.exec(currentScript)
+  if (task && current && norm(task[1]!) === norm(current[1]!) && Number(task[2]) < Number(current[2])) return "stale"
+  return null
+}
+
+export interface WatchdogTaskHealDeps {
+  /** 计划任务 XML；null=未注册或不可查询 */
+  query: () => Promise<string | null>
+  /** 重注册（生产=本代次 CLI 的 service install --interval-min <原周期>）；返回输出供日志 */
+  reinstall: (intervalMin: number | null) => Promise<string>
+  log: (line: string) => void
+  exists?: (p: string) => boolean
+  platform?: NodeJS.Platform
+}
+
+/** 只修不装：任务已注册且目标失效/旧代次时，按当前入口重注册（保留原巡检周期）。返回修复原因；
+ *  null=无需修复或不可修复。未注册绝不安装（安装须用户显式执行）。
+ *  非 Windows 暂不处理（systemd/launchd 同源失效另行跟进）。 */
+export async function healWatchdogTask(entryUrl: string, deps: WatchdogTaskHealDeps): Promise<WatchdogTaskHealReason | null> {
+  if ((deps.platform ?? process.platform) !== "win32") return null
+  let currentScript: string
+  try {
+    currentScript = fileURLToPath(new URL("./openqq-watchdog.js", entryUrl))
+  } catch {
+    return null
+  }
+  const xml = await deps.query().catch(() => null)
+  if (!xml) return null
+  const task = parseTaskActionXml(xml)
+  if (!task) return null
+  const reason = watchdogTaskHealReason(task.scriptPath, currentScript, { exists: deps.exists, platform: deps.platform })
+  if (!reason) return null
+  const output = await deps
+    .reinstall(task.intervalMin)
+    .catch((error) => `重注册失败：${error instanceof Error ? error.message : String(error)}`)
+  const s4uNote =
+    classifyTaskXml(xml) === "s4u"
+      ? "\n原形态为 S4U：其注册需管理员令牌，未提权重注册会回落 conhost --headless；如需 S4U 请在提权终端重跑 openqq service install"
+      : ""
+  deps.log(
+    `看门狗任务自愈（${reason === "missing" ? "目标脚本已不存在" : "任务指向旧缓存代次"}）：${task.scriptPath} → ${currentScript}${s4uNote}\n${output.trim()}`,
+  )
+  return reason
+}
+
+/** 异步查询任务 XML：插件 setup 跑在 OpenCode 服务进程里，不得用 spawnSync 阻塞宿主事件循环。 */
+function queryTaskXml(): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile("schtasks", ["/Query", "/TN", WIN_TASK_NAME, "/XML"], { windowsHide: true }, (error, stdout) => {
+      resolve(error ? null : decodeChildOutput(stdout))
+    })
+  })
+}
+
+/** 用本代次 CLI 重注册（与手工 openqq service install 同源；透传原周期）；子进程输出在 close 后一次解码。 */
+function reinstallViaCli(entryUrl: string, intervalMin: number | null): Promise<string> {
+  return new Promise((resolve) => {
+    const runtime = resolveRuntime()
+    if (!runtime) {
+      resolve("重注册失败：未找到 bun/node 运行时")
+      return
+    }
+    const child = spawn(
+      resolveRuntimeCommand(runtime),
+      [
+        fileURLToPath(new URL("./openqq-cli.js", entryUrl)),
+        "service",
+        "install",
+        ...(intervalMin ? ["--interval-min", String(intervalMin)] : []),
+      ],
+      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+    )
+    const chunks: Buffer[] = []
+    child.stdout.on("data", (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+    child.stderr.on("data", (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+    child.on("error", (error) => resolve(`重注册失败：${error.message}`))
+    child.on("close", (code) => resolve(`exit=${code}\n${decodeChildOutput(Buffer.concat(chunks)).trim()}`))
+  })
+}
+
+/** 插件加载入口：已注册的看门狗任务目标失效/旧代次时，用本代次 CLI 重注册。 */
+export function healWatchdogTaskFromPlugin(entryUrl: string, log: (line: string) => void): Promise<WatchdogTaskHealReason | null> {
+  return healWatchdogTask(entryUrl, {
+    query: queryTaskXml,
+    reinstall: (intervalMin) => reinstallViaCli(entryUrl, intervalMin),
+    log,
+  })
+}
+
 // ---------- 平台执行 ----------
 
 /** 查询已注册任务的形态（注册层唯一平台差异点）：S4U > conhost --headless > Interactive */
@@ -217,8 +367,13 @@ export function registeredForm(platform = process.platform): "s4u" | "conhost" |
   if (platform !== "win32") return "unknown"
   const q = run("schtasks", ["/Query", "/TN", WIN_TASK_NAME, "/XML"])
   if (!q.ok) return "unknown"
-  if (/<LogonType>S4U<\/LogonType>/.test(q.detail)) return "s4u"
-  if (q.detail.includes("--headless") && /<Command>[^<]*conhost\.exe/i.test(q.detail)) return "conhost"
+  return classifyTaskXml(q.detail)
+}
+
+/** 任务 XML 判读注册形态（registeredForm 的纯函数内核；自愈时用于提示 S4U 形态降级）。 */
+export function classifyTaskXml(xml: string): "s4u" | "conhost" | "interactive" {
+  if (/<LogonType>S4U<\/LogonType>/.test(xml)) return "s4u"
+  if (xml.includes("--headless") && /<Command>[^<]*conhost\.exe/i.test(xml)) return "conhost"
   return "interactive"
 }
 
@@ -313,6 +468,25 @@ export function serviceStatus(platform = process.platform): CommandResult {
   if (platform === "win32") {
     const q = run("schtasks", ["/Query", "/TN", WIN_TASK_NAME])
     const form = q.ok ? `注册形态: ${FORM_LABEL[registeredForm(platform)]}` : "任务未注册"
+    if (!q.ok) return { ...q, detail: `${q.detail}\n${form}` }
+    // 已注册但目标失效：任务每轮静默失败、等于没有看门狗——必须显式报出，不得混同「未注册」。
+    const action = parseTaskActionXml(run("schtasks", ["/Query", "/TN", WIN_TASK_NAME, "/XML"]).detail)
+    const missing = !action
+      ? null
+      : !existsSync(action.scriptPath)
+        ? `看门狗脚本已不存在：${action.scriptPath}`
+        : !existsSync(action.command)
+          ? `任务命令已不存在：${action.command}`
+          : !existsSync(action.runtimeCmd)
+            ? `运行时已不存在：${action.runtimeCmd}`
+            : null
+    if (action && missing) {
+      return {
+        ok: false,
+        taskBroken: true,
+        detail: `${q.detail}\n${form}\n⚠️ ${missing}\n（插件缓存代次被清理或运行时被移动/卸载；任务每轮静默失败，等于没有看门狗）请重新 openqq service install`,
+      }
+    }
     return { ...q, detail: `${q.detail}\n${form}` }
   }
   if (platform === "linux") {

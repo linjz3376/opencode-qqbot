@@ -123,7 +123,7 @@ export function startSendRequestConsumer(opts: SendRequestConsumerOptions): () =
   const intervalMs = opts.intervalMs ?? 1500
   const log = opts.log ?? (() => {})
   const seen = new Map<string, SendFileResult>()
-  // 去重账保留窗（P3，2026-12-01）：与 result 文件 24h 保留同口径——超窗条目修剪，
+  // 去重账保留窗（P3，2026-12-19）：与 result 文件 24h 保留同口径——超窗条目修剪，
   // 同键重试将真实重发（文件重发语义合理）；防长 uptime 下 seen 账无上限增长。
   const DEDUPE_RETENTION_MS = 24 * 60 * 60_000
   let lastSeenPruneAt = Date.now()

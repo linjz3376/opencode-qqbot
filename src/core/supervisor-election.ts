@@ -66,3 +66,31 @@ export function electSupervisor(
     return true // fail-open：租约不可写不阻断监督
   }
 }
+
+/** 读租约（/status 巡检行用）：缺失或损坏返回 null，不抛。 */
+export function readSupervisorLease(path = LEASE_PATH): SupervisorLease | null {
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf-8")) as Partial<SupervisorLease>
+    if (raw.channel !== "service" && raw.channel !== "plugin") return null
+    if (typeof raw.until !== "number" || !Number.isFinite(raw.until)) return null
+    return { channel: raw.channel, pid: typeof raw.pid === "number" ? raw.pid : 0, until: raw.until }
+  } catch {
+    return null
+  }
+}
+
+const CHANNEL_LABEL: Record<SupervisorChannel, string> = { service: "看门狗任务", plugin: "插件巡检" }
+const SUPERVISOR_ABSENT_HINT = "常驻机器建议 openqq service install 注册看门狗任务"
+
+/** /status 巡检行：租约新鲜=某通道在值（上次续租距今/剩余时长）；过期或无记录=无人值守。
+ *  插件巡检随 OpenCode location 空闲驱逐而卸任，租约过期即当前没有任何巡检者会拉起失能的 bot。 */
+export function formatSupervisorStatus(lease: SupervisorLease | null, now = Date.now()): string {
+  if (!lease) return `巡检：⚠️ 无监督租约记录（没有巡检者当值过）——${SUPERVISOR_ABSENT_HINT}`
+  const remainMs = lease.until - now
+  if (remainMs > 0) {
+    const renewedMin = Math.max(0, Math.round((LEASE_TTL_MS - remainMs) / 60_000))
+    return `巡检：${CHANNEL_LABEL[lease.channel]}在值（${renewedMin} 分钟前续租，租约剩余 ${Math.ceil(remainMs / 60_000)} 分钟）`
+  }
+  const expiredMin = Math.max(1, Math.round(-remainMs / 60_000))
+  return `巡检：⚠️ 无人值守——${CHANNEL_LABEL[lease.channel]}的租约 ${expiredMin} 分钟前过期（插件巡检随 OpenCode location 空闲驱逐而卸任；${SUPERVISOR_ABSENT_HINT}）`
+}

@@ -245,7 +245,7 @@ export interface PermissionGate {
   clearIfResolved: (sessionID: string | undefined, requestID: string, reply: unknown) => boolean
   /** 请求近期已被解决（清槽/裁决/TTL）——发卡全链取消判据，防在飞死卡。 */
   wasResolvedRecently: (requestID: string) => boolean
-  /** 用户级清槽（2026-12-01 /stop 任务级终止闭环）：被停回合的引擎侧权限已随 abort
+  /** 用户级清槽（2026-12-19 /stop 任务级终止闭环）：被停回合的引擎侧权限已随 abort
    *  终结，无需 reply；本地槽不清会吞该用户后续消息（审核弹窗残留）。同时记
    *  resolvedRecently 防同请求卡片复推。返回 true=确有槽被清。 */
   clearUserSlot: (userId: string) => boolean

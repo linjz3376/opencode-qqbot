@@ -3,8 +3,11 @@
 // @pos:    根层 - D 路径插件入口：安装即常驻的引导器
 //
 // D 路径（2026-10-30 用户拍板）：插件只做引导器+看门狗，bot 本体永远是
-// detached 独立进程。spike 实证"插件约每小时被重载"在此形态下反转为免费巡检：
-// 每次 setup 重跑=一次存活检查。插件 unload 绝不碰 bot。
+// detached 独立进程。插件 unload 绝不碰 bot。
+// 巡检覆盖面（2026-12-19 135 实证）：插件随 OpenCode location services 存活——location
+// 空闲约 1 小时被驱逐即卸载、巡检定时器清除，location 重新启动（插件重新加载）才恢复。
+// bot 失能时没有引擎访问去唤起 location，巡检随之缺席；常驻机器需另注册看门狗任务
+//（openqq service install，与本巡检经 supervisor-election 租约选主共存）兜底。
 // 多 location 并发加载（spike 实证 3 连实例）：靠 bot 侧 try 模式文件锁仲裁——
 // 只有第一个被拉起的 bot 持锁存活，其余自动退出。
 import { Plugin } from "@opencode/plugin"
@@ -14,8 +17,10 @@ import { appendFileSync, existsSync, renameSync, statSync } from "fs"
 import { fileURLToPath } from "url"
 import { botWatchdogPaths, superviseOnce, appendWatchdogLog } from "./core/watchdog.js"
 import { startBot, pluginEntryGone, countInflight } from "./core/bot-control.js"
+import { createPatrolAuditor } from "./core/patrol-audit.js"
 import { readPackageVersion } from "./core/version-upgrade.js"
 import { runNotifyCli } from "./cli/notify.js"
+import { healWatchdogTaskFromPlugin } from "./cli/service-main.js"
 import { readDotEnvField } from "./core/bot-launcher.js"
 import { electSupervisor } from "./core/supervisor-election.js"
 import { executeQQSendFile } from "./core/send-requests.js"
@@ -58,6 +63,9 @@ export default Plugin.define({
       console.warn(message)
     }
     let timer: ReturnType<typeof setInterval> | null = null
+    // 巡检生命周期审计（统一日志）：当值实例记就绪/卸任（同进程多 location 实例各记一行），
+    // 让事后的统一日志能解释「巡检为何沉默」。
+    const audit = createPatrolAuditor(CHECK_INTERVAL_MS, appendWatchdogLog)
     const ensure = (): void => {
       try {
         // G1 卸任自检（2026-11-29 生命周期闭环）：插件 entry 文件已消失（缓存目录被移除/
@@ -67,6 +75,7 @@ export default Plugin.define({
           console.warn(
             "[opencode-qqbot] 插件 entry 已失效（缓存目录被移除/漂移）——看门狗卸任，不再拉起 bot；如需恢复请重新安装插件",
           )
+          audit.retire("entry-gone")
           if (timer) clearInterval(timer)
           return
         }
@@ -99,6 +108,7 @@ export default Plugin.define({
         // （本引导器巡检）租约选主——service 持租约时整轮让贤，连 superviseOnce
         // 都不进（零干扰）；service 停排/死亡后租约过期自动接管，双向自愈。
         if (!electSupervisor("plugin")) return
+        audit.elected()
         // 2026-11-09 重构：巡检升级为 superviseOnce（与计划任务同一监督矩阵 + 认领互斥）：
         // 优雅杀/冷却/重启强度超限 give-up 并告警，杜绝裸「杀旧拉新」循环。
         void superviseOnce({
@@ -133,6 +143,9 @@ export default Plugin.define({
     }
     ensure()
     timer = setInterval(ensure, CHECK_INTERVAL_MS)
+    // 看门狗任务自愈（只修不装）：OS 看门狗任务钉的是缓存代次绝对路径，插件更新换代次后
+    // 旧目录被清理即每轮静默失败——按当前入口重注册。未注册则不动（安装须用户显式执行）。
+    void healWatchdogTaskFromPlugin(import.meta.url, (line) => appendWatchdogLog(`[plugin] ${line}`)).catch(() => {})
 
     // qq_send_file 工具注册（2026-11-23 owner 批准）：AI 出站发文件从「QQ_SEND_FILE 魔法标记」
     // 升级为一等工具——模型在工具清单读到 schema 与精确错误，不再猜标记/猜路径。
@@ -198,6 +211,7 @@ export default Plugin.define({
     return () => {
       if (timer) clearInterval(timer)
       probeAbort?.abort()
+      audit.retire("plugin-unload")
     }
   },
 })

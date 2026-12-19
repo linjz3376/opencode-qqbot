@@ -8,6 +8,7 @@ import { renderHistory } from "./opencode/history.js"
 import { SessionManager } from "./opencode/sessions.js"
 import { sendLocalFile } from "./core/send-media.js"
 import { fileLogStatus } from "./core/file-log.js"
+import { formatSupervisorStatus, readSupervisorLease } from "./core/supervisor-election.js"
 
 const SELECTION_TTL_MS = 60_000
 
@@ -400,6 +401,7 @@ async function handleStatus(ctx: MessageContext, args: string, cmdCtx: CommandCo
     cmdCtx.watch.status(ctx.userId),
     cmdCtx.mirror.status(),
     cmdCtx.queue.summary(ctx.userId),
+    formatSupervisorStatus(readSupervisorLease()),
     logLine,
   ].join("\n")
 }
@@ -691,7 +693,7 @@ async function getDefaultModel(client: OpencodeClient): Promise<{ providerID: st
 }
 
 export async function resolveEffectiveModel(cmdCtx: CommandContext, userId: string): Promise<EffectiveModel | null> {
-  // 2026-12-01（owner 需求：当前模型实时查引擎）：绑定台账是快照——模型可在桌面端/
+  // 2026-12-19（owner 需求：当前模型实时查引擎）：绑定台账是快照——模型可在桌面端/
   // 引擎侧被切换而绑定不跟新（135 实证：/status 报 kimi、引擎实际 opencode-go/deepseek）。
   // 先回读引擎会话级设置（model 缺失时回退 assistant 消息元数据）再读绑定；
   // 引擎不可达 → 回落绑定快照 → 全局默认。
