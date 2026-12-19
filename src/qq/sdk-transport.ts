@@ -41,6 +41,12 @@ export function sdkGatewayEnabled(env: NodeJS.ProcessEnv = process.env): boolean
   return transportChoice(env) === "sdk-full"
 }
 
+/** 互动 ACK 的鉴权失败：与手写层 isAuthFailure 同口径，另认 SDK 错误对象的 HTTP 状态与业务码（401、11244）。 */
+function isAckAuthFailure(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false
+  return error.httpStatus === 401 || error.bizCode === 11244 || handwritten.isAuthFailure(error)
+}
+
 interface Role {
   appId: string
   sandbox: boolean
@@ -136,8 +142,21 @@ export function createSdkTransport(opts: SdkTransportOptions = {}): QQTransport 
       clearTokenCache: () => tokens.clearCache(gatewayOptions.appId),
       getGatewayUrl: async (token) => (await role.client.request<{ url: string }>(token, "GET", "/gateway")).url,
       acknowledge: async (interactionId) => {
-        const token = await tokens.getAccessToken(gatewayOptions.appId, gatewayOptions.clientSecret)
-        await request<void>(token, "PUT", `/interactions/${interactionId}`, { code: 0 })
+        // 与手写层同口径：每次现取 token；鉴权失败（HTTP 401、业务码 11244 或平台回「token 无效或过期」）时
+        // 清缓存重取后重试一次——失败的 ACK 未被平台受理，重试不违反「同 id 只响应一次」。
+        const send = async () => {
+          const token = await tokens.getAccessToken(gatewayOptions.appId, gatewayOptions.clientSecret)
+          tokenRole.set(token, role)
+          await request<void>(token, "PUT", `/interactions/${interactionId}`, { code: 0 })
+        }
+        try {
+          await send()
+        } catch (error) {
+          if (!isAckAuthFailure(error)) throw error
+          console.warn(`[qqbot-sdk] 互动 ACK 鉴权失败，清缓存重取后重试一次: /interactions/${interactionId}`)
+          tokens.clearCache(gatewayOptions.appId)
+          await send()
+        }
       },
       fenced,
     })
