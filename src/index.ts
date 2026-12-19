@@ -20,6 +20,7 @@ import { startBackgroundTokenRefresh, stopBackgroundTokenRefresh } from "./qq/ap
 import { createBridge, type Bridge } from "./bridge.js"
 import { waitInstanceLock, acquireInstanceLock, INSTANCE_LOCK_DISABLED_ENV, type InstanceLock } from "./core/instance-lock.js"
 import { readPackageVersion, writeRuntimeVersion } from "./core/version-upgrade.js"
+import { formatLogTimestamp } from "./core/log-time.js"
 import { createFenceGuard, installFenceGuard, readFenceAsync, FENCE_CHECK_INTERVAL_MS } from "./core/fence.js"
 
 // O1（2026-10-15）：开机竞态退避等待——桌面服务未就绪时 20s 重试、15 分钟
@@ -178,7 +179,7 @@ async function main(): Promise<void> {
     read: (path) => readFenceAsync(path),
     onFenced: (record) => {
       console.error(
-        `[index] 围栏命中：本进程 pid=${process.pid} 已被监督者围栏（${record.reason}，围栏于 ${new Date(record.at).toISOString()}），自行退出`,
+        `[index] 围栏命中：本进程 pid=${process.pid} 已被监督者围栏（${record.reason}，围栏于 ${formatLogTimestamp(new Date(record.at))}），自行退出`,
       )
       process.exit(70)
     },

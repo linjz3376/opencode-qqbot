@@ -10,6 +10,7 @@
 import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "fs"
 import { dirname, join } from "path"
 import { homedir } from "os"
+import { formatLogTimestamp } from "./log-time.js"
 import { enforceLogBudget, logLimitsFromEnv, rotateLogIfNeeded } from "./log-rotate.js"
 import { releaseLocksOfPid } from "./instance-lock.js"
 import { readRuntimeVersion, shouldUpgradeRestart } from "./version-upgrade.js"
@@ -211,16 +212,15 @@ export function isBotDown(health: BotHealth): boolean {
   return health.lockPid === null || health.pidAlive === false
 }
 
-/** 追加一行巡检日志到统一日志 ~/.openqq/openqq.log（数据目录，不是代码；
- *  2026-11-20 合并批：bot 与看门狗同文件，一眼归因全链路） */
-export function appendWatchdogLog(line: string): void {
+/** 追加一行巡检日志（数据目录，不是代码；2026-11-20 合并批：bot 与看门狗同文件，一眼归因全链路）。
+ *  时间戳口径与 bot 输出一致：跟随 OpenCode 主体配置的 timezone，未配置回退本机时区（见 log-time.ts）。 */
+export function appendWatchdogLog(line: string, logPath: string = join(homedir(), ".openqq", "openqq.log")): void {
   try {
-    const logPath = join(homedir(), ".openqq", "openqq.log")
     const limits = logLimitsFromEnv()
     if (existsSync(logPath) && statSync(logPath).size > limits.maxBytes) {
       if (rotateLogIfNeeded(logPath, limits)) enforceLogBudget(logPath, limits)
     }
-    writeFileSync(logPath, `${new Date().toISOString()} ${line}\n`, { flag: "a" })
+    writeFileSync(logPath, `${formatLogTimestamp()} ${line}\n`, { flag: "a" })
   } catch {
     /* 日志失败不阻断巡检 */
   }
@@ -492,7 +492,7 @@ export async function superviseOnce(deps: SuperviseDeps): Promise<SuperviseResul
   const audit = (line: string): void => {
     if (deps.auditLogPath) {
       try {
-        writeFileSync(deps.auditLogPath, `${new Date().toISOString()} ${line}\n`, { flag: "a" })
+        writeFileSync(deps.auditLogPath, `${formatLogTimestamp()} ${line}\n`, { flag: "a" })
         return
       } catch {
         /* fallthrough 到默认日志 */

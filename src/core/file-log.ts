@@ -13,6 +13,7 @@
 import { appendFileSync, existsSync, mkdirSync, statSync } from "fs"
 import { join } from "path"
 import { inspect } from "util"
+import { formatLogTimestamp } from "./log-time.js"
 import { enforceLogBudget, logLimitsFromEnv, rotateLogIfNeeded } from "./log-rotate.js"
 
 interface ActiveLog {
@@ -22,18 +23,10 @@ interface ActiveLog {
 
 let active: ActiveLog | null = null
 
-/** 本地时区时间戳（含偏移，如 2026-11-05T21:09:09.292+08:00）——2026-11-05 用户反馈：
- *  日志全是 UTC（Z 结尾），与本地时钟差 8 小时，排障要对表。统一改本地。 */
+/** 日志时间戳（含偏移，如 2026-11-05T21:09:09.292+08:00）：跟随 OpenCode 主体配置的 timezone，
+ *  未配置回退本机时区；口径与换算见 log-time.ts。 */
 export function formatLocalTimestamp(d = new Date()): string {
-  const pad = (n: number, w = 2): string => String(n).padStart(w, "0")
-  const offMin = -d.getTimezoneOffset() // 本地超前 UTC 的分钟数（中国 = +480）
-  const sign = offMin >= 0 ? "+" : "-"
-  const abs = Math.abs(offMin)
-  return (
-    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
-    `T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}` +
-    `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`
-  )
+  return formatLogTimestamp(d)
 }
 
 /** 当前生效的文件日志（未安装返回 null）。 */

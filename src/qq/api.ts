@@ -4,6 +4,7 @@
 // @pos:    qq层 - QQ Bot REST API 鉴权+请求封装 (Token singleflight + 后台刷新)
 import type { MessageContext } from "./types.js"
 import { fenceCheckpoint } from "../core/fence.js"
+import { formatLogTimestamp } from "../core/log-time.js"
 
 const API_BASE = "https://api.sgroup.qq.com"
 const TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
@@ -176,7 +177,7 @@ async function doFetchToken(appId: string, clientSecret: string): Promise<string
   indexToken(appId, data.access_token)
 
   const cached = tokenCache.get(appId)!
-  console.log(`[qqbot-api] Token cached for appId=${appId}, expires at: ${new Date(cached.expiresAt).toISOString()}`)
+  console.log(`[qqbot-api] Token cached for appId=${appId}, expires at: ${formatLogTimestamp(new Date(cached.expiresAt))}`)
   return cached.token
 }
 
