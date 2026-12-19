@@ -135,8 +135,13 @@ export async function handleCommand(ctx: MessageContext, cmdCtx: CommandContext)
   if (!parsed) {
     return "不是有效命令"
   }
-  // 新命令到达即作废待选择的序号列表；唯一例外是 /models <序号>（可带 #强度）——它本身就是在选
-  if (!(parsed.name === "models" && /^\d+(?:#|\s|$)/.test(parsed.args))) {
+  // 新命令到达即作废待选择的序号列表；唯一例外是「/models <序号>」且待选择的正是模型列表（可带 #强度）——
+  // 它本身就是在选。待选择的是会话列表时不清：否则 /models 2 会被当成选会话。
+  const selectingPendingModelList =
+    parsed.name === "models" &&
+    /^\d+(?:#|\s|$)/.test(parsed.args) &&
+    cmdCtx.pendingSelections.get(ctx.userId)?.type === "model"
+  if (!selectingPendingModelList) {
     cmdCtx.pendingSelections.delete(ctx.userId)
   }
 

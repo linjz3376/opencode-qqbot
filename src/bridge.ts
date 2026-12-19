@@ -3037,8 +3037,8 @@ async function maybeHandlePendingSelection(
     return null
   }
 
-  // 裸数字回复=选序号；序号后带 #强度（3#high）=选序号并指定推理强度。其余内容取消待选择、照常进聊天。
-  const numeric = /^(\d+)(?:#(\S+))?$/.exec(ctx.content.trim())
+  // 裸数字回复=选序号；序号后带 #强度（3#high）只对模型列表有意义，待选择的是会话列表时不算选择。其余内容取消待选择、照常进聊天。
+  const numeric = (pending.type === "model" ? /^(\d+)(?:#(\S+))?$/ : /^\d+$/).exec(ctx.content.trim())
   if (!numeric) {
     commandContext.pendingSelections.delete(ctx.userId)
     return null
