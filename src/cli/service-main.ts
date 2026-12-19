@@ -394,16 +394,13 @@ function reinstallViaCli(entryUrl: string, intervalMin: number | null): Promise<
       resolve("重注册失败：未找到 bun/node 运行时")
       return
     }
-    const child = spawn(
-      resolveRuntimeCommand(runtime),
-      [
-        fileURLToPath(new URL("./openqq-cli.js", entryUrl)),
-        "service",
-        "install",
-        ...(intervalMin ? ["--interval-min", String(intervalMin)] : []),
-      ],
-      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
-    )
+    const cliArgs = [
+      fileURLToPath(new URL("./openqq-cli.js", entryUrl)),
+      "service",
+      "install",
+      ...(intervalMin ? ["--interval-min", String(intervalMin)] : []),
+    ]
+    const child = spawn(resolveRuntimeCommand(runtime), cliArgs, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
     const chunks: Buffer[] = []
     child.stdout.on("data", (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
     child.stderr.on("data", (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))

@@ -22,11 +22,15 @@ function runOne(file) {
   const t0 = Date.now()
   // DEF-qqbot-20261123-1 R1：--preload 测试守卫——QQ_DATA_DIR 未设时重定向独立临时目录
   // （并发进程各拿各的 tmp，天然隔离），并断言 storageRoot 不落回 ~/.openqq（失败即停）。
-  const child = spawn(process.execPath, ["--preload", "test/guard.ts", "run", join("test", file)], { cwd: root, shell: false })
+  // 子进程形式必须是 `bun run --preload <文件> <套件>`：`bun --preload <文件> run <套件>` 在
+  // bun 1.4.x 下只打印用法并以 0 退出——套件没跑却全绿，门禁形同虚设。
+  const child = spawn(process.execPath, ["run", "--preload", "./test/guard.ts", join("test", file)], { cwd: root, shell: false })
   const tail = []
+  let printedUsage = false
   const push = (d) => {
     for (const line of d.toString().split("\n")) {
       if (!line.trim()) continue
+      if (line.startsWith("Usage: bun")) printedUsage = true
       tail.push(line)
       if (tail.length > 6) tail.shift()
     }
@@ -35,7 +39,9 @@ function runOne(file) {
   child.stderr.on("data", push)
   child.on("close", (code) => {
     running--
-    results.push({ file, code: code ?? 1, tail })
+    // 子进程打印 bun 用法 = 套件没跑：退出码即便是 0 也判失败，杜绝「没跑却全绿」
+    if (printedUsage) tail.unshift("子进程只打印了 bun 用法，套件未执行")
+    results.push({ file, code: printedUsage ? 1 : (code ?? 1), tail })
     if (code !== 0) failed++
     while (running < CONCURRENCY && next < files.length) runOne(files[next++])
     if (next >= files.length && running === 0) finish(Date.now() - t0)
