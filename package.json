@@ -51,6 +51,7 @@
   },
   "dependencies": {
     "@opencode-ai/sdk": "^1.2.20",
+    "@tencent-connect/qqbot-nodejs": "1.1.0",
     "ws": "^8.18.0"
   },
   "peerDependencies": {
@@ -73,4 +74,3 @@
     "typescript": "^5.9.0"
   }
 }
-

@@ -1,7 +1,8 @@
 // @input:  (none - raw HTTP to QQ Bot REST API)
 // @output: getAccessToken, apiRequest, sendC2CMessage, sendGroupMessage, getGatewayUrl, startBackgroundTokenRefresh,
 //          acknowledgeInteraction, isTokenFresh, isAuthFailure, clearTokenCache, getTokenStatus,
-//          addSentMessageListener, recallC2CMessage
+//          addSentMessageListener, recallC2CMessage,
+//          buildMessageBody, buildInputNotifyBody, peerPath, buildMediaUploadBody, buildMediaMessageBody
 // @pos:    qq层 - QQ Bot REST API 鉴权+请求封装 (Token singleflight + 后台刷新)
 import type { MessageContext } from "./types.js"
 import { fenceCheckpoint } from "../core/fence.js"
@@ -413,7 +414,7 @@ export interface InlineKeyboard {
   content: { rows: Array<{ buttons: KeyboardButton[] }> }
 }
 
-function buildMessageBody(
+export function buildMessageBody(
   content: string,
   msgId: string | undefined,
   msgSeq: number,
@@ -464,6 +465,16 @@ export async function sendC2CMessage(
   return response
 }
 
+/** 输入状态提示（msg_type=6）的请求体。 */
+export function buildInputNotifyBody(msgId: string | undefined, msgSeq: number, inputSecond = 60): Record<string, unknown> {
+  return {
+    msg_type: 6,
+    input_notify: { input_type: 1, input_second: inputSecond },
+    msg_seq: msgSeq,
+    ...(msgId ? { msg_id: msgId } : {}),
+  }
+}
+
 /**
  * 发送 C2C 输入状态提示，告诉用户机器人正在输入。
  */
@@ -474,17 +485,7 @@ export async function sendC2CInputNotify(
   inputSecond: number = 60,
 ): Promise<void> {
   const msgSeq = msgId ? getNextMsgSeq(msgId) : 1
-  const body = {
-    msg_type: 6,
-    input_notify: {
-      input_type: 1,
-      input_second: inputSecond,
-    },
-    msg_seq: msgSeq,
-    ...(msgId ? { msg_id: msgId } : {}),
-  }
-
-  await apiRequest(accessToken, "POST", `/v2/users/${openid}/messages`, body)
+  await apiRequest(accessToken, "POST", `/v2/users/${openid}/messages`, buildInputNotifyBody(msgId, msgSeq, inputSecond))
 }
 
 /**
@@ -556,13 +557,32 @@ export async function uploadQQMedia(
   ctx: MessageContext,
   opts: { fileType: number; fileData?: string; url?: string; fileName?: string },
 ): Promise<{ file_uuid?: string; file_info: string; ttl?: number }> {
-  const isGroup = ctx.type === "group" && ctx.groupId
+  return apiRequest(accessToken, "POST", peerPath(ctx, "files"), buildMediaUploadBody(opts))
+}
+
+/** 消息类接口路径：单聊 /v2/users/{openid}、群聊 /v2/groups/{group_openid}，后接 /messages 或 /files。 */
+export function peerPath(ctx: Pick<MessageContext, "type" | "userId" | "groupId">, suffix: "messages" | "files"): string {
+  return ctx.type === "group" && ctx.groupId ? `/v2/groups/${ctx.groupId}/${suffix}` : `/v2/users/${ctx.userId}/${suffix}`
+}
+
+/** 富媒体上传（/files）的请求体。 */
+export function buildMediaUploadBody(opts: { fileType: number; fileData?: string; url?: string; fileName?: string }): Record<string, unknown> {
   const body: Record<string, unknown> = { file_type: opts.fileType, srv_send_msg: false }
   if (opts.url) body.url = opts.url
   else if (opts.fileData) body.file_data = opts.fileData
   if (opts.fileType === MediaFileType.FILE && opts.fileName) body.file_name = opts.fileName
-  const path = isGroup ? `/v2/groups/${ctx.groupId}/files` : `/v2/users/${ctx.userId}/files`
-  return apiRequest(accessToken, "POST", path, body)
+  return body
+}
+
+/** 富媒体消息（msg_type=7）的请求体。 */
+export function buildMediaMessageBody(ctx: MessageContext, fileInfo: string, content?: string): Record<string, unknown> {
+  return {
+    msg_type: 7,
+    media: { file_info: fileInfo },
+    msg_seq: ctx.msgId ? getNextMsgSeq(ctx.msgId) : 1,
+    ...(content ? { content } : {}),
+    ...(ctx.msgId ? { msg_id: ctx.msgId } : {}),
+  }
 }
 
 /** 发送媒体消息（msg_type=7，media.file_info 引用上传结果） */
@@ -572,16 +592,7 @@ export async function sendQQMediaMessage(
   fileInfo: string,
   content?: string,
 ): Promise<MessageResponse> {
-  const isGroup = ctx.type === "group" && ctx.groupId
-  const body: Record<string, unknown> = {
-    msg_type: 7,
-    media: { file_info: fileInfo },
-    msg_seq: ctx.msgId ? getNextMsgSeq(ctx.msgId) : 1,
-    ...(content ? { content } : {}),
-    ...(ctx.msgId ? { msg_id: ctx.msgId } : {}),
-  }
-  const path = isGroup ? `/v2/groups/${ctx.groupId}/messages` : `/v2/users/${ctx.userId}/messages`
-  return apiRequest(accessToken, "POST", path, body)
+  return apiRequest(accessToken, "POST", peerPath(ctx, "messages"), buildMediaMessageBody(ctx, fileInfo, content))
 }
 
 interface BackgroundTokenRefreshOptions {

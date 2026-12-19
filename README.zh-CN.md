@@ -195,6 +195,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_INTERACTION_WATCH_SECONDS` | 12 | 常驻交互监听轮询间隔（0=关闭） |
 | `QQ_INBOUND_DEDUPE_HOURS` | 24 | 入站重放闸窗口：平台重放的同一条消息（RESUME 回补、重试）在窗口内只处理一次；处理失败会释放认领（0=关闭） |
 | `QQ_BUTTON_GROUP` | 开 | 同一张卡的按钮同组，点一个后 QQ 把其余置灰；平台拒收卡片时设 `0` 回退 |
+| `QQ_TRANSPORT` | 关 | REST 请求改经官方 SDK（`@tencent-connect/qqbot-nodejs`）的 HTTP 客户端与 Token 管理，网关仍为手写实现。设 `sdk` 开启 |
 | `QQ_BUSY_DEFAULT` | `steer` | 忙时投递默认（对齐官方 TUI「忙时 Enter steers」）：新消息并入在途回合；设 `queue` 切回客户端 FIFO 排队（旧行为） |
 | `QQ_REDISPATCH_MAX_AGE_MS` | 7200000 | 启动对账时丢失消息的自动重派窗口（0=关闭自动重派只通知；受台账 24h 清账线封顶） |
 | `QQ_ACK_RECEIPT` | 关 | 受理即回执气泡「已收到，正在处理」（调试期设 `true`/`on`/`1` 开启） |
