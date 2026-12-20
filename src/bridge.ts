@@ -130,6 +130,7 @@ export function isMirrorDigestText(text: string | null | undefined): boolean {
   }
   return value.startsWith("📋 桌面问答摘要") ||
     value.startsWith("🎯 目标续跑摘要") ||
+    value.startsWith("🤖 后台任务结果") ||
     value.startsWith("📋 摘要续") ||
     value.startsWith("🎯 摘要续")
 }

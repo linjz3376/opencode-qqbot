@@ -101,11 +101,14 @@ export function buildDigest(
   const ordered = [...messages].reverse()
 
   // A 方案第三桶（owner 2026-11-23）：回合边界消息 type=synthetic = 引擎自主注入
-  // （goal 续跑/自动化）——既非 QQ 派发也非桌面输入，实证 shape（11-23 goal 会话
-  // 消息流）：continuation 为 synthetic 型 user 消息。此类回合标「🎯 目标续跑摘要」。
+  // （goal 续跑/自动化/后台任务完成通知）——既非 QQ 派发也非桌面输入。
+  // 其中 <background-result …> 是后台 shell/子任务完成后的续跑汇报（活服务实证：
+  // 同样 type=synthetic，带 metadata.source），单列「🤖 后台任务结果」，不冒名目标续跑；
+  // 其余 synthetic 标「🎯 目标续跑摘要」。
   // kickoff 轮（引擎不打标）：边界 user 文本==goal 设定原文时同标（bot 侧标记近似）。
   let lastUserIdx = -1
   let goalDriven = false
+  let backgroundDriven = false
   for (let i = ordered.length - 1; i >= 0; i--) {
     const t = (ordered[i] as { type?: string }).type
     if (t === "user" || t === "synthetic") {
@@ -117,10 +120,13 @@ export function buildDigest(
   if (lastUserIdx < 0) return null
 
   const boundaryMsg = ordered[lastUserIdx] as { text?: string; content?: Array<{ type?: string; text?: string }> }
-  const userText = goalDriven
-    ? ""
-    : ((boundaryMsg.text ?? (boundaryMsg.content ?? []).filter((p) => p.type === "text").map((p) => p.text ?? "").join("")) ?? "").trim()
-  if (!goalDriven && goalObjective && userText && userText === goalObjective.trim()) {
+  const boundaryText = ((boundaryMsg.text ?? (boundaryMsg.content ?? []).filter((p) => p.type === "text").map((p) => p.text ?? "").join("")) ?? "").trim()
+  if (goalDriven && boundaryText.startsWith("<background-result")) {
+    goalDriven = false
+    backgroundDriven = true
+  }
+  const userText = goalDriven || backgroundDriven ? "" : boundaryText
+  if (!goalDriven && !backgroundDriven && goalObjective && userText && userText === goalObjective.trim()) {
     goalDriven = true
   }
 
@@ -136,7 +142,7 @@ export function buildDigest(
   }
   if (!answer) return null
 
-  const kind = goalDriven ? "🎯 目标续跑摘要" : "📋 桌面问答摘要"
+  const kind = goalDriven ? "🎯 目标续跑摘要" : backgroundDriven ? "🤖 后台任务结果" : "📋 桌面问答摘要"
   const lines = [
     identity
       ? `${kind} · ${clipDigestTitle(identity.title)} · ${digestSessionLabel(identity.sessionId)}`
