@@ -3076,7 +3076,9 @@ async function maybeHandlePendingSelection(
   }
 
   // 裸数字回复=选序号；序号后带 #强度（3#high）只对模型列表有意义，待选择的是会话列表时不算选择。其余内容取消待选择、照常进聊天。
-  const numeric = (pending.type === "model" ? /^(\d+)(?:#(\S+))?$/ : /^\d+$/).exec(ctx.content.trim())
+  // 两种正则都必须带捕获组：下面统一用 numeric[1] 取序号（2026-12-20 回归实证：会话分支曾写成无捕获组的 /^\d+$/，
+  // numeric[1] 为 undefined → NaN → 回复序号一律「序号无效」）。
+  const numeric = (pending.type === "model" ? /^(\d+)(?:#(\S+))?$/ : /^(\d+)$/).exec(ctx.content.trim())
   if (!numeric) {
     commandContext.pendingSelections.delete(ctx.userId)
     return null
