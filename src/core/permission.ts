@@ -217,6 +217,8 @@ export interface PermissionGateDeps {
   nudgeMs?: number
   /** 审批卡发送窗（测试注入；缺省 QQ_PERM_SEND_GRACE_MS/500ms，0=关闭） */
   sendGraceMs?: number
+  /** 轮询对账的最小槽龄（测试注入；缺省 QQ_PERM_RECONCILE_MIN_AGE_MS/20s） */
+  reconcileMinAgeMs?: number
   /** 跨重启恢复读盘入口（测试注入；缺省读 legacy 全局 pending-permissions.json） */
   loadPending?: () => Record<string, PersistedPermission>
   /** 多角色：落盘文件（缺省 legacy 全局 pending-permissions.json） */
@@ -245,6 +247,14 @@ export interface PermissionGate {
   clearIfResolved: (sessionID: string | undefined, requestID: string, reply: unknown) => boolean
   /** 请求近期已被解决（清槽/裁决/TTL）——发卡全链取消判据，防在飞死卡。 */
   wasResolvedRecently: (requestID: string) => boolean
+  /** 轮询对账（2026-12-20）：某会话在引擎侧的待审列表已取到时调用。本地仍在等的请求（展示槽、或在等的
+   *  机器人回合 waiter）已不在列表 = 已在别处处理，或 replied 事件没送到——放开 waiter 并清槽。
+   *  防误杀：连续两次取到都没有它、且已存在超过最小年龄才动手（避开 asked 刚建、列表还没跟上的竞态）。
+   *  返回放开的 waiter 数。 */
+  reconcile: (sessionId: string, pendingIds: ReadonlySet<string>, now?: number) => number
+  /** 该请求的机器人回合 waiter 是门面自行放开的（源头已解决 / 轮询对账），不是用户在 QQ 裁决：
+   *  promptAndWait 随后的 reply 404 属预期，桥接层据此不按「他端抢先处理」告警。 */
+  wasReleasedByGate: (requestID: string) => boolean
   /** 用户级清槽（2026-12-19 /stop 任务级终止闭环）：被停回合的引擎侧权限已随 abort
    *  终结，无需 reply；本地槽不清会吞该用户后续消息（审核弹窗残留）。同时记
    *  resolvedRecently 防同请求卡片复推。返回 true=确有槽被清。 */
@@ -256,13 +266,76 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
   // 多角色（2026-11-17）：审批态落盘文件可按角色注入；缺省 legacy 全局路径
   const PERSIST_FILE = deps.persistFile ?? PENDING_PERM_FILE
   const SEND_GRACE_MS = deps.sendGraceMs ?? resolvePermSendGraceMs(process.env.QQ_PERM_SEND_GRACE_MS)
+  // 轮询对账的动手门槛（2026-12-20）：连续两次列表里没有 + 已存在超过最小年龄（deps/env 可调，测试用小值）
+  const RECONCILE_MISSES = 2
+  const RECONCILE_MIN_AGE_MS =
+    deps.reconcileMinAgeMs ??
+    (() => {
+      const n = Number(process.env.QQ_PERM_RECONCILE_MIN_AGE_MS ?? "20000")
+      return Number.isFinite(n) && n >= 0 ? n : 20_000
+    })()
+  const reconcileMisses = new Map<string, number>()
+  // 在等裁决的机器人回合 waiter 登记（按 request id）。waiter 的生死只认这里，不认展示槽：
+  // 槽会被联动清槽清掉、会被同一用户的下一条审批顶掉（单一挂起槽）；以前 waiter 跟着槽一起丢，
+  // promptAndWait 从此永远卡在等裁决上，回合的回复发不出去、台账不结清
+  //（2026-12-20 16:13 回合实证：卡 41 分钟，靠僵尸收割才兜底）。
+  interface LiveWaiter {
+    userId: string
+    request: PermissionRequest
+    createdAt: number
+    resolve: (decision: PermissionDecision) => void
+    clearTimers: () => void
+  }
+  const liveWaiters = new Map<string, LiveWaiter>()
+  /** 门面自行放开（非用户裁决）的 waiter 记名：桥接层据此把紧随其后的 reply 404 当预期，不按冲突告警。 */
+  const GATE_RELEASED_TTL_MS = 5 * 60_000
+  const gateReleased = new Map<string, number>()
+  function markGateReleased(requestID: string): void {
+    gateReleased.set(requestID, Date.now() + GATE_RELEASED_TTL_MS)
+    if (gateReleased.size > 500) gateReleased.delete(gateReleased.keys().next().value as string)
+  }
+  function wasReleasedByGate(requestID: string): boolean {
+    const exp = gateReleased.get(requestID)
+    if (exp === undefined) return false
+    if (exp <= Date.now()) {
+      gateReleased.delete(requestID)
+      return false
+    }
+    return true
+  }
+  /** waiter 终态统一出口（用户裁决 / 源头已解决 / 轮询对账 / TTL）：幂等，同一 waiter 只放一次。 */
+  function settleWaiter(requestID: string, decision: PermissionDecision): boolean {
+    const w = liveWaiters.get(requestID)
+    if (!w) return false
+    liveWaiters.delete(requestID)
+    w.clearTimers()
+    w.resolve(decision)
+    return true
+  }
+  /** 放开在等的机器人回合 waiter 并记名（不是用户裁决：随后的 reply 404 属预期）。 */
+  function releaseWaiter(requestID: string, decision: PermissionDecision): boolean {
+    if (!settleWaiter(requestID, decision)) return false
+    markResolvedRecently(requestID)
+    markGateReleased(requestID)
+    console.log(`[perm] 已放开在等裁决的机器人回合 request=${requestID} 代答=${decision}`)
+    return true
+  }
+  /** 槽若还在展示该请求则清掉并唤醒队列；已被别的请求顶掉时为 no-op。 */
+  function dropSlotIfShowing(userId: string, requestID: string): void {
+    const cur = pendingPermissions.get(userId)
+    if (cur?.request.id !== requestID) return
+    clearTimers(cur)
+    pendingPermissions.delete(userId)
+    savePendingPermMap(pendingPermissions, PERSIST_FILE)
+    deps.onDecision?.(userId)
+  }
   const { client, sendReply, safeDeliver } = deps
   const pendingPermissions = new Map<string, PendingPermission>()
   // 发卡取消语义（2026-11-28 死卡竞态修复）：请求被清槽/裁决/TTL 后短 TTL 记名——
   // clearIfResolved 只能清槽，不能撤回已在飞的 sendApprovalPrompt；发卡全链据此放弃。
   const RESOLVED_RECENT_TTL_MS = 5 * 60_000
   /** 清槽时提示未投递 → 「自动关闭」回执挂起；卡若随后迟到投递成功（死卡）由发卡路径补发。 */
-  type StashedNotice = { label: string; origin?: PermOrigin; ctx: MessageContext }
+  type StashedNotice = { text: string; ctx: MessageContext }
   const resolvedRecently = new Map<string, { exp: number; notice?: StashedNotice }>()
   function markResolvedRecently(requestID: string): void {
     const prev = resolvedRecently.get(requestID)
@@ -297,10 +370,7 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
     if (!e?.notice) return
     const n = e.notice
     e.notice = undefined
-    void safeDeliver(
-      n.ctx,
-      `🔄 审批 ${requestID.slice(-8)} 已由${n.origin === "bot" ? "机器人回合侧" : "桌面端"}处理（${n.label}），QQ 审批自动关闭`,
-    ).catch(() => {})
+    void safeDeliver(n.ctx, n.text).catch(() => {})
   }
   /** 发送窗：给 replied/resolve 一个取消在飞发卡的窗口；仅 SEND_GRACE_MS>0 才等待，0 保持原同步路径。 */
   async function waitSendGrace(): Promise<void> {
@@ -352,45 +422,72 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
   }
 
   // promptAndWait 的 onPermission 回调：推 QQ 审批菜单，挂起等待用户回复。
-  // 只有 用户回复 或 30 分钟 TTL 会 resolve —— 后者自动拒绝，避免永久挂起。
+  // resolve 的四条路径：用户回复 / 30 分钟 TTL 自动拒绝 / 源头已处理（联动清槽按源头裁决代答）/
+  // 轮询对账（引擎侧已无此请求）。后三条都经 settleWaiter，waiter 不会无人放开。
   function waitForDecision(
     ctx: MessageContext,
     request: PermissionRequest,
     mainSessionId: string,
   ): Promise<PermissionDecision> {
     return new Promise<PermissionDecision>((resolve) => {
+      const userId = ctx.userId
+      let timer: ReturnType<typeof setTimeout> | null = null
+      let alertTimer: ReturnType<typeof setTimeout> | null = null
+      // waiter 进登记：此后无论展示槽被清掉还是被顶掉，放开路径（用户裁决/源头已解决/轮询对账/TTL）都找得到它。
+      const chained = liveWaiters.get(request.id) // 同请求已有在等的 waiter（罕见）：一并放开，不丢
+      liveWaiters.set(request.id, {
+        userId,
+        request,
+        createdAt: Date.now(),
+        resolve: (decision) => {
+          resolve(decision)
+          chained?.resolve(decision)
+        },
+        clearTimers: () => {
+          if (timer) clearTimeout(timer)
+          if (alertTimer) clearTimeout(alertTimer)
+        },
+      })
+      const settle = (decision: PermissionDecision) => settleWaiter(request.id, decision)
+      // TTL 到点只认登记（不认槽——槽可能已被别的审批顶掉）；槽若还展示本请求则一并清掉
+      const armTimers = (): void => {
+        if (timer) clearTimeout(timer)
+        if (alertTimer) clearTimeout(alertTimer)
+        alertTimer = startNudgeTimer(userId, request.id, ctx)
+        timer = setTimeout(() => {
+          if (!liveWaiters.has(request.id)) return
+          markResolvedRecently(request.id)
+          dropSlotIfShowing(userId, request.id)
+          settleWaiter(request.id, "reject")
+          // 2026-11-04 修复（DEF-qqbot-20261104-3）：超时回执改走 safeDeliver——
+          // 原裸 sendReply 投递失败被 .catch 静默吞掉，用户收不到任何超时通知。
+          void safeDeliver(ctx, "审批超时（30 分钟），已自动拒绝该权限请求").catch(() => {})
+        }, PERM_PROMPT_TTL_MS)
+        timer.unref?.() // 不阻塞进程退出（测试链收尾；生产为长驻进程无影响）
+      }
       // DEF-qqbot-20261112-3（2026-11-12 ZERO3 实测双卡实证）：SSE 即时推送路径
       // （flushPermPush→pushExternal）可能已为同一请求建槽推卡——promptAndWait 轮询
       // 路径随后发现同请求再进 waitForDecision 时，必须收养既有槽（换真 resolver、
       // 刷 TTL、清 restored），绝不再推第二张卡。修复前轮询失明掩盖了该竞态。
-      const existing = pendingPermissions.get(ctx.userId)
+      const existing = pendingPermissions.get(userId)
       if (existing && existing.request.id === request.id) {
         clearTimers(existing)
+        armTimers()
         const adopted: PendingPermission = {
           ...existing,
-          resolve,
+          resolve: settle,
           mainSessionId,
           ctx,
           createdAt: Date.now(),
           restored: false, // 收养后裁决走 entry.resolve（真 waiter），非直连 reply
-          directory: deps.directoryOf?.(ctx.userId),
+          directory: deps.directoryOf?.(userId),
           origin: "bot",
+          timer,
+          alertTimer,
         }
-        adopted.alertTimer = startNudgeTimer(ctx.userId, request.id, ctx)
-        adopted.timer = setTimeout(() => {
-          if (pendingPermissions.get(ctx.userId)?.request.id === request.id) {
-            markResolvedRecently(request.id)
-            pendingPermissions.delete(ctx.userId)
-            savePendingPermMap(pendingPermissions, PERSIST_FILE)
-            deps.onDecision?.(ctx.userId) // TTL 自动拒绝也要唤醒被守卫挡回的队列
-            resolve("reject")
-            void safeDeliver(ctx, "审批超时（30 分钟），已自动拒绝该权限请求").catch(() => {})
-          }
-        }, PERM_PROMPT_TTL_MS)
-        adopted.timer.unref?.()
-        pendingPermissions.set(ctx.userId, adopted)
+        pendingPermissions.set(userId, adopted)
         savePendingPermMap(pendingPermissions, PERSIST_FILE)
-        console.log(`[perm] 同请求收养既有审批槽（不重复推卡）user=${ctx.userId.slice(0, 8)}… request=${request.id}`)
+        console.log(`[perm] 同请求收养既有审批槽（不重复推卡）user=${userId.slice(0, 8)}… request=${request.id}`)
         return
       }
       const createdAt = Date.now()
@@ -398,33 +495,21 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
       // 计时器——SSE pushExternal 先建的 external 槽被本 waiter 覆写后，其 TTL/告警
       // 计时器仍按同 request.id 挂表，30min 到点会误删新 waiter 槽、把正在等的
       // 回合自动拒绝（旧 restored 槽 resolve 为 noop，无需代答）。
-      const stale = pendingPermissions.get(ctx.userId)
+      // 旧槽若是在等裁决的另一回合 waiter（同一用户两条 lane 同时要审批）：只顶展示槽，
+      // 它的 waiter 仍在登记里，由 TTL / 联动清槽 / 轮询对账放开，不随槽丢失。
+      const stale = pendingPermissions.get(userId)
       if (stale) clearTimers(stale)
-      const alertTimer = startNudgeTimer(ctx.userId, request.id, ctx)
-      const timer = setTimeout(() => {
-        if (pendingPermissions.get(ctx.userId)?.request.id === request.id) {
-          markResolvedRecently(request.id)
-          pendingPermissions.delete(ctx.userId)
-          savePendingPermMap(pendingPermissions, PERSIST_FILE)
-          deps.onDecision?.(ctx.userId) // TTL 自动拒绝也要唤醒被守卫挡回的队列
-          resolve("reject")
-          // 2026-11-04 修复（DEF-qqbot-20261104-3）：超时回执改走 safeDeliver——
-          // 原裸 sendReply 投递失败被 .catch 静默吞掉，用户收不到任何超时通知。
-          void safeDeliver(ctx, "审批超时（30 分钟），已自动拒绝该权限请求").catch(() => {})
-        }
-      }, PERM_PROMPT_TTL_MS)
-      timer.unref?.() // 不阻塞进程退出（测试链收尾；生产为长驻进程无影响）
-
-      pendingPermissions.set(ctx.userId, {
+      armTimers()
+      pendingPermissions.set(userId, {
         request,
         mainSessionId,
-        resolve,
+        resolve: settle,
         timer,
         alertTimer,
         ctx,
         createdAt,
         origin: "bot", // 机器人自己回合的权限（bridge onPermission 直答路径）
-        directory: deps.directoryOf?.(ctx.userId),
+        directory: deps.directoryOf?.(userId),
       })
       savePendingPermMap(pendingPermissions, PERSIST_FILE) // O2：落盘，重启不丢
       // A 项（2026-10-29）：卡片按钮优先，发送失败降级文字菜单；两者都失败
@@ -587,8 +672,14 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
     origin: PermOrigin = "external",
   ): void {
     if (pendingPermissions.get(userId)?.request.id === request.id) return
-    // 单一挂起槽：新审批取代旧槽
+    // 单一挂起槽：新审批取代旧槽——但在等裁决的机器人回合槽不能顶：顶掉等于丢掉它的 resolve 与
+    // TTL 计时器，promptAndWait 从此永远卡在等裁决上，回合的回复发不出去（2026-12-20 16:13 回合实证）。
+    // 等它被裁决/对账放开后，轮询兜底会再推这条外部审批。
     const prev = pendingPermissions.get(userId)
+    if (prev && !prev.restored) {
+      console.log(`[perm] 外部审批不顶替在等裁决的机器人回合槽 user=${userId.slice(0, 8)}… request=${request.id}`)
+      return
+    }
     if (prev) clearTimers(prev)
 
     const alertTimer = startNudgeTimer(userId, request.id, ctx)
@@ -663,47 +754,101 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
   // 联动清槽（2026-11-09）：SSE permission.replied={sessionID,requestID,reply} 到达时，
   // 若该 requestID 在挂起槽中（无论来源 bot/external），清槽 + QQ 回执「源头已处理」，
   // 并唤醒队列。返回 true=确有槽被清；无匹配槽返回 false（正常：QQ 已先裁决 兜底 TTL 已走）。
+  /** 源头的裁决 → 本地 waiter 的代答值（随后 promptAndWait 的 reply 会因请求已不在而 404，桥接层按门面放行处理，不告警）。 */
+  function decisionOfReply(reply: unknown): PermissionDecision {
+    return reply === "always" ? "always" : reply === "allow" || reply === "once" ? "once" : "reject"
+  }
+
+  /** 清展示槽的统一出口（联动清槽 / 轮询对账共用）：只管槽与回执；waiter 不在这里放开（waiter 只认登记）。 */
+  function releaseSlot(uid: string, e: PendingPermission, reply: unknown, why: string): void {
+    markResolvedRecently(e.request.id)
+    clearTimers(e)
+    pendingPermissions.delete(uid)
+    savePendingPermMap(pendingPermissions, PERSIST_FILE)
+    deps.onDecision?.(uid) // 槽清空即唤醒该用户队列（与裁决/TTL 同口径）
+    const label =
+      reply === "allow" || reply === "once"
+        ? "允许（本次）"
+        : reply === "always"
+          ? "总是允许"
+          : reply === "reject"
+            ? "拒绝"
+            : undefined
+    const receipt = label
+      ? `🔄 审批 ${e.request.id.slice(-8)} 已由${e.origin === "bot" ? "机器人回合侧" : "桌面端"}处理（${label}），QQ 审批自动关闭`
+      : `🔄 审批 ${e.request.id.slice(-8)} 已在别处处理，QQ 审批自动关闭`
+    console.log(`[perm] 联动清槽（${why}）：uid=${uid.slice(0, 8)}… request=${e.request.id} reply=${String(reply)}`)
+    // 2026-11-28：「自动关闭」回执只在提示实际投递后发出——无卡可关时发回执属误报（owner 实证）。
+    // 提示未投递则挂起：卡若随后迟到投递成功（死卡）由 markPromptDelivered 补发；始终未投递则静默。
+    // resumedFromDisk 保持保守旧行为（重启前可能确有旧卡）。
+    if (e.promptDelivered || e.resumedFromDisk) {
+      void safeDeliver(e.ctx, receipt).catch(() => {})
+    } else {
+      const r = resolvedRecently.get(e.request.id)
+      if (r) r.notice = { text: receipt, ctx: e.ctx }
+      console.log(`[perm] 提示未投递（无卡可关），自动关闭回执挂起 request=${e.request.id}`)
+    }
+  }
+
   function clearIfResolved(sessionID: string | undefined, requestID: string, reply: unknown): boolean {
-    for (const [uid, entry] of pendingPermissions) {
+    let hit = false
+    // ① 在等的机器人回合 waiter（不论它的展示槽还在不在）→ 按源头裁决代答放开。
+    //    以前只清槽不放开：waiter 的 resolve 与 TTL 计时器随槽一起丢，promptAndWait 永远卡住
+    //   （2026-12-20 16:13 回合实证：桌面端允许后回合早已结束，回复 41 分钟发不出去）。
+    const w = liveWaiters.get(requestID)
+    if (w && !(sessionID && w.request.sessionID && sessionID !== w.request.sessionID)) {
+      hit = releaseWaiter(requestID, decisionOfReply(reply)) || hit
+    }
+    // ② 展示槽（waiter 槽 / 外部槽）→ 清槽 + 回执
+    for (const [uid, entry] of [...pendingPermissions]) {
       if (entry.request.id !== requestID) continue
       if (sessionID && entry.request.sessionID && sessionID !== entry.request.sessionID) continue
-      const e = entry
-      markResolvedRecently(requestID)
-      clearTimers(e)
-      pendingPermissions.delete(uid)
-      savePendingPermMap(pendingPermissions, PERSIST_FILE)
-      deps.onDecision?.(uid) // 槽清空即唤醒该用户队列（与裁决/TTL 同口径）
-      const label =
-        reply === "allow" || reply === "once"
-          ? "允许（本次）"
-          : reply === "always"
-            ? "总是允许"
-            : reply === "reject"
-              ? "拒绝"
-              : `已处理（${String(reply ?? "未知")}）`
-      console.log(`[perm] 联动清槽（源头已解决）：uid=${uid.slice(0, 8)}… request=${requestID} reply=${String(reply)}`)
-      // 2026-11-28：「自动关闭」回执只在提示实际投递后发出——无卡可关时发回执属误报（owner 实证）。
-      // 提示未投递则挂起：卡若随后迟到投递成功（死卡）由 markPromptDelivered 补发；始终未投递则静默。
-      // resumedFromDisk 保持保守旧行为（重启前可能确有旧卡）。
-      if (e.promptDelivered || e.resumedFromDisk) {
-        void safeDeliver(
-          e.ctx,
-          `🔄 审批 ${requestID.slice(-8)} 已由${e.origin === "bot" ? "机器人回合侧" : "桌面端"}处理（${label}），QQ 审批自动关闭`,
-        ).catch(() => {})
-      } else {
-        const r = resolvedRecently.get(requestID)
-        if (r) r.notice = { label, origin: e.origin, ctx: e.ctx }
-        console.log(`[perm] 提示未投递（无卡可关），自动关闭回执挂起 request=${requestID}`)
-      }
-      return true
+      releaseSlot(uid, entry, reply, "源头已解决")
+      hit = true
     }
-    return false
+    return hit
+  }
+
+  /** 轮询对账：引擎侧已无此请求（连续两次取到都没有、且已过最小年龄）→ 放开 waiter、清槽。
+   *  代答取「拒绝」：对账只见「请求不在了」、见不到源头的裁决；万一误判（请求其实还在），reply 会真被受理，
+   *  按拒绝收尾与 30 分钟 TTL 自动拒绝同一口径（宁拒勿放）。 */
+  function reconcile(sessionId: string, pendingIds: ReadonlySet<string>, now: number = Date.now()): number {
+    let released = 0
+    // 该会话本地仍在等的请求 = 展示槽 ∪ 在等的 waiter（槽被顶掉时只剩 waiter）
+    const local = new Map<string, { userId: string; createdAt: number }>()
+    for (const [uid, entry] of pendingPermissions) {
+      if (entry.request.sessionID === sessionId) local.set(entry.request.id, { userId: uid, createdAt: entry.createdAt })
+    }
+    for (const [id, w] of liveWaiters) {
+      if (w.request.sessionID === sessionId && !local.has(id)) local.set(id, { userId: w.userId, createdAt: w.createdAt })
+    }
+    for (const [id, info] of local) {
+      if (pendingIds.has(id)) {
+        reconcileMisses.delete(id)
+        continue
+      }
+      const misses = (reconcileMisses.get(id) ?? 0) + 1
+      reconcileMisses.set(id, misses)
+      if (misses < RECONCILE_MISSES || now - info.createdAt < RECONCILE_MIN_AGE_MS) continue
+      reconcileMisses.delete(id)
+      if (releaseWaiter(id, "reject")) released++
+      const cur = pendingPermissions.get(info.userId)
+      if (cur?.request.id === id) releaseSlot(info.userId, cur, undefined, "轮询对账，引擎侧已无此请求")
+    }
+    return released
   }
 
   /** 用户级清槽（/stop 任务级终止闭环）：被停回合的引擎侧权限已随 abort 终结，
    *  本地槽不清会吞该用户后续消息（审核弹窗残留）。清槽 + 记 resolvedRecently
    *  （防同请求卡片复推）+ 唤醒队列。返回 true=确有槽被清。 */
   function clearUserSlot(userId: string): boolean {
+    // 该用户在等的 waiter 随 /stop 一并作废（不放开）：被停回合的处理链保持 /stop 后即悬挂的现状，
+    // 不因 TTL/对账晚到的放行而续跑收尾。
+    for (const [id, w] of [...liveWaiters]) {
+      if (w.userId !== userId) continue
+      liveWaiters.delete(id)
+      w.clearTimers()
+    }
     const entry = pendingPermissions.get(userId)
     if (!entry) return false
     clearTimers(entry)
@@ -722,6 +867,8 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
     restore,
     pushExternal: pushExternalImpl,
     clearIfResolved,
+    reconcile,
+    wasReleasedByGate,
     clearUserSlot,
     wasResolvedRecently,
   }

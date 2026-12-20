@@ -80,7 +80,8 @@ export interface PromptAndWaitOptions extends PromptOptions {
   onPermissionReplied?: (decision: PermissionDecision) => void
   // reply 404 = 请求已在其他端（桌面/引擎自动放行）被处理：不致命，任务继续。
   // 2026-11-07：回调带裁决值——「拒绝」遇 404 说明动作可能已执行，须告警（DEF-qqbot-20261107-1）。
-  onPermissionConflict?: (decision: PermissionDecision) => void
+  // 2026-12-20：回调带请求本身——裁决若来自审批门面的代答（桌面端已处理/轮询对账放开），调用方据此不告警。
+  onPermissionConflict?: (decision: PermissionDecision, request?: PermissionRequest) => void
 }
 
 export interface MessagePart {
@@ -662,7 +663,7 @@ export function createClient(baseUrl: string): OpencodeClient {
               })
               if (replyRes.status === 404) {
                 // 债务D2：请求已被其他端（桌面）先处理——不是错误，任务继续
-                options?.onPermissionConflict?.(decision)
+                options?.onPermissionConflict?.(decision, request)
               } else {
                 await json(replyRes)
                 options?.onPermissionReplied?.(decision)

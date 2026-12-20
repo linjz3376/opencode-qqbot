@@ -848,7 +848,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           },
           // 续作路径降级：冲突即时告警保留，10 分钟零进展保险网不再叠加
           // （原 dispatch 路径的完整保险网不受影响）。
-          onPermissionConflict: (decision) => {
+          onPermissionConflict: (decision, req) => {
+            if (req && perm.wasReleasedByGate(req.id)) return // 门面已按源头/对账放开，404 属预期
             const notice = formatPermissionConflictNotice(decision)
             if (notice) void safeDeliver(ctx, notice)
           },
@@ -1315,8 +1316,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       // 可能映射 QQ 用户（usersOfSession），未绑定会话的待审本就不该推 QQ。
       {
         const seen = new Map<string, PermissionRequest>()
+        const entries = sessions.all() // 列表与条目按同一份快照对位（轮询对账用）
         const lists = await Promise.all(
-          sessions.all().map((entry) =>
+          entries.map((entry) =>
             client.permission.forSession(entry.sessionId).then(
               (res) => {
                 notePollResult(entry.userId, entry.sessionId, true)
@@ -1329,6 +1331,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             ),
           ),
         )
+        // 轮询对账（2026-12-20）：取到的待审列表里已没有本地仍在等的请求（展示槽 / 在等裁决的机器人回合 waiter）
+        // = 已在别处处理（桌面端/引擎/账号规则）或 replied 事件没送到——放开该回合并清槽。否则它的回复永远
+        // 发不出去（16:13 回合实证：卡 41 分钟，靠僵尸收割才兜底）。取列表失败或形状异常的会话不对账（fail-open）。
+        for (let i = 0; i < entries.length; i++) {
+          const data = lists[i]?.data
+          if (!Array.isArray(data)) continue
+          perm.reconcile(entries[i].sessionId, new Set(data.map((req) => req.id)))
+        }
         for (const res of lists) {
           for (const req of res?.data ?? []) {
             if (!seen.has(req.id)) seen.set(req.id, req)
@@ -2570,7 +2580,13 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
               : `已${DECISION_LABELS[d]}，AI 将继续执行…`
             void safeDeliver(ctx, text)
           },
-          onPermissionConflict: (decision) => {
+          onPermissionConflict: (decision, req) => {
+            // 门面自行放开的 waiter（桌面端已处理 / 轮询对账引擎侧已无此请求）：reply 404 属预期，
+            // 不是用户点了裁决却被抢先——「拒绝却 404」告警与 10 分钟保险网都不该发。
+            if (req && perm.wasReleasedByGate(req.id)) {
+              console.log(`[bridge] 审批冲突（门面已放开，源头已处理），任务继续 msgId=${shortId(ctx.msgId)} request=${req.id}`)
+              return
+            }
             // 债务D2：请求已被其他端（桌面/自动规则）先处理——不是错误，任务继续。
             // 2026-11-05 实证修正：立即告警是净噪音（用户点击后任务正常完成仍收到
             // "状态不明请重发"的恐吓文案）。改为 10 分钟零进展保险网——届时会话仍
