@@ -123,12 +123,16 @@ if (missingInstalled.length > 0) {
 //    因此安装态 package.json 用最小形态指根 index.js（npm 包内的 exports→dist 不受影响，
 //    走 plugins 数组解析的 npm 用户照常用 dist bundle）。
 import { writeFileSync } from "fs"
+// 带上 version：bot 的 /status 版本行与看门狗的运行版本记录都从 dist 向上找 package.json 的 version，
+// 精简形态缺了它，运行时只能报「版本未知」（2026-12-20 v0.3.32 发版后实测；npm 安装的插件目录是真包，不受影响）。
+const packedVersion = JSON.parse(readFileSync(join(targetDir, "package.json"), "utf8")).version
 writeFileSync(
   join(targetDir, "package.json"),
   JSON.stringify(
     {
       name: "opencode-qqbot",
       type: "module",
+      ...(typeof packedVersion === "string" && packedVersion ? { version: packedVersion } : {}),
       exports: { ".": "./index.js" },
     },
     null,
