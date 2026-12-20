@@ -72,6 +72,31 @@ async function carryOutRecall(ctx: MessageContext, messageId: string, getToken: 
   await getTransport().recallC2CMessage(await getToken(), ctx.userId, messageId)
 }
 
+/** 尽力撤回本机器人刚发出的单聊消息（如桌面端先审后的审批卡）：
+ *  非单聊、无明确消息 id、未命中已发索引、超平台 2 分钟时限或接口报错，一律返回 false（不抛错），
+ *  由调用方降级补发文字回执。 */
+export async function tryRecallSentMessage(
+  ctx: MessageContext,
+  messageId: string,
+  getToken: () => Promise<string>,
+  opts: {
+    sentIndex?: SentIndex
+    recall?: (ctx: MessageContext, messageId: string) => Promise<void>
+    now?: () => number
+  } = {},
+): Promise<boolean> {
+  if (ctx.type !== "c2c" || !messageId) return false
+  const now = opts.now ?? Date.now
+  const rec = (opts.sentIndex ?? getSentIndex()).find(sentTargetOf(ctx), messageId)
+  if (!rec || now() - rec.at > RECALL_WINDOW_MS) return false
+  try {
+    await (opts.recall ?? ((c, id) => carryOutRecall(c, id, getToken)))(ctx, messageId)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export interface RecallRequestConsumerOptions {
   /** 消费目录（按角色隔离）；缺省 recallRequestsDirFor(appId) */
   dir?: string

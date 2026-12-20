@@ -49,6 +49,8 @@ export interface PendingPermission {
   /** DEF-qqbot-20261112-1：裁决 reply 的 x-opencode-directory 值（建槽时快照；
    *  引擎待审批按 location 实例分仓，裁决/超时拒答不带目录会对项目会话 404） */
   directory?: string
+  /** 已投递审批卡的 QQ 消息 id（仅卡片通道记录；文字菜单无 id 时撤回按不可用降级回执） */
+  promptMessageId?: string
 }
 
 /** 审批发起来源（卡片/文字菜单标注 + 联动清槽决策用） */
@@ -161,6 +163,8 @@ export type PersistedPermission = {
   origin?: PermOrigin
   /** 建槽时快照的项目目录（跨重启恢复直连 reply 仍按原会话 location 路由） */
   directory?: string
+  /** 已投递审批卡的 QQ 消息 id（桌面端先审时精确撤回用） */
+  promptMessageId?: string
 }
 
 function loadPendingPermMap(file: string = PENDING_PERM_FILE): Record<string, PersistedPermission> {
@@ -195,6 +199,7 @@ function savePendingPermMap(m: ReadonlyMap<string, PendingPermission>, file: str
         ctx: e.ctx,
         ...(e.origin ? { origin: e.origin } : {}),
         ...(e.directory ? { directory: e.directory } : {}),
+        ...(e.promptMessageId ? { promptMessageId: e.promptMessageId } : {}),
       }
     }
     writeFileSync(file, JSON.stringify(out))
@@ -215,7 +220,11 @@ export interface PermissionGateDeps {
     mainSessionId: string,
     origin?: PermOrigin,
     isCancelled?: () => boolean,
+    onSentId?: (messageId: string) => void,
   ) => Promise<boolean>
+  /** 桌面端先审/轮询对账清槽时撤回已投递的单聊审批卡：true=已撤回（不再发「自动关闭」回执），
+   *  false=群聊/超 2 分钟/无 id/撤回失败（调用方补发原回执）。 */
+  recallPrompt?: (ctx: MessageContext, messageId: string) => Promise<boolean>
   /** 槽位清空的唤醒钩子（用户裁决/TTL 自动拒绝均触发）：审批挂起期间 drainQueue 被守卫
    *  挡回，裁决后须由调用方重新放行队列——否则挂起期间入队的消息要等用户再发一条才动
    *  （2026-11-05 举一反三：permission 域的"终态无人唤醒"漏洞）。 */
@@ -347,7 +356,7 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
   // clearIfResolved 只能清槽，不能撤回已在飞的 sendApprovalPrompt；发卡全链据此放弃。
   const RESOLVED_RECENT_TTL_MS = 5 * 60_000
   /** 清槽时提示未投递 → 「自动关闭」回执挂起；卡若随后迟到投递成功（死卡）由发卡路径补发。 */
-  type StashedNotice = { text: string; ctx: MessageContext }
+  type StashedNotice = { text: string; ctx: MessageContext; messageId?: string }
   const resolvedRecently = new Map<string, { exp: number; notice?: StashedNotice }>()
   function markResolvedRecently(requestID: string): void {
     const prev = resolvedRecently.get(requestID)
@@ -374,15 +383,33 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
     }
     return true
   }
-  /** 提示（卡片/文字菜单）实际投递后置标；若清槽回执因「无卡可关」被挂起且卡已迟到投递，补发回执。 */
-  function markPromptDelivered(userId: string, requestID: string): void {
+  /** 桌面端先审/对账清槽的提示收尾：有明确卡片消息 id 时先尝试撤回——撤回成功不补发任何消息；
+   *  不可撤回或撤回失败（群聊、超 2 分钟、接口报错）才补发「🔄 审批 xxx … QQ 审批自动关闭」。 */
+  async function finishResolvedPrompt(ctx: MessageContext, messageId: string | undefined, receipt: string): Promise<void> {
+    if (messageId && deps.recallPrompt) {
+      try {
+        if (await deps.recallPrompt(ctx, messageId)) {
+          console.log(`[perm] 审批提示已撤回，不补发自动关闭回执 msg=${messageId.slice(0, 12)}…`)
+          return
+        }
+      } catch {
+        /* 撤回异常按失败处理，落到补发回执 */
+      }
+    }
+    await safeDeliver(ctx, receipt).catch(() => {})
+  }
+  /** 提示（卡片/文字菜单）实际投递后置标；若清槽回执因「无卡可关」被挂起且卡已迟到投递，先尝试撤回、失败再补发回执。 */
+  function markPromptDelivered(userId: string, requestID: string, messageId?: string): void {
     const cur = pendingPermissions.get(userId)
-    if (cur?.request.id === requestID) cur.promptDelivered = true
+    if (cur?.request.id === requestID) {
+      cur.promptDelivered = true
+      if (messageId) cur.promptMessageId = messageId
+    }
     const e = resolvedRecently.get(requestID)
     if (!e?.notice) return
     const n = e.notice
     e.notice = undefined
-    void safeDeliver(n.ctx, n.text).catch(() => {})
+    void finishResolvedPrompt(n.ctx, messageId ?? n.messageId, n.text)
   }
   /** 发送窗：给 replied/resolve 一个取消在飞发卡的窗口；仅 SEND_GRACE_MS>0 才等待，0 保持原同步路径。 */
   async function waitSendGrace(): Promise<void> {
@@ -451,10 +478,19 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
         return
       }
     }
+    let sentCardId: string | undefined
     const sentByCard = deps.sendApprovalPrompt
-      ? await deps.sendApprovalPrompt(ctx, request, mainSessionId, origin, isCancelled).catch(() => false)
+      ? await deps.sendApprovalPrompt(ctx, request, mainSessionId, origin, isCancelled, (id) => {
+          sentCardId = id
+        }).catch(() => false)
       : false
-    if (sentByCard) markPromptDelivered(userId, request.id)
+    if (sentByCard) {
+      if (sentCardId && pendingPermissions.get(userId)?.request.id === request.id) {
+        entry.promptMessageId = sentCardId
+        savePendingPermMap(pendingPermissions, PERSIST_FILE)
+      }
+      markPromptDelivered(userId, request.id, sentCardId)
+    }
     if (isCancelled()) {
       console.log(`[perm] 发卡途中槽被清：卡片将迟到（死卡，平台无撤回），request=${request.id}`)
       return
@@ -686,6 +722,7 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
         resumedFromDisk: true, // DEF-qqbot-20261110-7：真跨重启条目，裁决后补回执
         ...(e.origin ? { origin: e.origin } : {}),
         directory,
+        ...(e.promptMessageId ? { promptMessageId: e.promptMessageId } : {}),
       }
       pendingPermissions.set(uid, entry)
       savePendingPermMap(pendingPermissions, PERSIST_FILE)
@@ -783,10 +820,10 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
     // 提示未投递则挂起：卡若随后迟到投递成功（死卡）由 markPromptDelivered 补发；始终未投递则静默。
     // resumedFromDisk 保持保守旧行为（重启前可能确有旧卡）。
     if (e.promptDelivered || e.resumedFromDisk) {
-      void safeDeliver(e.ctx, receipt).catch(() => {})
+      void finishResolvedPrompt(e.ctx, e.promptMessageId, receipt)
     } else {
       const r = resolvedRecently.get(e.request.id)
-      if (r) r.notice = { text: receipt, ctx: e.ctx }
+      if (r) r.notice = { text: receipt, ctx: e.ctx, ...(e.promptMessageId ? { messageId: e.promptMessageId } : {}) }
       console.log(`[perm] 提示未投递（无卡可关），自动关闭回执挂起 request=${e.request.id}`)
     }
   }

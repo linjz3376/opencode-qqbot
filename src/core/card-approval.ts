@@ -142,6 +142,8 @@ export async function sendApprovalCard(
   mainSessionId: string,
   origin?: PermOrigin,
   isCancelled?: () => boolean,
+  /** 卡片投递成功后回传 QQ 消息 id（供桌面端先审时精确撤回，不猜最近一条） */
+  onSentId?: (messageId: string) => void,
 ): Promise<boolean> {
   try {
     const token = await getTransport().getAccessToken(deps.appId, deps.clientSecret)
@@ -157,11 +159,11 @@ export async function sendApprovalCard(
       console.log(`[card-approval] 发卡取消：请求已解决 user=${ctx.userId.slice(0, 8)}… request=${request.id}`)
       return false
     }
-    if (ctx.type === "group" && ctx.groupId) {
-      await getTransport().sendGroupMessage(token, ctx.groupId, text, ctx.msgId, undefined, true, keyboard)
-    } else {
-      await getTransport().sendC2CMessage(token, ctx.userId, text, ctx.msgId, undefined, true, keyboard)
-    }
+    const res =
+      ctx.type === "group" && ctx.groupId
+        ? await getTransport().sendGroupMessage(token, ctx.groupId, text, ctx.msgId, undefined, true, keyboard)
+        : await getTransport().sendC2CMessage(token, ctx.userId, text, ctx.msgId, undefined, true, keyboard)
+    if (typeof res?.id === "string" && res.id) onSentId?.(res.id)
     console.log(`[card-approval] 审批卡片已发送 user=${ctx.userId.slice(0, 8)}… request=${request.id}`)
     return true
   } catch (error) {

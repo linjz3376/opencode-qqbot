@@ -109,7 +109,7 @@ import { messageFingerprint } from "./core/inbound-dedupe.js"
 import { isPidAlive } from "./core/watchdog.js"
 import { extractSendFileMarkers, sendLocalFile } from "./core/send-media.js"
 import { startSendRequestConsumer } from "./core/send-requests.js"
-import { startRecallRequestConsumer } from "./core/recall-requests.js"
+import { startRecallRequestConsumer, tryRecallSentMessage } from "./core/recall-requests.js"
 import { getSentIndex, recordSentReceipt, sentTargetOf } from "./core/sent-index.js"
 import { createExternalTurnLog, externalTurnLogFile } from "./core/external-turns.js"
 import type { InteractionEvent } from "./qq/types.js"
@@ -1160,7 +1160,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     },
     // A 项：审批卡片发送（失败自动降级文字菜单，permission 域内处理）；origin 穿透到卡片正文；
     // isCancelled 穿透到发送层——token 后/QQ API 前再查，死卡不发。
-    sendApprovalPrompt: (ctx, request, mainSessionId, origin, isCancelled) =>
+    sendApprovalPrompt: (ctx, request, mainSessionId, origin, isCancelled, onSentId) =>
       sendApprovalCard(
         { appId: config.qq.appId, clientSecret: config.qq.clientSecret },
         ctx,
@@ -1168,7 +1168,11 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         mainSessionId,
         origin,
         isCancelled,
+        onSentId,
       ),
+    // 桌面端先审/对账清槽：单聊 2 分钟内有明确卡片 id 则撤回（成功不补消息），失败补发原回执
+    recallPrompt: (ctx, messageId) =>
+      tryRecallSentMessage(ctx, messageId, () => getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret)),
     // 多角色：审批态按角色分文件（缺省 legacy 全局）
     persistFile: storageAppId ? roleFile("pending-permissions.json") : undefined,
   })
