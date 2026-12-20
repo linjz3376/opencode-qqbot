@@ -112,7 +112,7 @@ import { extractSendFileMarkers, sendLocalFile } from "./core/send-media.js"
 import { startSendRequestConsumer } from "./core/send-requests.js"
 import { startRecallRequestConsumer } from "./core/recall-requests.js"
 import { getSentIndex, recordSentReceipt, sentTargetOf } from "./core/sent-index.js"
-import { externalTurnLogFile } from "./core/external-turns.js"
+import { createExternalTurnLog, externalTurnLogFile } from "./core/external-turns.js"
 import type { InteractionEvent } from "./qq/types.js"
 // O7b：解析/格式化保持经 bridge 再导出——单测与既有调用方导入路径不变
 export { parsePermissionDecision, formatPermissionPrompt, formatPermissionConflictNotice } from "./core/permission.js"
@@ -492,6 +492,14 @@ export function createBridge(
   // busyUsers/draining 存 lane 键（userId|sessionId）——官方 per-peer 串行的会话级
   // 细腻化；僵尸/长回合只堵所在 lane。票号仍 per-user 单调（message-queue 内）。
   const busyUsers = new Set<string>()
+  // 外部回合在途登记（引擎命令 /review /init /automation /goal、桌面端、后台通知发起的回合）：忙时判定、
+  // 空闲判据与摘要镜像共用这一份。owner 2026-12-20 裁定：外部回合期间也按忙时处理（官方端不分回合来源）。
+  const externalTurns = createExternalTurnLog(externalTurnLogFile(storageAppId))
+  const externalInflight = (sessionId: string | null | undefined): boolean =>
+    !!sessionId && externalTurns.list().some((record) => record.sessionId === sessionId)
+  /** lane 是否在忙：QQ 自己派发的回合在途，或该会话上有外部回合在途（两种回合对忙时一视同仁） */
+  const laneBusy = (lane: string, sessionId: string | null | undefined): boolean =>
+    busyUsers.has(lane) || externalInflight(sessionId)
   // ISSUE-4：bot 自 steer 标记册——SupersededError 时区分「自 steer 接管」与「外部接管」，
   // 自 steer 的接管提示已由 ACK 覆盖，不再发第二条矛盾提示。
   const steerMarks = new SteerMarks()
@@ -503,7 +511,7 @@ export function createBridge(
   /** 该用户是否有任一 lane 在忙（/status 展示用） */
   const anyLaneBusy = (userId: string): boolean => {
     for (const k of busyUsers) if (userIdOfLane(k) === userId) return true
-    return false
+    return externalInflight(sessions.getSession(userId)?.sessionId)
   }
   /** 出站推送门（design §3.4）：QQ 只呈现当前绑定会话——锚定≠绑定即不推 */
   const isBoundSession = (userId: string, sessionId: string): boolean =>
@@ -1160,7 +1168,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     // 多角色：镜像开关按角色分文件（缺省 legacy 全局）
     settingsFile: storageAppId ? roleFile("settings.json") : undefined,
     // 外部回合（后台通知、桌面端发起）在途登记：restart/stop 的空闲判据读它（路径由登记处给出，多角色按角色分文件）
-    externalTurnsFile: externalTurnLogFile(storageAppId),
+    externalTurnLog: externalTurns,
+    // 外部回合结束：该会话上还没点的待选消息按排队放行并排水（与 QQ 回合结束时同一套处置）
+    onExternalTurnEnd: (sid) => {
+      for (const uid of usersOfSession(sid)) {
+        const lk = laneOf(uid, sid)
+        void releaseHeldAsQueued(lk).then(() => drainQueue(uid, sid))
+      }
+    },
     anchorStore: mirrorAnchors,
     // A 方案（owner 2026-11-23）：桌面端回合的摘要同样过 cron 钩——注册提醒+剥净标记
     onDigest: (userId, digest) => {
@@ -2051,7 +2066,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     if (!queued) return "队列已满，请等当前任务完成或 /queue clear 后重试"
     console.log(`[queue] 显性入队 user=${ctx.userId.slice(0, 8)}… qid=${queued.job.id} ahead=${queued.ahead}`)
     void drainQueue(ctx.userId, sid)
-    if (queued.ahead === 0 && !busyUsers.has(lane)) {
+    if (queued.ahead === 0 && !laneBusy(lane, sid)) {
       return `📥 已入队 #${queued.job.id}，当前空闲，立即执行`
     }
     return `📥 已排队 #${queued.job.id}（第 ${queued.ahead + 1} 位），当前任务结束后自动执行`
@@ -2352,7 +2367,10 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         return
       }
 
-      if (busyUsers.has(lane) && !claimedContexts.has(ctx)) {
+      // 忙时判定：QQ 自己派发的回合与外部回合（引擎命令、桌面端、后台通知发起）一视同仁，
+      // 该会话上有任一回合在途就算忙（owner 2026-12-20 裁定，缺省弹选择卡）
+      const laneBusySid = anchorSid ?? sessions.getSession(ctx.userId)?.sessionId
+      if (laneBusy(lane, laneBusySid) && !claimedContexts.has(ctx)) {
         const duplicateIntent = activeIntents.get(lane) === intentKey || msgQueue.hasIntent(lane, intentKey)
         if (duplicateIntent) {
           inflight.settle(ctx.msgId, undefined, "duplicate-intent") // 重复意图已有原回合负责，直接结清，禁止恢复时再跑
@@ -2361,14 +2379,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         }
       }
 
-      if (busyUsers.has(lane)) {
+      if (laneBusy(lane, laneBusySid)) {
         // 忙时行为（QQ_BUSY_DEFAULT，取值见 turn-correction.ts 的 resolveBusyMode）：
         // - ask（缺省，owner 2026-12-19 裁定）：文字消息先弹选择卡，点了「并入」或「排队」再处理；
         // - steer（owner 2026-11-23 裁定）：自动并入在途回合（官方 TUI「忙时 Enter steers」）；
         // - queue：直接排队，回合结束按序执行。
         // 附件消息不弹选择卡也不 steer（附件需完整派发管线下载加工），一律落排队。
         const busyMode = resolveBusyMode(process.env.QQ_BUSY_DEFAULT)
-        const busySid = anchorSid ?? sessions.getSession(ctx.userId)?.sessionId
+        const busySid = laneBusySid
         if (busyMode === "ask" && !ctx.attachments?.length && busySid) {
           // 待选消息的受理账保持打开（stage=held）：并入时按 steered 结清，排队时转 queued；
           // 一直没点到时，当前回合一结束在 finally 里按排队放行，消息不丢。
@@ -2691,13 +2709,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         busyUsers.delete(lane)
         if (sessionId && laneOf(ctx.userId, sessionId) !== lane) busyUsers.delete(laneOf(ctx.userId, sessionId))
         // 忙时选择：回合已结束而用户还没点按钮——待选消息按排队放行（先到先执行），那张卡随之失效
-        const leftover = busyChoice.release(lane)
-        if (leftover) {
-          let released = 0
-          for (const item of leftover.items) if (await enqueueHeld(item)) released++
-          console.log(`[busy-choice] 回合结束放行 lane=${shortId(leftover.sessionId)} count=${leftover.items.length} queued=${released}`)
-          if (released > 0) await notifyUser(leftover.items[0]!.ctx, `当前任务已结束，你刚才的 ${released} 条消息按先后顺序继续处理`)
-        }
+        await releaseHeldAsQueued(lane)
         if (activeIntents.get(lane) === intentKey) activeIntents.delete(lane)
         // 队列完成回执（默认关闭）：只对 drain 重入的条目发，普通消息不刷屏。
         const finishedQueueId = queueIdOfCtx.get(ctx)
@@ -2895,7 +2907,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       console.log(`[queue] drain-skip reason=draining user=${userId.slice(0, 8)}… lane=${sessionId ? shortId(sessionId) : "∅"}`)
       return
     }
-    if (busyUsers.has(lane)) {
+    if (laneBusy(lane, sessionId ?? sessions.getSession(userId)?.sessionId)) {
       console.log(`[queue] drain-skip reason=busy user=${userId.slice(0, 8)}… lane=${sessionId ? shortId(sessionId) : "∅"}`)
       return
     }
@@ -2928,7 +2940,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     } finally {
       draining.delete(lane)
       console.log(`[queue] drain-done user=${userId.slice(0, 8)}… qid=${job.id} remain=${msgQueue.size(lane)}`)
-      if (msgQueue.size(lane) > 0 && !busyUsers.has(lane)) void drainQueue(userId, sessionId)
+      if (msgQueue.size(lane) > 0 && !laneBusy(lane, sessionId ?? sessions.getSession(userId)?.sessionId)) void drainQueue(userId, sessionId)
     }
   }
 
@@ -2961,6 +2973,16 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       inflight.markStage(item.ctx.msgId, "queued", { queueId: queued.job.id, enqueuedAt: queued.job.enqueuedAt, ...(item.anchorSid ? { sessionId: item.anchorSid } : {}) })
     }
     return true
+  }
+
+  /** 回合结束后的待选放行：还没点按钮的待选消息按排队放行。QQ 回合与外部回合结束共用这一个出口。 */
+  async function releaseHeldAsQueued(lane: string): Promise<void> {
+    const leftover = busyChoice.release(lane)
+    if (!leftover) return
+    let released = 0
+    for (const item of leftover.items) if (await enqueueHeld(item)) released++
+    console.log(`[busy-choice] 回合结束放行 lane=${shortId(leftover.sessionId)} count=${leftover.items.length} queued=${released}`)
+    if (released > 0) await notifyUser(leftover.items[0]!.ctx, `当前任务已结束，你刚才的 ${released} 条消息按先后顺序继续处理`)
   }
 
   /** 选择卡的按钮点击 → 并入当前任务或排队。返回 true=本域事件（失效点击也消费，不再交给别的域）。 */

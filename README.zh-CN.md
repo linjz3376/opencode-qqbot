@@ -22,7 +22,7 @@
 | **权限审批** | opencode 发起权限请求 → QQ 收 🔐 官方样式三键卡片（✅ 允许一次 / ⭐ 总是允许 / ❌ 拒绝），点中的按钮打勾回显、其余置灰不可再点，也可文字回复"允许/总是/拒绝" |
 | **选择弹窗桥接** | opencode 的 Form（选择/多选/布尔/文本）→ QQ 📝 卡片，点按钮或回字母（A/B/C）作答；桌面端回合发起的审批/表单**同样**推送（常驻监听，12s 轮询，bot 空闲也收得到） |
 | 远程指令 | `/new /stop /status /sessions /history /models /agents /rename /progress /queue /ledger /send /undo /amend /goal /compact /redo /btw /review /init /automation` |
-| 忙时选择 | 回合进行中收到文字消息先弹选择卡问「并入当前任务 / 排队等回复」（缺省）；点「并入」立即插进当前任务，点「排队」等回合结束按序处理。`QQ_BUSY_DEFAULT=steer` 恢复自动并入，`queue` 直接排队；附件消息不弹卡，照旧排队 |
+| 忙时选择 | 回合进行中收到文字消息先弹选择卡问「并入当前任务 / 排队等回复」（缺省）；引擎命令（如 `/review`）、桌面端发起的回合在跑时同样算忙。点「并入」立即插进当前任务，点「排队」等回合结束按序处理。`QQ_BUSY_DEFAULT=steer` 恢复自动并入，`queue` 直接排队；附件消息不弹卡，照旧排队 |
 | goal 模式 | `/goal <目标>` 直通引擎目标模式——状态变化通知 + kickoff 🎯 归属；`/goal` 查状态，pause/resume/clear 控制 |
 | 富媒体 | 收图（原生附件给 AI 看图）；**收语音**（QQ 内置 ASR 免费转文字进 prompt）；**收文本/PDF/Office 文档**（txt/md/代码等直接注入，docx/xlsx/pptx 本地提取文本，PDF 原样注入；旧版 doc/xls/ppt 明确指引转换）；**发图/发文件**——AI 调原生 `qq_send_file` 工具（路径白名单+幂等去重+精确错误，失败会告诉你可以发哪些根目录；`QQ_SEND_FILE:` 标记保留为降级通道）或 `/send <路径>`，20MB 上限 |
 | 引用上下文 | 长按引用某条消息提问，AI 能感知被引用的内容（我方回复也会入索引缓存） |

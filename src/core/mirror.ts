@@ -4,7 +4,7 @@
 //          QQ 回合标记与延迟解锁、回合完成摘要投递、开关持久化、外部回合在途登记）
 import { storageFile, storageRoot } from "./storage.js"
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from "fs"
-import { createExternalTurnLog } from "./external-turns.js"
+import { createExternalTurnLog, type ExternalTurnLog } from "./external-turns.js"
 import type { MessageContext } from "../qq/types.js"
 import type { OpencodeClient } from "../opencode/client.js"
 import { createEventStream } from "../opencode/eventstream.js"
@@ -90,6 +90,10 @@ export interface MirrorDeps {
   retryDelaysMs?: number[]
   /** 外部回合在途登记文件（缺省不登记，仅供测试）；登记处的读写都在 core/external-turns.ts，空闲判据经它读。 */
   externalTurnsFile?: string
+  /** 外部回合在途登记处（bridge 创建并共享：忙时判定读同一份登记；给了它就不再按文件新建） */
+  externalTurnLog?: ExternalTurnLog
+  /** 外部回合结束时回调：bridge 放行该会话上的待选消息并排水（忙时选择卡「没点到时回合结束按排队放行」） */
+  onExternalTurnEnd?: (sessionId: string) => void
 }
 
 export interface Mirror {
@@ -164,7 +168,7 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
   // 绑定会话上看到回合开始或步进、工具调用，且不是 QQ 回合在途时记一笔；回合结束（succeeded、failed、
   // interrupted）清除。登记处的文件格式与读写都在 core/external-turns.ts，空闲判据从那里读。
   // 已知边界：QQ 回合结束后有 5 秒解锁宽限，宽限内起跑的外部回合不记（与 QQ 回合分不开）。
-  const externalTurns = deps.externalTurnsFile ? createExternalTurnLog(deps.externalTurnsFile) : undefined
+  const externalTurns = deps.externalTurnLog ?? (deps.externalTurnsFile ? createExternalTurnLog(deps.externalTurnsFile) : undefined)
   const EXTERNAL_ENDED = new Set(["session.execution.failed", "session.execution.interrupted"])
   const EXTERNAL_ACTIVE = new Set(["session.execution.started", "session.step.started", "session.tool.called"])
   function markExternal(sessionId: string): void {
@@ -173,12 +177,15 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
     }
   }
   function clearExternal(sessionId: string): void {
-    if (externalTurns?.clear(sessionId)) console.log(`[mirror] 外部回合结束 session=${sessionId}`)
+    if (!externalTurns?.clear(sessionId)) return
+    console.log(`[mirror] 外部回合结束 session=${sessionId}`)
+    deps.onExternalTurnEnd?.(sessionId)
   }
   function trackExternalTurn(sessionId: string, type: string): void {
-    if (qqTurnActive.has(sessionId)) return
+    // 结束事件一律清除（并入进 QQ 回合的外部回合随 QQ 回合一起结束，不能留下陈旧标记让 lane 一直算忙）；
+    // 开始类事件在 QQ 回合在途时属于 QQ 回合本身，不记。
     if (EXTERNAL_ENDED.has(type)) clearExternal(sessionId)
-    else if (EXTERNAL_ACTIVE.has(type)) markExternal(sessionId)
+    else if (EXTERNAL_ACTIVE.has(type) && !qqTurnActive.has(sessionId)) markExternal(sessionId)
   }
   // 启动即清空：上一进程留下的标记不作数（重启后仍在跑的回合，下一次步进或工具调用会重新记上）
   externalTurns?.reset()
@@ -188,9 +195,8 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
   // QQ 自己发起的轮次由 promptAndWait 正常回复，不重复镜像（qqTurnActive 守卫）。
   // 订阅不是历史累加：始终是「当前绑定 sessionId 去重集」的幂等投影。
   function ensureMirrorSubs(): void {
-    const desired = new Set(
-      (mirrorState.enabled ? sessions.all() : []).map((binding) => binding.sessionId),
-    )
+    // 订阅与镜像开关无关（外部回合在途登记要靠它；摘要投递在回调里按开关放行）
+    const desired = new Set(sessions.all().map((binding) => binding.sessionId))
     let added = 0
     let removed = 0
     for (const [sessionId, unsub] of [...mirrorUnsubs]) {
@@ -205,10 +211,17 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
       mirrorUnsubs.set(
         sessionId,
         eventStream.subscribe(sessionId, (ev) => {
-          if (!mirrorState.enabled) return
+          // 外部回合在途登记与镜像开关无关：忙时判定与空闲判据都读它
           trackExternalTurn(sessionId, ev.type)
+          if (ev.type === "session.execution.succeeded" && !mirrorState.enabled) {
+            clearExternal(sessionId)
+            return
+          }
+          if (!mirrorState.enabled) return
           if (ev.type !== "session.execution.succeeded") return
           if (qqTurnActive.has(sessionId)) {
+            // 并入进 QQ 回合的外部回合随它一起结束：镜像跳过，外部标记同步清除
+            clearExternal(sessionId)
             console.log(`[mirror] 跳过：QQ 回合在途（由 promptAndWait 直答）session=${sessionId}`)
             return
           }
