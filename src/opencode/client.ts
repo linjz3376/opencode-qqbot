@@ -624,6 +624,8 @@ export function createClient(baseUrl: string): OpencodeClient {
       const deadline = Date.now() + responseTimeoutMs()
       let permissionWaitMs = 0 // 审批等待时间不计入 5 分钟超时（用户可能几分钟才回复）
       const handledPermissions = new Set<string>()
+      // 已取得用户裁决、但 reply POST 尚未成功的请求：下轮只重发 reply，绝不重复 onPermission 推卡
+      const pendingReplies = new Map<string, { request: PermissionRequest; decision: PermissionDecision }>()
       let consecutivePollFails = 0 // P11：引擎瞬时挂起按次容错，连续 N 次才按超时终态抛
 
       while (Date.now() - permissionWaitMs < deadline) {
@@ -631,6 +633,34 @@ export function createClient(baseUrl: string): OpencodeClient {
 
         // 审批检测：会话阻塞在权限请求上时不会产生 idle，必须先放行。
         if (options?.onPermission) {
+          // reply 用请求自带的 sessionID（与轮询会话 id 在同会话时相同，
+          // 但若请求来自子会话则必须用请求的归属会话，否则 404）。
+          const submitReply = async (requestId: string): Promise<void> => {
+            const pr = pendingReplies.get(requestId)
+            if (!pr) return
+            const replyRes = await req(`/session/${pr.request.sessionID}/permission/${requestId}/reply`, {
+              method: "POST",
+              body: JSON.stringify({ decision: pr.decision }),
+              headers: options.directory ? { "x-opencode-directory": options.directory } : undefined,
+            })
+            if (replyRes.status === 404) {
+              // 债务D2：请求已被其他端（桌面）先处理——不是错误，任务继续
+              pendingReplies.delete(requestId)
+              options?.onPermissionConflict?.(pr.decision, pr.request)
+            } else {
+              await json(replyRes)
+              pendingReplies.delete(requestId)
+              options?.onPermissionReplied?.(pr.decision)
+            }
+          }
+          // 上轮 reply 遇网络/5xx 失败的裁决优先重发；失败不污染 handledPermissions 语义，也不重复推卡
+          for (const reqId of [...pendingReplies.keys()]) {
+            try {
+              await submitReply(reqId)
+            } catch (error) {
+              console.error(`[opencode] 权限裁决 reply 重试失败 request=${reqId}:`, error)
+            }
+          }
           try {
             const permJson = await json(
               await req("/permission/request", {
@@ -654,25 +684,17 @@ export function createClient(baseUrl: string): OpencodeClient {
               const waitStart = Date.now()
               const decision = await options.onPermission(request)
               permissionWaitMs += Date.now() - waitStart
-              // reply 用请求自带的 sessionID（与轮询会话 id 在同会话时相同，
-              // 但若请求来自子会话则必须用请求的归属会话，否则 404）。
-              const replyRes = await req(`/session/${request.sessionID}/permission/${request.id}/reply`, {
-                method: "POST",
-                body: JSON.stringify({ decision }),
-                headers: options.directory ? { "x-opencode-directory": options.directory } : undefined,
-              })
-              if (replyRes.status === 404) {
-                // 债务D2：请求已被其他端（桌面）先处理——不是错误，任务继续
-                options?.onPermissionConflict?.(decision, request)
-              } else {
-                await json(replyRes)
-                options?.onPermissionReplied?.(decision)
+              pendingReplies.set(request.id, { request, decision })
+              try {
+                await submitReply(request.id)
+              } catch (error) {
+                console.error(`[opencode] 权限裁决 reply 失败，下轮重试 request=${request.id}:`, error)
               }
-              continue // 决策已提交，重新进入轮询
+              continue // 决策已提交（或留待下轮重发），重新进入轮询
             }
           } catch (error) {
             // 审批链路故障不能杀死本轮对话。请求在回调前已标记 handled：
-            // 不会重复推送 QQ，但 reply 失败时会留到 5 分钟超时暴露问题。
+            // 不会重复推送 QQ，reply 失败由 pendingReplies 下轮重发；持续失败由 5 分钟超时暴露。
             console.error("[opencode] 权限审批轮询失败:", error)
           }
         }

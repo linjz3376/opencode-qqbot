@@ -29,6 +29,10 @@ export interface PendingPermission {
   timer: ReturnType<typeof setTimeout> | null
   /** design §3.6 保险网：10min 无裁决告警计时器（裁决/TTL/清槽即取消；只报一次） */
   alertTimer?: ReturnType<typeof setTimeout> | null
+  /** 卡片与文字菜单双投递失败后的重试计时器（随 clearTimers 一并取消） */
+  retryTimer?: ReturnType<typeof setTimeout> | null
+  /** 已排队的双失败重试次数 */
+  promptAttempts?: number
   ctx: MessageContext // O2：落盘快照，跨重启直答用
   createdAt: number // O2：TTL 基准（落盘与恢复共用）
   restored?: boolean // O2：无活 waiter 槽（裁决走直连 reply）——restore() 与 pushExternal() 都会置位
@@ -155,6 +159,8 @@ export type PersistedPermission = {
   createdAt: number
   ctx: MessageContext
   origin?: PermOrigin
+  /** 建槽时快照的项目目录（跨重启恢复直连 reply 仍按原会话 location 路由） */
+  directory?: string
 }
 
 function loadPendingPermMap(file: string = PENDING_PERM_FILE): Record<string, PersistedPermission> {
@@ -188,6 +194,7 @@ function savePendingPermMap(m: ReadonlyMap<string, PendingPermission>, file: str
         createdAt: e.createdAt,
         ctx: e.ctx,
         ...(e.origin ? { origin: e.origin } : {}),
+        ...(e.directory ? { directory: e.directory } : {}),
       }
     }
     writeFileSync(file, JSON.stringify(out))
@@ -219,13 +226,15 @@ export interface PermissionGateDeps {
   sendGraceMs?: number
   /** 轮询对账的最小槽龄（测试注入；缺省 QQ_PERM_RECONCILE_MIN_AGE_MS/20s） */
   reconcileMinAgeMs?: number
+  /** 卡片+文字双失败后的退避重试间隔序列（测试注入；缺省 15s/60s/180s，空数组=不重试） */
+  promptRetryMs?: number[]
   /** 跨重启恢复读盘入口（测试注入；缺省读 legacy 全局 pending-permissions.json） */
   loadPending?: () => Record<string, PersistedPermission>
   /** 多角色：落盘文件（缺省 legacy 全局 pending-permissions.json） */
   persistFile?: string
   /** DEF-qqbot-20261112-1：按用户查会话项目目录——裁决/超时拒答 reply 的
    *  x-opencode-directory（引擎待审按 location 实例分仓；bridge 注入 sessions 映射） */
-  directoryOf?: (userId: string) => string | undefined
+  directoryOf?: (userId: string, sessionId?: string) => string | undefined
 }
 
 export interface PermissionGate {
@@ -259,6 +268,9 @@ export interface PermissionGate {
    *  终结，无需 reply；本地槽不清会吞该用户后续消息（审核弹窗残留）。同时记
    *  resolvedRecently 防同请求卡片复推。返回 true=确有槽被清。 */
   clearUserSlot: (userId: string) => boolean
+  /** 用户在审批挂起期间发来普通消息时调用：已投递过提示则只回状态（不重复堆卡）；
+   *  未投递过（此前双失败）则带取消检查补发；近期已解决/无槽返回对应状态，调用方据此放行消息。 */
+  reprompt: (userId: string, ctx: MessageContext) => Promise<"sent" | "already-delivered" | "resolved" | "none">
 }
 
 // 审批域门面：挂起槽 + 等待/裁决 + 跨重启恢复。所有状态与文件读写收在本域。
@@ -419,6 +431,70 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
   function clearTimers(entry: PendingPermission): void {
     if (entry.timer) clearTimeout(entry.timer)
     if (entry.alertTimer) clearTimeout(entry.alertTimer)
+    if (entry.retryTimer) clearTimeout(entry.retryTimer)
+  }
+
+  /** 统一的审批提示投递：卡片优先，失败降级文字菜单；双通道都没送到时按退避重试。
+   *  重试计时器挂在槽上，裁决/清槽/顶槽/TTL 经 clearTimers 一并取消，绝不发迟到死卡。 */
+  async function deliverPrompt(entry: PendingPermission, userId: string, waitGrace: boolean): Promise<void> {
+    const { request, mainSessionId, ctx, origin } = entry
+    const isCancelled = () =>
+      wasResolvedRecently(request.id) || pendingPermissions.get(userId)?.request.id !== request.id
+    if (isCancelled()) {
+      console.log(`[perm] 发卡前复查：槽已清，放弃发卡 request=${request.id}`)
+      return
+    }
+    if (waitGrace && SEND_GRACE_MS > 0) {
+      await waitSendGrace()
+      if (isCancelled()) {
+        console.log(`[perm] 发送窗内请求已解决，放弃发卡 request=${request.id}`)
+        return
+      }
+    }
+    const sentByCard = deps.sendApprovalPrompt
+      ? await deps.sendApprovalPrompt(ctx, request, mainSessionId, origin, isCancelled).catch(() => false)
+      : false
+    if (sentByCard) markPromptDelivered(userId, request.id)
+    if (isCancelled()) {
+      console.log(`[perm] 发卡途中槽被清：卡片将迟到（死卡，平台无撤回），request=${request.id}`)
+      return
+    }
+    if (sentByCard) return
+    try {
+      await sendReply(ctx, formatPermissionPrompt(request, mainSessionId, origin))
+      markPromptDelivered(userId, request.id)
+      return
+    } catch (error) {
+      console.error("[bridge] 发送审批请求失败:", error)
+    }
+    if (isCancelled()) return
+    const retryPlan = deps.promptRetryMs ?? [15_000, 60_000, 180_000]
+    const attempt = entry.promptAttempts ?? 0
+    entry.promptAttempts = attempt + 1
+    if (attempt >= retryPlan.length) {
+      console.error(`[perm] 审批提示双通道重试 ${retryPlan.length} 次仍失败，停止重试 request=${request.id}`)
+      return
+    }
+    const delay = retryPlan[attempt]
+    console.warn(`[perm] 审批提示双通道投递失败，${delay}ms 后重试（第 ${attempt + 1}/${retryPlan.length} 次）request=${request.id}`)
+    const retryTimer = setTimeout(() => {
+      if (isCancelled()) return
+      void deliverPrompt(entry, userId, false)
+    }, delay)
+    retryTimer.unref?.()
+    entry.retryTimer = retryTimer
+  }
+
+  async function reprompt(
+    userId: string,
+    ctx: MessageContext,
+  ): Promise<"sent" | "already-delivered" | "resolved" | "none"> {
+    const entry = pendingPermissions.get(userId)
+    if (!entry) return "none"
+    if (wasResolvedRecently(entry.request.id)) return "resolved"
+    if (entry.promptDelivered) return "already-delivered"
+    await deliverPrompt({ ...entry, ctx }, userId, false)
+    return "sent"
   }
 
   // promptAndWait 的 onPermission 回调：推 QQ 审批菜单，挂起等待用户回复。
@@ -480,7 +556,7 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
           ctx,
           createdAt: Date.now(),
           restored: false, // 收养后裁决走 entry.resolve（真 waiter），非直连 reply
-          directory: deps.directoryOf?.(userId),
+          directory: existing.directory ?? deps.directoryOf?.(userId, request.sessionID),
           origin: "bot",
           timer,
           alertTimer,
@@ -500,7 +576,7 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
       const stale = pendingPermissions.get(userId)
       if (stale) clearTimers(stale)
       armTimers()
-      pendingPermissions.set(userId, {
+      const entry: PendingPermission = {
         request,
         mainSessionId,
         resolve: settle,
@@ -509,45 +585,13 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
         ctx,
         createdAt,
         origin: "bot", // 机器人自己回合的权限（bridge onPermission 直答路径）
-        directory: deps.directoryOf?.(userId),
-      })
+        directory: deps.directoryOf?.(userId, request.sessionID),
+      }
+      pendingPermissions.set(userId, entry)
       savePendingPermMap(pendingPermissions, PERSIST_FILE) // O2：落盘，重启不丢
-      // A 项（2026-10-29）：卡片按钮优先，发送失败降级文字菜单；两者都失败
-      // 不 reject promise（用户仍可能稍后主动回复）。DEF-5：同步认领制——已推过
-      // 的请求（并发异请求覆写场景被其他路径推过）不再重复推卡。
+      // DEF-5：同步认领制——已推过的请求（并发异请求覆写场景被其他路径推过）不再重复推卡。
       if (claimCardPush(request.id)) {
-        void (async () => {
-          const isCancelled = () =>
-            wasResolvedRecently(request.id) || pendingPermissions.get(ctx.userId)?.request.id !== request.id
-          // 发卡前复查：clearIfResolved/resolve/TTL 可能已在异步任务起跑前清槽——死卡不得再发。
-          if (isCancelled()) {
-            console.log(`[perm] 发卡前复查：槽已清，放弃发卡 request=${request.id}`)
-            return
-          }
-          if (SEND_GRACE_MS > 0) {
-            await waitSendGrace()
-            if (isCancelled()) {
-              console.log(`[perm] 发送窗内请求已解决，放弃发卡 request=${request.id}`)
-              return
-            }
-          }
-          const sentByCard = deps.sendApprovalPrompt
-            ? await deps.sendApprovalPrompt(ctx, request, mainSessionId, "bot", isCancelled).catch(() => false)
-            : false
-          if (sentByCard) markPromptDelivered(ctx.userId, request.id)
-          const stillPending = () => pendingPermissions.get(ctx.userId)?.request.id === request.id
-          if (!stillPending()) {
-            console.log(`[perm] 发卡途中槽被清：卡片将迟到（死卡，平台无撤回），request=${request.id}`)
-            return
-          }
-          if (!sentByCard) {
-            await sendReply(ctx, formatPermissionPrompt(request, mainSessionId, "bot"))
-              .then(() => markPromptDelivered(ctx.userId, request.id))
-              .catch((error) => {
-                console.error("[bridge] 发送审批请求失败:", error)
-              })
-          }
-        })()
+        void deliverPrompt(entry, userId, true)
       }
     })
   }
@@ -612,15 +656,17 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
       // 保险网告警按 createdAt 对齐：恢复时若 10min 点已过则不再补报
       const nudgeLeft = PERM_NUDGE_MS - (Date.now() - e.createdAt)
       const alertTimer = nudgeLeft > 0 ? startNudgeTimer(uid, e.request.id, e.ctx) : null
+      const directory = e.directory ?? deps.directoryOf?.(uid, e.request.sessionID)
       const timer = setTimeout(() => {
         if (pendingPermissions.get(uid)?.request.id === e.request.id) {
+          markResolvedRecently(e.request.id)
           pendingPermissions.delete(uid)
           savePendingPermMap(pendingPermissions, PERSIST_FILE)
           void client.permission
             .reply({
               path: { sessionID: e.request.sessionID, requestID: e.request.id },
               body: { decision: "reject" },
-              directory: deps.directoryOf?.(uid),
+              directory,
             })
             .catch(() => {})
           void safeDeliver(e.ctx, "审批超时（30 分钟），已自动拒绝该权限请求").catch(() => {})
@@ -628,7 +674,7 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
         }
       }, left)
       timer.unref?.()
-      pendingPermissions.set(uid, {
+      const entry: PendingPermission = {
         request: e.request,
         mainSessionId: e.mainSessionId,
         resolve: () => {},
@@ -639,25 +685,13 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
         restored: true,
         resumedFromDisk: true, // DEF-qqbot-20261110-7：真跨重启条目，裁决后补回执
         ...(e.origin ? { origin: e.origin } : {}),
-        directory: deps.directoryOf?.(uid),
-      })
+        directory,
+      }
+      pendingPermissions.set(uid, entry)
+      savePendingPermMap(pendingPermissions, PERSIST_FILE)
       console.log(`[perm] 恢复重启前挂起的审批 ${uid.slice(0, 8)}… request=${e.request.id}`)
-      // 恢复即重推审批卡片（卡片优先，失败降级文字）——重启后用户必须能重新
-      // 看到可点按钮；旧行为只注册槽位不推送，用户收不到任何审批入口（2026-11-05
-      // 按钮丢失事故：重启后只剩文字重发路径，按钮再也出不来）。
-      void (async () => {
-        const sentByCard = deps.sendApprovalPrompt
-          ? await deps.sendApprovalPrompt(e.ctx, e.request, e.mainSessionId, e.origin).catch(() => false)
-          : false
-        if (sentByCard) markPromptDelivered(uid, e.request.id)
-        if (!sentByCard) {
-          await sendReply(e.ctx, formatPermissionPrompt(e.request, e.mainSessionId, e.origin))
-            .then(() => markPromptDelivered(uid, e.request.id))
-            .catch((error) => {
-              console.error("[bridge] 恢复审批推送失败:", error)
-            })
-        }
-      })()
+      // 恢复即重推审批卡片（重启后用户必须能重新看到可点按钮）；不再等发送窗。
+      void deliverPrompt(entry, uid, false)
     }
   }
 
@@ -683,7 +717,7 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
     if (prev) clearTimers(prev)
 
     const alertTimer = startNudgeTimer(userId, request.id, ctx)
-    const directory = deps.directoryOf?.(userId)
+    const directory = deps.directoryOf?.(userId, request.sessionID)
     const timer = setTimeout(() => {
       if (pendingPermissions.get(userId)?.request.id !== request.id) return
       markResolvedRecently(request.id)
@@ -697,7 +731,7 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
     }, PERM_PROMPT_TTL_MS)
     timer.unref?.()
 
-    pendingPermissions.set(userId, {
+    const entry: PendingPermission = {
       request,
       mainSessionId,
       resolve: () => {},
@@ -708,46 +742,13 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
       restored: true,
       origin, // DEF-qqbot-20261110-4：来源按回合归属传入（bot=QQ 回合 / external=桌面回合），不再一律桌面
       directory,
-    })
+    }
+    pendingPermissions.set(userId, entry)
     savePendingPermMap(pendingPermissions, PERSIST_FILE)
     console.log(`[perm] 外部审批已推送 user=${userId.slice(0, 8)}… request=${request.id} action=${request.action} origin=${origin}`)
-    // 推送失败不撤槽（用户仍可能文字裁决）。DEF-5：同步认领制，防并发异请求覆写
-    // 场景下本请求已被他路推过而重复推卡。
+    // DEF-5：同步认领制，防并发异请求覆写场景下本请求已被他路推过而重复推卡。
     if (claimCardPush(request.id)) {
-      void (async () => {
-        // DEF-qqbot-20261114-P5 + 2026-11-28 死卡竞态修复：发卡有 token+网络耗时，
-        // 期间桌面端可能已处理（联动清槽）。有效防线=①发卡前复查 ②发送层 isCancelled
-        // （token 后/QQ API 前放弃）③发送后槽位复查 ④文字降级前复查。
-        const isCancelled = () =>
-          wasResolvedRecently(request.id) || pendingPermissions.get(userId)?.request.id !== request.id
-        if (isCancelled()) {
-          console.log(`[perm] 发卡前复查：槽已清，放弃发卡 request=${request.id}`)
-          return
-        }
-        if (SEND_GRACE_MS > 0) {
-          await waitSendGrace()
-          if (isCancelled()) {
-            console.log(`[perm] 发送窗内请求已解决，放弃发卡 request=${request.id}`)
-            return
-          }
-        }
-        const sentByCard = deps.sendApprovalPrompt
-          ? await deps.sendApprovalPrompt(ctx, request, mainSessionId, origin, isCancelled).catch(() => false)
-          : false
-        if (sentByCard) markPromptDelivered(userId, request.id)
-        const stillPending = () => pendingPermissions.get(userId)?.request.id === request.id
-        if (!stillPending()) {
-          console.log(`[perm] 发卡途中槽被清：卡片将迟到（死卡，平台无撤回），request=${request.id}`)
-          return
-        }
-        if (!sentByCard) {
-          await sendReply(ctx, formatPermissionPrompt(request, mainSessionId, "external"))
-            .then(() => markPromptDelivered(userId, request.id))
-            .catch((error) => {
-              console.error("[bridge] 发送审批请求失败:", error)
-            })
-        }
-      })()
+      void deliverPrompt(entry, userId, true)
     }
   }
 
@@ -870,30 +871,73 @@ export function createPermissionGate(deps: PermissionGateDeps): PermissionGate {
     reconcile,
     wasReleasedByGate,
     clearUserSlot,
+    reprompt,
     wasResolvedRecently,
   }
 }
 
-// 解析用户的审批回复（自然语言或 /allow /always /deny 命令式）。
-// 优先级：绝对否定 > 总是 > 允许。
-// 安全方向性：审批场景下误判的代价不对称 —— 误拒只需重试，误放行会执行
-// 危险命令。所以否定词最优先，且「不X」前缀词（不同意/不允许/不要/别）
-// 必须盖住「X」（同意/允许）与「总是」（总是不允许 ≠ 总是允许）。
+// 解析用户的审批回复：/allow /always /deny 命令式，或「独立短裁决」（去句末标点后的完整词精确命中）。
+// 安全方向性：长句、问句、解释里出现「允许/同意/别/ok/no」一律返回 null，交还正常消息流程——
+// 2026-12-20 审查实证：旧的子串正则会把「能不能先解释一下再允许？」误判 once 放行，
+// 把「特别/别名/识别/no problem」误判 reject 拒绝，且原消息被吞。
+const TEXT_DECISIONS: Readonly<Record<string, PermissionDecision>> = {
+  allow: "once",
+  approve: "once",
+  yes: "once",
+  ok: "once",
+  okay: "once",
+  y: "once",
+  允许: "once",
+  同意: "once",
+  批准: "once",
+  许可: "once",
+  允许一次: "once",
+  允许本次: "once",
+  同意本次: "once",
+  always: "always",
+  总是: "always",
+  总是允许: "always",
+  永久: "always",
+  永久允许: "always",
+  deny: "reject",
+  reject: "reject",
+  no: "reject",
+  nope: "reject",
+  nah: "reject",
+  拒绝: "reject",
+  否决: "reject",
+  驳回: "reject",
+  不准: "reject",
+  不给: "reject",
+  否: "reject",
+  不: "reject",
+  别: "reject",
+  不要: "reject",
+  不行: "reject",
+  不可以: "reject",
+  不允许: "reject",
+  不同意: "reject",
+  不批准: "reject",
+  不许可: "reject",
+  不ok: "reject",
+  不okay: "reject",
+  不太行: "reject",
+  不太ok: "reject",
+  不太可以: "reject",
+  不怎么行: "reject",
+  不怎么ok: "reject",
+  不怎么可以: "reject",
+  总是不允许: "reject",
+  总是不: "reject",
+}
+
 export function parsePermissionDecision(content: string): PermissionDecision | null {
-  const t = content
-    .trim()
-    .toLowerCase()
-    .replace(/^\/(allow|always|deny|reject|ok|yes|no)\s*$/, "$1")
-  if (!t) return null
-  // 债务D5：混合否定增强——"不ok/不太行/否决/驳回/不可以"等一律 reject。
-  // 方向性不变：否定最优先，歧义一律倒向拒绝（误拒可重试，误放行是事故）。
-  if (
-    /\b(deny|reject|no|nope|nah)\b|拒绝|否决|驳回|不准|不给|^否$|别|不要|不\s*(同意|允许|批准|许可|行|ok|okay|可以)|不(太|怎么|太特么)\s*(行|ok|okay|可以)/.test(t)
-  )
-    return "reject"
-  if (/\balways\b|总是(?!不)|永久/.test(t)) return "always"
-  if (/\b(allow|approve|yes|ok|y)\b|允许|同意|批准/.test(t)) return "once"
-  return null
+  const raw = content.trim().toLowerCase()
+  if (!raw) return null
+  const cmd = /^\/(allow|always|deny|reject|ok|yes|no)$/.exec(raw)
+  if (cmd) return TEXT_DECISIONS[cmd[1]] ?? null
+  const t = raw.replace(/[。．.!！?？,，、;；:：~～]+$/u, "")
+  return TEXT_DECISIONS[t] ?? null
 }
 
 export function formatPermissionPrompt(

@@ -72,7 +72,6 @@ import {
   createPushGate,
   resolvePermDeferMs,
   parsePermissionDecision,
-  formatPermissionPrompt,
   formatPermissionConflictNotice,
   DECISION_LABELS,
   type PermOrigin,
@@ -1145,7 +1144,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     safeDeliver,
     // DEF-qqbot-20261112-1：裁决/超时拒答 reply 的 x-opencode-directory 来源
     //（引擎待审按 location 实例分仓；映射 directory 缺省时 reply 退化为裸发=旧行为）
-    directoryOf: (userId) => sessions.getSession(userId)?.directory,
+    directoryOf: (userId, sessionId) => {
+      // 优先按请求所属会话取目录快照：延迟闸/恢复槽场景下用户可能已切到别的项目会话
+      if (sessionId) {
+        const exact = sessions.all().find((x) => x.userId === userId && x.sessionId === sessionId)
+        if (exact?.directory) return exact.directory
+      }
+      return sessions.getSession(userId)?.directory
+    },
     // 2026-11-05 举一反三：审批槽清空（裁决/TTL）即唤醒该用户队列——否则挂起期间
     // 入队的消息要等用户再发一条才会动（drainQueue 的 pendingPerm 守卫无人解除）。
     onDecision: (userId) => {
@@ -2339,21 +2345,22 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         return
       }
 
-      // 审批待决时，普通消息不进新 prompt（会话正阻塞在审批上），重发审批菜单。
-      // 菜单重发也走卡片优先（2026-11-05：只发文字会让用户永远看不到按钮入口）。
+      // 审批待决时，同会话普通消息不进新 prompt（会话正阻塞在审批上）：
+      // ① 按会话隔离——别的会话的审批不挡本会话；② 已投递过提示不重复堆卡，只明确告知未执行；
+      // ③ 未投递过才经 reprompt 补发（带 origin / isCancelled）；④ 刚解决/无槽则放行到正常受理。
       const pendingPerm = perm.getPending(ctx.userId)
-      if (pendingPerm) {
-        const sentByCard = await sendApprovalCard(
-          { appId: config.qq.appId, clientSecret: config.qq.clientSecret },
-          ctx,
-          pendingPerm.request,
-          pendingPerm.mainSessionId,
-        ).catch(() => false)
-        if (!sentByCard) {
-          await notifyUser(ctx, formatPermissionPrompt(pendingPerm.request, pendingPerm.mainSessionId))
+      if (pendingPerm && (!anchorSid || pendingPerm.request.sessionID === anchorSid)) {
+        const permState = await perm.reprompt(ctx.userId, ctx)
+        if (permState === "sent" || permState === "already-delivered") {
+          await notifyUser(
+            ctx,
+            permState === "already-delivered"
+              ? "⏳ 当前会话有一条审批待裁决（审批卡见上方），请先点按钮或回复「允许 / 总是 / 拒绝」。本条消息未执行；如需排在审批后执行，请用 /queue。"
+              : "⏳ 当前会话有一条审批待裁决，已重发审批入口。本条消息未执行；如需排在审批后执行，请用 /queue。",
+          )
+          releaseClaimed("blocked", "审批挂起，消息未派发")
+          return
         }
-        releaseClaimed("blocked", "审批挂起，消息未派发")
-        return
       }
 
       // Durable gate（修复①）：K1 跨进程 msgId 占位 + K2 同内容在途指纹——
@@ -3051,12 +3058,29 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     return true
   }
 
+  const staleCardNoticeAt = new Map<string, number>()
   return {
     handleMessage,
     eventStream,
     recoverInflightRounds,
     handleInteraction: (event) => {
-      if (handleApprovalInteraction(event, perm)) return
+      if (
+        handleApprovalInteraction(event, perm, (userId, requestId, ev) => {
+          // QQ 点击即渲染 visited_label；旧卡/死卡拒识必须补一句说明，防「✓ 已拒绝」被当成命令已阻断
+          const key = `${userId} ${requestId}`
+          const now = Date.now()
+          if (now - (staleCardNoticeAt.get(key) ?? 0) < 60_000) return
+          staleCardNoticeAt.set(key, now)
+          if (staleCardNoticeAt.size > 200) staleCardNoticeAt.delete(staleCardNoticeAt.keys().next().value as string)
+          const staleCtx: MessageContext = ev.group_member_openid
+            ? { type: "group", userId, groupId: ev.group_openid, msgId: ev.id, content: "" }
+            : { type: "c2c", userId, msgId: ev.id, content: "" }
+          void safeDeliver(
+            staleCtx,
+            "ℹ️ 该审批已处理或已失效，卡片上的勾选回显不代表实际执行结果；请以最新一条审批或回合结果为准。",
+          ).catch(() => {})
+        })
+      ) return
       if (handleBusyChoiceInteraction(event)) return
       void formBridge.handleButton(event)
     },

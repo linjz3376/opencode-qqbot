@@ -18,7 +18,7 @@
 // ★ 卡片层契约（2026-11-17 固化）：本层只负责「渲染+收发」，决策语义全在
 // permission.ts（挂起/裁决/持久化）——两层不得互渗：卡片发送失败降级文字菜单时
 // 决策通道不变（文字回复走 parsePermissionDecision 同一入口）；
-// 互动 ACK 必须 3 秒内先 ack 再业务（平台同 id 只受理一次，失败 ACK 可安全重试一次）。
+// 互动分发先同步落业务前缀再 ACK（平台同 id 只受理一次；鉴权失败由传输层清缓存重取并重试一次，非鉴权失败不重试）。
 // 多角色：卡片发送用本角色 token/底座（getAccessToken 按 appId 分槽自动路由），
 // 不得跨角色代发。实测锚点：2026-11-17 20:17 测试角色审批卡全生命周期 ✅。
 import type { InlineKeyboard, KeyboardButton } from "../qq/api.js"
@@ -179,7 +179,11 @@ export interface ApprovalGateLike {
  *  竞态：文字回复与按钮先到先赢（resolve 后槽位即清空，后到者自然落空）。
  *  身份：C2C 用 user_openid；群场景点击者走 group_member_openid（与挂起槽
  *  对群用户的 member_openid 索引一致，自我评审 2026-10-29 修复）。 */
-export function handleApprovalInteraction(event: InteractionEvent, gate: ApprovalGateLike): boolean {
+export function handleApprovalInteraction(
+  event: InteractionEvent,
+  gate: ApprovalGateLike,
+  onStale?: (userId: string, requestId: string, event: InteractionEvent) => void,
+): boolean {
   const userId = event.user_openid ?? event.group_member_openid
   if (!userId) return false
   const button = decodeButtonData(event.data?.resolved?.button_data)
@@ -189,6 +193,7 @@ export function handleApprovalInteraction(event: InteractionEvent, gate: Approva
   if (!pending || pending.request.id !== button.r) {
     // 槽位已空或已被新请求替换：旧按钮点击，拒识（fail-closed，不误裁决新请求）
     console.log(`[card-approval] 拒识过期按钮点击 user=${userId.slice(0, 8)}… request=${button.r}`)
+    onStale?.(userId, button.r, event)
     return true
   }
 
