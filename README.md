@@ -2,6 +2,8 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+<img src="docs/assets/banner-en.svg" alt="OpenCode QQ Bot: the OpenCode coding assistant in QQ" width="100%">
+
 Talk to [OpenCode](https://opencode.ai) — the open-source AI coding agent — through QQ. Monitor desktop sessions from your phone, launch tasks remotely, approve permission requests and answer form prompts right in QQ, with two-way images and voice, and long tasks that never lose their answers.
 
 Built for production, not just message bridging: a self-healing watchdog, an auditable kill log, dead-turn auto-continuation, official-quota-aligned rate governance, and multi-bot single-process isolation.
@@ -36,18 +38,28 @@ Built for production, not just message bridging: a self-healing watchdog, an aud
 | Auditability | Every watchdog kill decision lands in a dedicated JSONL audit log (`~/.openqq/kills.log`): the rationale (health snapshot), the action (pid + TERM/KILL escalation), and the consequence (new pid + restart counter) |
 | Security | fail-closed allowlist admission (non-listed users always rejected), download-domain allowlist, secret masking in logs, push content redaction, dangerous-command approval driven by OpenCode's permission rules (three-button cards) |
 
-### What's new in v0.3.18
+### Highlights
 
-- **v0.3.19 hotfix** — `bin/openqq.js` TDZ (temporal dead zone) broke every `openqq` subcommand on 0.3.16-0.3.18 with a module-eval `ReferenceError`; declaration order fixed and a bin smoke suite added to the test chain. Also fixes the supervisor lease `--once` self-deferral that diluted 5-min patrols to 10-min (channel-priority + timestamp lease, pid is diagnostics only).
-- **`qq_send_file` first-class tool** — the AI sends local files/images to QQ via a native tool with JSON-Schema contract and precise structured errors (allowlist roots on failure); the old `QQ_SEND_FILE:` text marker survives as a fallback. No more syntax guessing.
-- **`qq.recall_message` tool** — the AI can recall its own QQ messages (by `message_id`, or the last N, N at most 5) within QQ's 2-minute limit; when you quote one of the bot's messages the prompt carries a `[message_id: …]` line. Only messages this bot sent to you are eligible.
-- **System-level channel instructions** — QQ rendering/format rules are injected as session instructions (`<context key="qq">`), not appended to your prompt text. Session history stays clean on the desktop side.
-- **Status cockpit** — `/status` becomes the single dashboard and the only switch entry for observation (`watch`) and digest mirror (`mirror`); standalone `/watch` `/mirror` commands retired.
-- **Honest dead-turn resumption** — a dead background turn is judged by three signals (last-activity threshold + running-tool grace window + turn-unterminated), aborted with the outcome recorded, and resumed with a targeted dedupe hint naming the in-flight tool; if the abort is unconfirmed the model must verify processes/side effects before redoing any write.
-- **Busy-time steer by default** — messages arriving mid-turn merge into the running turn (official steer semantics); `/queue <text>` enqueues explicitly.
-- Engineering: 69 test suites on a parallel runner, state-store hardening, `deploy/` retired, design-doc reconciliation batch. Full details in the [v0.3.18 release notes](https://github.com/linjz3376/opencode-qqbot/releases/tag/v0.3.18).
+<img src="docs/assets/card-approval.svg" alt="Approval card: one row, three buttons; the tapped one shows a check, the rest grey out" width="49%"> <img src="docs/assets/card-busy-choice.svg" alt="Busy choice card: a new message arrives while a task runs, merge or queue" width="49%">
 
-Why QQ instead of the official mobile app: the official OpenCode Mobile (TestFlight / Google Play) is a remote for the desktop app — install required, out-of-region store accounts needed in China, and pairing through tunnels. This bot closes the loop natively in QQ: no app, no QR pairing, approval cards delivered straight to your chat.
+<img src="docs/assets/models-effort.svg" alt="Reasoning effort: /models lists the variants, one command switches" width="72%">
+
+- **Official SDK by default** — sending and receiving go through Tencent's official `@tencent-connect/qqbot-nodejs`; session resume and reconnect backoff are the SDK's job. The handwritten transport stays as a fallback (`QQ_TRANSPORT`), and both implementations share one set of policies.
+- **Approve and answer with a tap** — permission requests arrive as QQ official-style approval cards (one row, three buttons; the tapped one shows a check, the rest grey out); form questions become cards, one question per card with buttons.
+- **Never lose a message while busy** — a text message that arrives during a running task pops a choice card first: merge into the task or queue it for later. Turns started by engine commands or from the desktop count as busy too; an untapped card is released as queued when the task ends.
+- **Switch reasoning effort in one command** — `/models` lists each model's effort variants; `/models <provider/model#effort>` or a bare reply of `<n>#<effort>` switches.
+- **Long tasks and restarts** — a foreground turn that times out moves to the background (up to 24 hours); gateway RESUME and an inflight ledger reconciled on restart: answered replies re-delivered, running turns re-attached, queued messages kept; reminders are persisted and re-armed.
+- **Exactly one bot** — single-instance lock, watchdog, zombie fencing and patrol self-heal; `/status` shows it all in one screen.
+- **Quotes and recall** — quote a message with an image or file and ask about it; the attachments reach the model. The AI can recall the text, cards and images it sent (within 2 minutes).
+
+### What's new in v0.3.32
+
+- The transport default is the official SDK; both implementations share one set of policies (admission, interaction ACK retry, rate-limit backoff, send receipts).
+- Approval cards in the QQ official style (one row, three buttons); new busy choice card, shown during external turns as well.
+- Reasoning effort for `/models`; new `/review`, `/init` and `/automation`; `/status` shows the plugin version, engine version and uptime.
+- Attachments of quoted messages reach the model; images and files are recallable; reminders are persisted.
+- The passive ride window defaults by scope (c2c 30 minutes, group 5 minutes); the STT fallback prefers the wav rendition and supports a second endpoint.
+- Guard: the watchdog keeps the kill error code (telling "no right to terminate" from "will not die"); the deploy script refuses to run without built artifacts; verify really runs the suites (120).
 
 ## Quick start
 
@@ -271,16 +283,18 @@ inherited env  >  ~/.openqq/.env  >  ~/.openqq/config.json  >  built-in defaults
 Four layers (every file carries an `@input/@output/@pos` header):
 
 ```
-src/qq/        QQ transport (WS gateway / REST API / sender / media)
+src/qq/        QQ transport (QQTransport seam: the official SDK implementation by default, the handwritten one as a fallback; gateway / REST / sender / media)
 src/opencode/  OpenCode V2 client (REST + SSE event stream / sessions / history rendering)
-src/core/      Business domains (approval/cards/form-bridge/delivery/mirror/link-watch/port-discovery/reply-limiter/context-buffer/send-media, plus inbound-dedupe, gateway-state, inflight-journal, instance-lock, zombie-reaper, watchdog, notices)
+src/core/      Business domains (approval/cards/form-bridge/delivery/mirror/link-watch/port-discovery/reply-limiter/context-buffer/send-media, plus inbound-dedupe, gateway-state, inflight-journal, instance-lock, zombie-reaper, watchdog, notices, external-turns, request-queue, busy-choice, cron-reminders)
 src/bridge.ts  Orchestration facade + commands.ts + entry index.ts
 ```
+
+<img src="docs/assets/architecture-en.svg" alt="Architecture: QQ, official SDK, message pipeline, OpenCode server, with a guard and persistence base" width="100%">
 
 ## Tests
 
 ```bash
-npm run verify        # tsc + 113 unit suites (admission idempotency, gateway persistence, turn attribution, rendering adaptation, ledger recovery, watchdog decisions, kill-audit, notices, ...)
+npm run verify        # tsc + 120 unit suites (admission idempotency, gateway persistence, turn attribution, rendering adaptation, ledger recovery, watchdog decisions, kill-audit, notices, ...)
 npm run test:e2e      # five e2e suites (requires a running OpenCode service)
 ```
 

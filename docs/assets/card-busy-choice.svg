@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="418" viewBox="0 0 760 418" role="img" aria-label="忙时选择卡示意：任务进行中来了新消息，先问并入还是排队">
+  <defs>
+    <style>
+      .t { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif; fill: #1f2937; }
+      .m { fill: #6b7280; }
+      .w { fill: #ffffff; }
+      .bubble { fill: #ffffff; stroke: #e5e7eb; }
+      .btn { fill: #ffffff; stroke: #12b7f5; stroke-width: 1.5; }
+      .bt { fill: #0a8fd0; font-weight: 600; }
+      .off { fill: #f3f4f6; stroke: #e5e7eb; }
+      .ot { fill: #9ca3af; }
+    </style>
+  </defs>
+  <rect width="760" height="418" rx="16" fill="#f6f7f9"/>
+  <!-- 用户：正在跑的任务 -->
+  <rect x="272" y="22" width="426" height="38" rx="12" fill="#12b7f5"/>
+  <text x="290" y="46" font-size="15" class="t w">帮我梳理一下登录模块都有哪些问题</text>
+  <circle cx="38" cy="88" r="16" fill="#12b7f5"/>
+  <text x="38" y="93.5" text-anchor="middle" font-size="15" class="t" fill="#ffffff">⌘</text>
+  <text x="62" y="93" font-size="13" class="t m">OpenCode QQ Bot</text>
+  <!-- 选择卡 -->
+  <rect x="62" y="106" width="636" height="190" rx="12" class="bubble"/>
+  <text x="82" y="134" font-size="16" font-weight="700" class="t">⏳ 机器人正在执行任务</text>
+  <text x="82" y="162" font-size="14" class="t">你刚发来一条新消息：</text>
+  <rect x="82" y="174" width="596" height="30" rx="6" fill="#f3f4f6"/>
+  <text x="94" y="194" font-size="14" class="t">顺便看看 README 里有没有错别字</text>
+  <text x="82" y="230" font-size="14" class="t">要把它并入当前任务吗？</text>
+  <text x="82" y="254" font-size="13" class="t m">💬 并入=插进当前任务立即处理；排队=等当前任务结束后按顺序处理</text>
+  <text x="82" y="278" font-size="13" class="t m">没点到时，任务一结束自动按排队处理，消息不会丢</text>
+  <rect x="82" y="306" width="226" height="40" rx="20" class="btn"/>
+  <text x="195" y="331" text-anchor="middle" font-size="15" class="t bt">并入当前任务</text>
+  <rect x="339" y="306" width="226" height="40" rx="20" class="btn"/>
+  <text x="452" y="331" text-anchor="middle" font-size="15" class="t bt">排队等回复</text>
+  <line x1="24" y1="364" x2="736" y2="364" stroke="#e5e7eb" stroke-dasharray="4 6"/>
+  <text x="62" y="386" font-size="12" class="t m">点「并入」之后：</text>
+  <rect x="150" y="370" width="190" height="32" rx="16" class="off"/>
+  <text x="245" y="391" text-anchor="middle" font-size="14" class="t ot">✓ 已并入</text>
+  <rect x="356" y="370" width="190" height="32" rx="16" class="off"/>
+  <text x="451" y="391" text-anchor="middle" font-size="14" class="t ot">排队等回复</text>
+</svg>

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="384" viewBox="0 0 760 384" role="img" aria-label="审批卡示意：单行三键，点中打勾，其余置灰">
+  <defs>
+    <style>
+      .t { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif; fill: #1f2937; }
+      .m { fill: #6b7280; }
+      .code { font-family: "Cascadia Code", Consolas, Menlo, monospace; fill: #d6336c; }
+      .bubble { fill: #ffffff; stroke: #e5e7eb; }
+      .btn { fill: #ffffff; stroke: #12b7f5; stroke-width: 1.5; }
+      .bt { fill: #0a8fd0; font-weight: 600; }
+      .off { fill: #f3f4f6; stroke: #e5e7eb; }
+      .ot { fill: #9ca3af; }
+    </style>
+  </defs>
+  <rect width="760" height="384" rx="16" fill="#f6f7f9"/>
+  <circle cx="38" cy="40" r="16" fill="#12b7f5"/>
+  <text x="38" y="45.5" text-anchor="middle" font-size="15" class="t" fill="#ffffff">⌘</text>
+  <text x="62" y="45" font-size="13" class="t m">OpenCode QQ Bot</text>
+  <rect x="62" y="58" width="636" height="170" rx="12" class="bubble"/>
+  <text x="82" y="86" font-size="16" font-weight="700" class="t">🔐 权限审批</text>
+  <rect x="82" y="98" width="596" height="30" rx="6" fill="#f3f4f6"/>
+  <text x="94" y="118" font-size="14" class="code">rm -rf node_modules &amp;&amp; bun install</text>
+  <text x="82" y="148" font-size="14" class="t">⚡ 动作：bun install</text>
+  <text x="82" y="170" font-size="14" class="t">🖥 来源：桌面端回合（QQ 与桌面放行等效）</text>
+  <text x="82" y="192" font-size="14" class="t">💾 总是允许将保存：bun install</text>
+  <text x="82" y="214" font-size="13" class="t m">⏳ 30 分钟无响应自动拒绝；也可以直接回复文字（允许 / 总是 / 拒绝）</text>
+  <rect x="82" y="250" width="178" height="40" rx="20" class="btn"/>
+  <text x="171" y="275" text-anchor="middle" font-size="15" class="t bt">✅ 允许一次</text>
+  <rect x="291" y="250" width="178" height="40" rx="20" class="btn"/>
+  <text x="380" y="275" text-anchor="middle" font-size="15" class="t bt">⭐ 总是允许</text>
+  <rect x="500" y="250" width="178" height="40" rx="20" class="btn"/>
+  <text x="589" y="275" text-anchor="middle" font-size="15" class="t bt">❌ 拒绝</text>
+  <line x1="24" y1="312" x2="736" y2="312" stroke="#e5e7eb" stroke-dasharray="4 6"/>
+  <text x="62" y="336" font-size="12" class="t m">点「允许一次」之后：点中的打勾回显，其余置灰、不可再点</text>
+  <rect x="82" y="346" width="178" height="32" rx="16" class="off"/>
+  <text x="171" y="367" text-anchor="middle" font-size="14" class="t ot">✓ 已允许</text>
+  <rect x="291" y="346" width="178" height="32" rx="16" class="off"/>
+  <text x="380" y="367" text-anchor="middle" font-size="14" class="t ot">⭐ 总是允许</text>
+  <rect x="500" y="346" width="178" height="32" rx="16" class="off"/>
+  <text x="589" y="367" text-anchor="middle" font-size="14" class="t ot">❌ 拒绝</text>
+</svg>

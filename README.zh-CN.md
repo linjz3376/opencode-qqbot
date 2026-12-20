@@ -2,6 +2,8 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+<img src="docs/assets/banner.svg" alt="OpenCode QQ Bot：把 OpenCode 编程助手装进 QQ" width="100%">
+
 通过 QQ 机器人与 [OpenCode](https://opencode.ai) AI 编程助手对话——双向监控桌面会话、远程发起任务、权限审批与选择弹窗直达 QQ、图片语音双向、长任务不丢答案。
 
 [![npm version](https://img.shields.io/npm/v/@linjz/opencode-qqbot)](https://www.npmjs.com/package/@linjz/opencode-qqbot)
@@ -33,16 +35,28 @@
 | 自恢复 | 开机竞态退避、端口漂移自动发现与热换基、巡检告警（QQ 主动消息）、看门狗进程守护、僵尸围栏（TERM/KILL 之后仍存活的进程——实战中是提权上下文拉起、巡检无权终止的 bot——连续两轮后登记围栏：清其锁、拉替身，原进程读到围栏后自行退出）、单实例锁心跳 + 60s 周期自检（锁被他人接管/锁文件消失 → 自杀退出，杜绝多实例暗跑） |
 | 安全 | fail-closed 名单准入（名单外一律拒绝）、下载域白名单、日志密钥打码、推送内容脱敏、危险命令审批由 opencode 权限表驱动（QQ 端三键直达） |
 
-### v0.3.18 新特性
+### 亮点
 
-- **v0.3.19 热修**：`bin/openqq.js` 的 TDZ（暂时性死区）曾致 0.3.16-0.3.18 全部 `openqq` 子命令启动即 `ReferenceError`——声明顺序已修并补 bin 冒烟套件入测试链；同批修复监督租约 `--once` 自相让贤（5min 巡检被稀释成 10min，改 channel 优先级+时间戳租约，pid 仅诊断）。
-- **`qq_send_file` 一等工具**：AI 经原生工具发本机文件/图片到 QQ——JSON Schema 契约+结构化精确错误（白名单拒绝时直接列出可用根目录）；旧 `QQ_SEND_FILE:` 文本标记保留为降级。不再猜标记。
-- **`qq.recall_message` 工具**：AI 可撤回自己发到 QQ 的消息（按 `message_id`，或最近 N 条，N 不超过 5），受 QQ 的 2 分钟时限约束；长按引用机器人的消息时，提示里会带一行 `[message_id: …]`。只能撤回本机器人发给你的消息。
-- **系统级通道指令**：QQ 渲染/格式规则以会话指令注入（`<context key="qq">`），不再拼接进 prompt 正文——桌面端会话历史零污染。
-- **驾驶舱**：`/status` 升为单点总控，观察（`watch`）与桌面摘要镜像（`mirror`）的唯一开关入口；独立 `/watch` `/mirror` 命令退役。
-- **死回合诚实续作**：三信号判死（末活动阈值+工具在飞豁免窗+回合未终结）→ abort 结果留痕（判据/动作/后果三段）→ 续作 prompt 点名在飞工具去重；abort 未确认时强制模型先核进程/副作用再重做写操作。
-- **忙时默认 steer**：回合进行中收到消息默认并入当前回合（官方 steer 语义）；`/queue <文本>` 显式排队。
-- 工程面：69 套件并发测试链、state 存储加固、`deploy/` 退役、设计文档双向对账。详见 [v0.3.18 Release](https://github.com/linjz3376/opencode-qqbot/releases/tag/v0.3.18)。
+<img src="docs/assets/card-approval.svg" alt="审批卡：单行三键，点中打勾，其余置灰" width="49%"> <img src="docs/assets/card-busy-choice.svg" alt="忙时选择卡：任务进行中来了新消息，先问并入还是排队" width="49%">
+
+<img src="docs/assets/models-effort.svg" alt="推理强度：/models 列表标出强度，一条命令切换" width="72%">
+
+- **官方 SDK 缺省**：发消息与收事件都走腾讯官方 `@tencent-connect/qqbot-nodejs`，会话恢复、重连退避由 SDK 负责；手写实现保留为回退（`QQ_TRANSPORT`），两种实现共用同一套策略。
+- **审批与问答点按钮**：权限请求到 QQ 是官方样式审批卡（单行三键，点中打勾、其余置灰）；表单提问逐题成卡，多题逐题按钮。
+- **忙时不丢消息**：任务进行中来了新消息先弹选择卡：并入当前任务，或排队等回复。引擎命令、桌面端发起的回合同样算忙；没点到时任务结束自动按排队执行。
+- **推理强度一键切**：`/models` 列出每个模型可选的强度，`/models <provider/model#强度>` 或回复「序号#强度」即可切换。
+- **长任务与重启**：前台超时转后台等待（最长 24 小时）；网关 RESUME、在途台账重启对账——已答补投、在跑重挂、排队不丢；定时提醒落盘，重启后重新上弦。
+- **恰好一个 bot**：单实例锁、看门狗、僵尸围栏、巡检自愈；`/status` 一屏看全。
+- **引用与撤回**：长按引用带图或文件的消息提问，附件一并交给模型；AI 可撤回自己发出的文字、卡片与图片（2 分钟内）。
+
+### v0.3.32 更新内容
+
+- 传输层缺省切到官方 SDK；两种实现共用一套策略（受理口径、互动回应重试、限流退避、发送回执）。
+- 审批卡改官方样式单行三键；新增忙时选择卡，外部回合期间同样弹卡。
+- `/models` 支持推理强度；新增 `/review` `/init` `/automation`；`/status` 显示插件版本、引擎版本与运行时长。
+- 被引用消息的附件传给模型；图片与文件可撤回；定时提醒落盘。
+- 被动窗口缺省按会话类型取值（单聊 30 分钟、群 5 分钟）；语音转写回退优先 wav 版并支持备用端点。
+- 守护：看门狗的 kill 报错留痕（区分「无权终止」与「杀不死」）；部署脚本缺产物即拒绝；verify 真跑套件（120 套）。
 
 ## 快速开始
 
@@ -267,16 +281,18 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 四层（每文件带 `@input/@output/@pos` 头注释）：
 
 ```
-src/qq/        QQ 传输层（WS 网关 / REST API / 发送器 / 媒体）
+src/qq/        QQ 传输层（传输层接缝 QQTransport：官方 SDK 实现为缺省、手写实现为回退；网关 / REST / 发送器 / 媒体）
 src/opencode/  opencode V2 客户端（REST + SSE 事件流 / 会话 / 历史渲染）
-src/core/      业务域（审批/卡片/表单桥/投递/镜像/巡检/端口发现/限额/上下文缓存/发文件，及投递幂等 inbound-dedupe、网关持久化 gateway-state、在途台账 inflight-journal、单实例锁 instance-lock）
+src/core/      业务域（审批/卡片/表单桥/投递/镜像/巡检/端口发现/限额/上下文缓存/发文件，及投递幂等 inbound-dedupe、网关持久化 gateway-state、在途台账 inflight-journal、单实例锁 instance-lock、外部回合登记 external-turns、文件请求队列 request-queue、忙时选择 busy-choice、定时提醒 cron-reminders）
 src/bridge.ts  编排门面 + 命令系统 commands.ts + 入口 index.ts
 ```
+
+<img src="docs/assets/architecture.svg" alt="架构一图：QQ 经官方 SDK 到消息管道再到 OpenCode 服务，底座是守护与落盘" width="100%">
 
 ## 测试
 
 ```bash
-npm run verify        # tsc + 113 个单元套件（受理幂等/网关持久化/回合归属/渲染适配/台账恢复等）
+npm run verify        # tsc + 120 个单元套件（受理幂等/网关持久化/回合归属/渲染适配/台账恢复等）
 npm run test:e2e      # 五套 e2e（需 opencode 服务在跑）
 ```
 

@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="300" viewBox="0 0 1120 300" role="img" aria-label="OpenCode QQ Bot: the OpenCode coding assistant in QQ">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#153a5e"/>
+    </linearGradient>
+    <style>
+      .t { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif; }
+      .chip { fill: #0b1220; fill-opacity: 0.35; stroke: #38bdf8; stroke-width: 1.2; }
+    </style>
+  </defs>
+  <rect width="1120" height="300" rx="20" fill="url(#bg)"/>
+  <rect x="0" y="0" width="8" height="300" fill="#12b7f5"/>
+  <text x="56" y="92" font-size="46" font-weight="800" class="t" fill="#ffffff">OpenCode QQ Bot</text>
+  <text x="56" y="130" font-size="21" class="t" fill="#e2e8f0">The OpenCode coding assistant in QQ</text>
+  <text x="56" y="160" font-size="19" class="t" fill="#94a3b8">Start tasks remotely · approve with a tap · never lose a message while busy</text>
+  <rect x="56" y="186" width="176" height="34" rx="17" class="chip"/>
+  <text x="144" y="208" text-anchor="middle" font-size="14" class="t" fill="#e0f2fe">Official SDK by default</text>
+  <rect x="244" y="186" width="178" height="34" rx="17" class="chip"/>
+  <text x="333" y="208" text-anchor="middle" font-size="14" class="t" fill="#e0f2fe">Approval &amp; choice cards</text>
+  <rect x="434" y="186" width="190" height="34" rx="17" class="chip"/>
+  <text x="529" y="208" text-anchor="middle" font-size="14" class="t" fill="#e0f2fe">Merge or queue when busy</text>
+  <rect x="56" y="226" width="166" height="34" rx="17" class="chip"/>
+  <text x="139" y="248" text-anchor="middle" font-size="14" class="t" fill="#e0f2fe">Reasoning effort switch</text>
+  <rect x="234" y="226" width="150" height="34" rx="17" class="chip"/>
+  <text x="309" y="248" text-anchor="middle" font-size="14" class="t" fill="#e0f2fe">Single-instance guard</text>
+  <rect x="396" y="226" width="168" height="34" rx="17" class="chip"/>
+  <text x="480" y="248" text-anchor="middle" font-size="14" class="t" fill="#e0f2fe">Long tasks never lost</text>
+  <rect x="690" y="40" width="370" height="118" rx="14" fill="#ffffff"/>
+  <text x="712" y="70" font-size="15" font-weight="700" class="t" fill="#1f2937">🔐 Permission approval</text>
+  <text x="712" y="94" font-size="13" class="t" fill="#4b5563">⚡ Action: bun run deploy</text>
+  <rect x="712" y="108" width="100" height="30" rx="15" fill="#ffffff" stroke="#12b7f5" stroke-width="1.5"/>
+  <text x="762" y="127" text-anchor="middle" font-size="12.5" font-weight="600" class="t" fill="#0a8fd0">✅ Allow once</text>
+  <rect x="822" y="108" width="100" height="30" rx="15" fill="#ffffff" stroke="#12b7f5" stroke-width="1.5"/>
+  <text x="872" y="127" text-anchor="middle" font-size="12.5" font-weight="600" class="t" fill="#0a8fd0">⭐ Always allow</text>
+  <rect x="932" y="108" width="76" height="30" rx="15" fill="#ffffff" stroke="#12b7f5" stroke-width="1.5"/>
+  <text x="970" y="127" text-anchor="middle" font-size="12.5" font-weight="600" class="t" fill="#0a8fd0">❌ Reject</text>
+  <rect x="700" y="178" width="360" height="40" rx="12" fill="#12b7f5"/>
+  <text x="716" y="203" font-size="14.5" class="t" fill="#ffffff">/models zhipuai-coding-plan/glm-5.4#high</text>
+  <rect x="690" y="232" width="370" height="46" rx="14" fill="#ffffff"/>
+  <text x="712" y="260" font-size="14" class="t" fill="#1f2937">Model switched: glm-5.4 (effort high)</text>
+</svg>
