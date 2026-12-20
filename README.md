@@ -52,14 +52,13 @@ Built for production, not just message bridging: a self-healing watchdog, an aud
 - **Exactly one bot** — single-instance lock, watchdog, zombie fencing and patrol self-heal; `/status` shows it all in one screen.
 - **Quotes and recall** — quote a message with an image or file and ask about it; the attachments reach the model. The AI can recall the text, cards and images it sent (within 2 minutes).
 
-### What's new in v0.3.32
+### What's new in v0.3.33
 
-- The transport default is the official SDK; both implementations share one set of policies (admission, interaction ACK retry, rate-limit backoff, send receipts).
-- Approval cards in the QQ official style (one row, three buttons); new busy choice card, shown during external turns as well.
-- Reasoning effort for `/models`; new `/review`, `/init` and `/automation`; `/status` shows the plugin version, engine version and uptime.
-- Attachments of quoted messages reach the model; images and files are recallable; reminders are persisted.
-- The passive ride window defaults by scope (c2c 30 minutes, group 5 minutes); the STT fallback prefers the wav rendition and supports a second endpoint.
-- Guard: the watchdog keeps the kill error code (telling "no right to terminate" from "will not die"); the deploy script refuses to run without built artifacts; verify really runs the suites (120).
+- **Approval reliability** — a QQ turn waiting on approval is released within seconds when the desktop handles it first (or polling sees the request gone), instead of stalling until the sweeper; decisions whose reply POST fails are retried without re-pushing the card.
+- **Approval cards hardened** — exact short text verdicts only (questions and everyday words no longer approve/reject by accident); card + text send failures retry with backoff; pending approvals no longer block other sessions or stack duplicate cards; stale card taps get an explicit notice; single-chat cards solved elsewhere within 2 minutes are recalled (with the original receipt as fallback).
+- **Session & busy fixes** — replying with a bare number after `/sessions` switches sessions again (fixes a v0.3.32 regression); reasoning-effort switches are validated against the engine catalog; external turns count as busy and register for idle-aware restarts; switching sessions mid-turn releases held messages.
+- **Clearer summaries** — turns triggered by background-task completion notifications are labeled "🤖 后台任务结果" instead of "🎯 目标续跑摘要".
+- **Local plugin deploy** keeps the package version so `/status` and the watchdog read it correctly. Verify: 127 suites.
 
 ## Quick start
 
