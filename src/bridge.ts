@@ -500,6 +500,15 @@ export function createBridge(
   /** lane 是否在忙：QQ 自己派发的回合在途，或该会话上有外部回合在途（两种回合对忙时一视同仁） */
   const laneBusy = (lane: string, sessionId: string | null | undefined): boolean =>
     busyUsers.has(lane) || externalInflight(sessionId)
+  // 关心某个会话何时空闲的用户，不随换绑丢失：外部回合结束时按它放行待选、排水。
+  // 只按当前绑定找人的话，用户在回合结束前切走会话，他的待选与排队就没人放行了。
+  const laneWatchers = new Map<string, Set<string>>()
+  const watchLane = (sessionId: string | null | undefined, userId: string): void => {
+    if (!sessionId) return
+    let set = laneWatchers.get(sessionId)
+    if (!set) laneWatchers.set(sessionId, (set = new Set<string>()))
+    set!.add(userId)
+  }
   // ISSUE-4：bot 自 steer 标记册——SupersededError 时区分「自 steer 接管」与「外部接管」，
   // 自 steer 的接管提示已由 ACK 覆盖，不再发第二条矛盾提示。
   const steerMarks = new SteerMarks()
@@ -1171,7 +1180,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     externalTurnLog: externalTurns,
     // 外部回合结束：该会话上还没点的待选消息按排队放行并排水（与 QQ 回合结束时同一套处置）
     onExternalTurnEnd: (sid) => {
-      for (const uid of usersOfSession(sid)) {
+      const watchers = new Set([...usersOfSession(sid), ...(laneWatchers.get(sid) ?? [])])
+      laneWatchers.delete(sid)
+      for (const uid of watchers) {
         const lk = laneOf(uid, sid)
         void releaseHeldAsQueued(lk).then(() => drainQueue(uid, sid))
       }
@@ -1910,6 +1921,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     // 4) 合成并入消息入队：原 prompt + 补充指令，drain 在 lane 释放后续跑
     //（复用既有 FIFO/单飞/在途账全链；msgId 空=主动通道投递，同 reaper 合成 ctx 先例）
     const actx: MessageContext = { ...ctxForUser(userId), msgId: "", content: buildAmendPrompt(entry.text, add) }
+    watchLane(session.sessionId, userId)
     msgQueue.push(activeLane, userId, session.sessionId, actx)
     console.log(`[bridge] amend 并入 user=${userId.slice(0, 8)}… lane=${shortId(session.sessionId)} msg=${shortId(entry.msgId)}`)
     // 5) 手动释放 lane + drain（bgWait 已 cancel，监督不会复活抢 lane）
@@ -2062,6 +2074,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     if (!sid) return "没有绑定的会话，请先发消息建立会话再排队"
     const lane = laneKeyOf(ctx.userId, sid)
     const actx: MessageContext = { ...ctx, msgId: "", content: text }
+    watchLane(sid, ctx.userId)
     const queued = msgQueue.push(lane, ctx.userId, sid, actx)
     if (!queued) return "队列已满，请等当前任务完成或 /queue clear 后重试"
     console.log(`[queue] 显性入队 user=${ctx.userId.slice(0, 8)}… qid=${queued.job.id} ahead=${queued.ahead}`)
@@ -2390,7 +2403,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         if (busyMode === "ask" && !ctx.attachments?.length && busySid) {
           // 待选消息的受理账保持打开（stage=held）：并入时按 steered 结清，排队时转 queued；
           // 一直没点到时，当前回合一结束在 finally 里按排队放行，消息不丢。
-          const choice = busyChoice.hold(lane, { ctx, anchorSid }, busySid)
+          watchLane(busySid, ctx.userId)
+        const choice = busyChoice.hold(lane, { ctx, anchorSid }, busySid)
           if (ctx.msgId) inflight.markStage(ctx.msgId, "held")
           if (choice.items.length === 1) {
             const sent = await sendBusyChoiceCard({ appId: config.qq.appId, clientSecret: config.qq.clientSecret }, ctx, choice.id, previewOf(ctx.content))
@@ -2419,6 +2433,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret),
           )
         }
+        watchLane(anchorSid, ctx.userId)
         const queued = msgQueue.push(lane, ctx.userId, anchorSid ?? undefined, ctx)
         if (!queued) {
           if (claimedMsgId) inflight.settle(claimedMsgId, undefined, "queue-full") // 已满回执即终态，不能留账让启动对账再次执行
@@ -2962,6 +2977,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   /** 把一条待选消息排进它所在 lane 的队列（不发「已排队」长回执，由调用方汇总一句）。队列满时结清并告知。 */
   async function enqueueHeld(item: HeldItem): Promise<boolean> {
     const lk = laneOf(item.ctx.userId, item.anchorSid)
+    watchLane(item.anchorSid, item.ctx.userId)
     const queued = msgQueue.push(lk, item.ctx.userId, item.anchorSid ?? undefined, item.ctx)
     if (!queued) {
       if (item.ctx.msgId) inflight.settle(item.ctx.msgId, undefined, "queue-full") // 已回执即终态，不能留账让启动对账再次执行
