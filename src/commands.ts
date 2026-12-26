@@ -84,6 +84,8 @@ export interface CommandContext {
     stopUndo?: { ok: boolean; stillBusy: boolean; text: string } | null
     running?: boolean
     stoppedPending?: number
+    /** 被停的会话是否有 QQ 侧（含 steer 并入）在途回合记录 */
+    qqOwned?: boolean
   }>
   /** steer 降级版：/amend <补充> 打断当前任务并以「原 prompt+补充」续跑（2026-11-22，参考 Hermes update_prompt） */
   amend: (userId: string, amendment: string) => Promise<string>
@@ -294,7 +296,7 @@ async function handleSend(ctx: MessageContext, args: string, cmdCtx: CommandCont
 
 async function handleStop(ctx: MessageContext, cmdCtx: CommandContext): Promise<string> {
   const hadSession = !!cmdCtx.sessions.getSession(ctx.userId)
-  const { cleared, title, stopUndo, running, stoppedPending: stoppedPendingRaw } = await cmdCtx.stopAll(ctx.userId)
+  const { cleared, title, stopUndo, running, qqOwned, stoppedPending: stoppedPendingRaw } = await cmdCtx.stopAll(ctx.userId)
   const stoppedPending = stoppedPendingRaw ?? 0
   const suffix = cleared > 0 ? `，队列中的 ${cleared} 条已清空` : ""
   const queueNote = cleared > 0 ? `\n队列中的 ${cleared} 条已清空。` : ""
@@ -325,9 +327,12 @@ async function handleStop(ctx: MessageContext, cmdCtx: CommandContext): Promise<
       ? `当前没有正在执行的任务，队列中的 ${cleared} 条已清空。要撤销上一回合请发 /undo`
       : "当前没有正在执行的任务。要撤销上一回合请发 /undo"
   }
-  // 桌面端发起的回合：只停止，不替用户撤销别人的消息
-  const originNote = running === true ? "（该回合不是从 QQ 发起的，未撤销；要撤销请发 /undo）" : ""
-  return `已发送停止请求：${target}${suffix}${originNote}${pendingNote}`
+  // 已发出引擎中止（abort/interrupt）：明确说「已中止模型回合」，与「回滚文件（undo）」分开表述
+  const originNote =
+    qqOwned === false
+      ? "（该回合不是从 QQ 发起的，未回滚文件；要回滚请发 /undo）"
+      : "（未回滚已写文件；要回滚请发 /undo）"
+  return `⏹️ 已中止当前正在执行的模型回合：${target}${suffix}${originNote}${pendingNote}`
 }
 
 // Q1：/queue 查看与管理忙碌队列（2026-11-05：默认视图 join 台账，不再只看内存）

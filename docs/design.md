@@ -158,7 +158,7 @@ gateway 事件 → inbound-dedupe（K1/K2 幂等）→ 命令分流（commands.t
 | K1 | msgId 原子认领（跨进程文件锁） | 同一 msgId 重复受理 → 静默拒（QQ 重推/重放不产生二次执行） |
 | K2 | 内容指纹（稳定尾段随机段） | 窗口内同内容 → 短提示拒；窗口外重投按重发处理 |
 
-**忙时语义（2026-12-19 owner 裁定，取代 2026-11-23 的 steer 缺省）**：会话忙时新来的文字消息**先弹选择卡**（`core/busy-choice.ts`）：⏳ 正在执行任务 + 新消息预览 + 两键「并入当前任务」（逐条 steer 进在途回合，账按 steered 结清）/「排队等回复」（静默入队，回合结束按序执行）；没点到时回合结束按排队放行，卡片随之失效；同一 lane 后续忙时消息并入同一张卡；别人点的与失效点击忽略；附件消息不弹卡，照旧排队；`/stop`、`/queue clear` 连待选一并清掉。「忙」不分回合来源（2026-12-20 owner 裁定，官方端同口径）：QQ 自己派发的回合与外部回合（引擎注册表命令、桌面端、后台通知发起）在途时同样弹卡；外部回合在途登记与摘要镜像开关无关，结束事件一律清除登记并回调 bridge 放行待选、排水，QQ 回合与外部回合共用 `releaseHeldAsQueued` 这一个放行出口。待选消息的台账阶段是 `held`（等多久都不判孤儿，`/queue` 显示待选择）。`QQ_BUSY_DEFAULT`：`ask`（缺省）/ `steer`（自动并入，官方 TUI 忙时 Enter=steer）/ `queue`（直接排队）。**显性入队动词**=`/queue <文本>`：把文本显式排进 FIFO，当前任务跑完后按队列语义执行。附件消息不走 steer（回落排队）。
+**忙时语义（owner 裁定，缺省 ask）**：会话忙时新来的文字消息**先弹选择卡**（`core/busy-choice.ts`）：⏳ 正在执行任务 + 新消息预览 + 两键「并入当前任务」（逐条 steer 进在途回合）/「排队等回复」（静默入队，回合结束按序执行）；steer 并入后消息已被引擎受理但回合仍在跑（官方 `delivery:"steer"`=下一次模型调用前投递），台账保持 `inflight` 并记 `steeredAt`（stage=running、回填 sessionId/promptId），由 steer 跟踪器在会话回合真结束（消息列表最后并入 user 行之后出现 `idle` 标记，SSE 触发+轮询兜底）后按结局结清并向该用户回传最终正文；期间 lane 按忙处理（不放行队列）、内容指纹保留在 K2 在途防重内；若并发 `/stop` 或外部中止，条目按 `cancelled` 结清且跟踪器不再投递；没点到时回合结束按排队放行，卡片随之失效；同一 lane 后续忙时消息并入同一张卡；别人点的与失效点击忽略；附件消息不弹卡，照旧排队；`/stop`、`/queue clear` 连待选一并清掉。「忙」不分回合来源（2026-12-20 owner 裁定，官方端同口径）：QQ 自己派发的回合与外部回合（引擎注册表命令、桌面端、后台通知发起）在途时同样弹卡；外部回合在途登记与摘要镜像开关无关，结束事件一律清除登记并回调 bridge 放行待选、排水，QQ 回合与外部回合共用 `releaseHeldAsQueued` 这一个放行出口。待选消息的台账阶段是 `held`（等多久都不判孤儿，`/queue` 显示待选择）。`QQ_BUSY_DEFAULT`：`ask`（缺省）/ `steer`（自动并入，官方 TUI 忙时 Enter=steer）/ `queue`（直接排队）。**显性入队动词**=`/queue <文本>`：把文本显式排进 FIFO，当前任务跑完后按队列语义执行。附件消息不走 steer（回落排队）。
 
 **队列（message-queue）**：每 lane 一条 FIFO（lane 粒度 = `QQ_LANE_SCOPE`，见 §2.3；owner 2026-11-14 裁定缺省 `per-session-peer` = 官方 per-peer 串行的会话级细腻化），每 lane 上限 20；僵尸/长回合只堵所在 lane。**入队即锚定 sessionId 快照，drain 按锚定会话派发**——排队期间绑定切走，消息仍回锚定会话执行（跟原会话，不跟漂移的绑定）；无绑定消息落 null lane，派发时经 getOrCreate 解析并按解析结果补锁。两条独立语义同时呈现——
 
@@ -177,21 +177,22 @@ gateway 事件 → inbound-dedupe（K1/K2 幂等）→ 命令分流（commands.t
 
 **派生视图（queue-view，`deriveQueueView` 纯函数）**——输入固定（台账条目 + 队列 job + 运行态 + now），输出可复算；不制造新事实，join 键优先级 `msgId > queueId > fingerprint`。
 
-对外 9 个状态（文案唯一）：
+对外状态（文案唯一）：
 
 | 状态 | 含义 | 判定 |
 |---|---|---|
 | claimed | 已受理，未入队/派发 | 台账 inflight；不在队列/运行；age ≤ 90s |
 | queued | 排队中 | inflight + 在内存队列 |
 | dispatched | 已派发，等 prompt 落库 | inflight + 有 sessionId 无 promptId |
-| running | 执行中 | inflight + 有 promptId + 该条目会话的 busy lane 命中（每 lane 至多一条；用户多 lane 可并行） |
+| running | 执行中 | inflight + 有 promptId + 该条目会话的 busy lane 命中（含 steered 在途 lane；每 lane 至多一条；用户多 lane 可并行） |
 | background | 后台等待 | bgWaits 命中该 session |
 | settled | 已答 | settled + reason=answered |
-| rejected | 已拒/作废 | settled + reason ∈ {queue-full, duplicate-msgid, duplicate-intent, cancelled, dropped, expired, error, redispatch, manual, blocked, superseded} |
+| rejected | 最近拒绝（拒绝/失败白名单） | settled + reason ∈ REJECTED_REASONS（`error`、`queue-full`、`duplicate-msgid`、`duplicate-intent`、`blocked`、`expired`）+ 结清时刻 `updatedAt` 距今 `0～REJECTED_WINDOW_MS`（默认 30min） |
+| cancelled | 最近取消（单列，不算拒绝） | settled + reason ∈ {cancelled, dropped} + 结清时刻距今 `0～REJECTED_WINDOW_MS`；`/status` 摘要行在有取消时单列「最近取消 N」 |
 | orphan | 孤儿 | inflight；不在队列/运行/后台；**从未进过派发级**（claimed/queued；已派发级 stage≥dispatched 永不判孤儿，归 dispatched 并告警——2026-11-05 实证：drain 派发窗口会被误报孤儿刷屏）；age > 90s（`QQ_ORPHAN_MS` 可调） |
 | ghost | 幽灵 | 在队列但台账无 inflight（违例，必须显示） |
 
-计算顺序：队列逐条（台账有→queued / 无→ghost）→ 台账 inflight 逐条（busy 命中→running；bgWaits→background；超阈→orphan；否则→claimed）→ 最近拒绝（30min 内）→ 不变量校验。
+计算顺序：队列逐条（台账有→queued / 无→ghost）→ 台账 inflight 逐条（busy 命中→running；bgWaits→background；超阈→orphan；否则→claimed）→ 最近拒绝与最近取消（按结清时刻窗口）→ 不变量校验。
 
 不变量（每次计算校验并展示违例）：
 

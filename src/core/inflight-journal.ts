@@ -1,6 +1,6 @@
 // @input:  fs/path/os（台账落盘）
 // @output: claimInflight, recordInflight, settleInflight, pendingInflight, classifyInflight（纯函数供测试）,
-//          markInflightStage, listInflightView, pruneInflightEntries（保留策略纯函数）, newInflightAttemptId,
+//          markInflightStage, markInflightSteered, listInflightView, pruneInflightEntries（保留策略纯函数）, newInflightAttemptId,
 //          resetInflightJournal（测试用）,
 //          INFLIGHT_MAX_AGE_MS, SETTLED_RETENTION_MS, SETTLED_RETENTION_LIMIT, redispatchMaxAgeMs
 // @pos:    core - 在途台账（重启换代丢消息修复：QQ 消息派发落账、答复送达销账、启动对账）
@@ -52,6 +52,11 @@ export interface InflightEntry {
   lastError?: string
   /** 死回合自动续作已消耗次数（2026-11-19 owner 裁定：单任务续作上限 3 次，落盘防重启洗白） */
   resumeCount?: number
+  /**
+   * steer 并入在途回合的时刻：并入后回合仍在执行，state 保持 inflight 并落 steeredAt，
+   * 至所在回合真结束（或 /stop 中止）才结清；期间指纹仍在 K2 在途防重范围内。
+   */
+  steeredAt?: number
 }
 
 export type InflightStage = "claimed" | "held" | "queued" | "dispatched" | "running" | "background" | "settled"
@@ -235,6 +240,8 @@ export function claimInflightDetailed(entry: Omit<InflightEntry, "state">, opts?
         stage: entry.stage ?? "claimed",
         updatedAt: now,
         ownerPid: entry.ownerPid ?? process.pid,
+        steeredAt: undefined,
+        settleReason: undefined,
       })
     } else {
       entries.push({
@@ -287,6 +294,7 @@ export function recordInflight(entry: Omit<InflightEntry, "state">, file?: strin
         updatedAt: now,
         settleReason: undefined,
         ownerPid: entry.ownerPid ?? process.pid,
+        steeredAt: undefined,
       })
       return
     }
@@ -382,6 +390,30 @@ export function markInflightPromptId(msgId: string, promptId: string, file?: str
     if (!entry.promptId) entry.promptId = promptId
     entry.stage = "running"
     entry.updatedAt = Date.now()
+  })
+}
+
+/**
+ * steer 并入落账：不销账，原地标记 steeredAt 并把 stage 推进到 running（回填 sessionId/promptId）。
+ * 返回是否仍在途并实际标记（并发 /stop 已结清时返回 false，调用方不再挂跟踪）。
+ */
+export function markInflightSteered(
+  msgId: string,
+  sessionId: string,
+  promptId: string,
+  file?: string,
+): boolean {
+  if (!msgId || !sessionId) return false
+  return mutate(file, (entries) => {
+    const entry = entries.find((e) => e.msgId === msgId && e.state === "inflight")
+    if (!entry) return false
+    const now = Date.now()
+    entry.steeredAt = now
+    entry.stage = "running"
+    entry.sessionId = sessionId
+    if (promptId && !entry.promptId) entry.promptId = promptId
+    entry.updatedAt = now
+    return true
   })
 }
 
@@ -540,6 +572,7 @@ export interface InflightJournal {
   pending: typeof pendingInflight
   view: typeof listInflightView
   markStage: typeof markInflightStage
+  markSteered: typeof markInflightSteered
   markPromptId: typeof markInflightPromptId
   markResume: typeof markInflightResume
   reset: typeof resetInflightJournal
@@ -555,6 +588,7 @@ export function createInflightJournal(file?: string): InflightJournal {
     pending: () => pendingInflight(file),
     view: () => listInflightView(file),
     markStage: (msgId, stage, patch, opts) => markInflightStage(msgId, stage, patch, { ...opts, file }),
+    markSteered: (msgId, sessionId, promptId) => markInflightSteered(msgId, sessionId, promptId, file),
     markPromptId: (msgId, promptId) => markInflightPromptId(msgId, promptId, file),
     markResume: (msgId, promptId, resumeCount) => markInflightResume(msgId, promptId, resumeCount, file),
     reset: () => resetInflightJournal(file),

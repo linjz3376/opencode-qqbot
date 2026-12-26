@@ -112,6 +112,7 @@ import { startSendRequestConsumer } from "./core/send-requests.js"
 import { startRecallRequestConsumer, tryRecallSentMessage } from "./core/recall-requests.js"
 import { getSentIndex, recordSentReceipt, sentTargetOf } from "./core/sent-index.js"
 import { createExternalTurnLog, externalTurnLogFile } from "./core/external-turns.js"
+import { steerCompletion, resolveSteerPollMs } from "./core/steer-tracker.js"
 import type { InteractionEvent } from "./qq/types.js"
 // O7b：解析/格式化保持经 bridge 再导出——单测与既有调用方导入路径不变
 export { parsePermissionDecision, formatPermissionPrompt, formatPermissionConflictNotice } from "./core/permission.js"
@@ -458,6 +459,15 @@ export function finalAnswerText(msgs: SessionMessage[], promptId: string, baseli
   return text
 }
 
+interface SteerSessionWatch {
+  items: Map<string, { promptId: string; baseline: number; ctx: MessageContext }>
+  timer: ReturnType<typeof setInterval>
+  unsub: () => void
+  checking: boolean
+  sseIdleAt: number
+  sseOutcome: string
+}
+
 export interface Bridge {
   handleMessage: (ctx: MessageContext) => Promise<void>
   // HC2（2026-10-26）：暴露事件流句柄，index 侧链路自愈巡检需对其热换基
@@ -497,9 +507,20 @@ export function createBridge(
   const externalTurns = createExternalTurnLog(externalTurnLogFile(storageAppId))
   const externalInflight = (sessionId: string | null | undefined): boolean =>
     !!sessionId && externalTurns.list().some((record) => record.sessionId === sessionId)
-  /** lane 是否在忙：QQ 自己派发的回合在途，或该会话上有外部回合在途（两种回合对忙时一视同仁） */
+  // steer 并入在途 lane（台账 state=inflight 且带 steeredAt）：回合未结束前 lane 仍忙，
+  // 即使原 QQ 回合被 steer 接管提前退出（busyUsers 已释放）也不误放行队列。
+  const steeredLanes = (userId?: string): Set<string> => {
+    const set = new Set<string>()
+    for (const e of inflight.pending()) {
+      if (e.steeredAt === undefined || !e.sessionId) continue
+      if (userId !== undefined && e.userId !== userId) continue
+      set.add(laneKeyOf(e.userId, e.sessionId))
+    }
+    return set
+  }
+  /** lane 是否在忙：QQ 自己派发的回合、steer 并入未结的回合、或该会话上有外部回合在途 */
   const laneBusy = (lane: string, sessionId: string | null | undefined): boolean =>
-    busyUsers.has(lane) || externalInflight(sessionId)
+    busyUsers.has(lane) || externalInflight(sessionId) || steeredLanes().has(lane)
   // 关心某个会话何时空闲的用户，不随换绑丢失：外部回合结束时按它放行待选、排水。
   // 只按当前绑定找人的话，用户在回合结束前切走会话，他的待选与排队就没人放行了。
   const laneWatchers = new Map<string, Set<string>>()
@@ -512,6 +533,8 @@ export function createBridge(
   // ISSUE-4：bot 自 steer 标记册——SupersededError 时区分「自 steer 接管」与「外部接管」，
   // 自 steer 的接管提示已由 ACK 覆盖，不再发第二条矛盾提示。
   const steerMarks = new SteerMarks()
+  // steer 并入回合跟踪器：sessionId → 未结 steered 条目与监听（完成/中止/超期才销账）
+  const steerWatches = new Map<string, SteerSessionWatch>()
   // 用户主动中止标记册（/undo 运行中撤销）：按会话×回合绑定，等待方消费后不补发空回执
   const abortMarks = new AbortMarks()
   // /undo 进行中持有的 lane：drain 跳过，撤销完成后再出队
@@ -520,7 +543,7 @@ export function createBridge(
   /** 该用户是否有任一 lane 在忙（/status 展示用） */
   const anyLaneBusy = (userId: string): boolean => {
     for (const k of busyUsers) if (userIdOfLane(k) === userId) return true
-    return externalInflight(sessions.getSession(userId)?.sessionId)
+    return externalInflight(sessions.getSession(userId)?.sessionId) || steeredLanes(userId).size > 0
   }
   /** 出站推送门（design §3.4）：QQ 只呈现当前绑定会话——锚定≠绑定即不推 */
   const isBoundSession = (userId: string, sessionId: string): boolean =>
@@ -1480,8 +1503,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       orphanMs: resolveOrphanMs(process.env.QQ_ORPHAN_MS),
       queueMax: QUEUE_MAX,
       runtime: {
-        // 会话隔离：busyLanes 即 busyUsers（lane 键集合）；running 按条目自身会话判定
-        busyLanes: busyUsers,
+        // 会话隔离：busyLanes 含 QQ 前台 lane 与 steer 并入未结 lane；running 按条目自身会话判定
+        busyLanes: new Set([...busyUsers, ...steeredLanes(userId)]),
         draining: draining.size > 0,
         bgSessions: new Set(bgWaits.keys()),
       },
@@ -1535,6 +1558,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     stopUndo: { ok: boolean; stillBusy: boolean; text: string } | null
     /** 任务级挂起物清理计数（2026-12-19 /stop 全量闭环）：审核挂起槽 + 表单桥挂起条目 + 序号选择槽 */
     stoppedPending: number
+    /** 被停的会话是否有 QQ 侧（含 steer 并入）在途回合记录 */
+    qqOwned: boolean
   }> {
     const cleared = queueApi.clear(userId)
     // /stop 是任务级显式终止（owner 2026-12-19「清理当前任务全部内容」）：QQ 侧挂起物随停全清——
@@ -1546,10 +1571,12 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     const stoppedPending = (permCleared ? 1 : 0) + (formCleared ? 1 : 0) + (selectionCleared ? 1 : 0)
     const session = sessions.getSession(userId)
     let running = false
+    let ownedTurnsCount = 0
     let stopUndo: { ok: boolean; stillBusy: boolean; text: string } | null = null
     if (session) {
       const sid = session.sessionId
       const { turns, interrupted } = await abortOwnedTurns(userId, sid, "stop")
+      ownedTurnsCount = turns.length
       running = turns.length > 0 || interrupted === true
       let settled = 0
       for (const e of inflight.pending()) {
@@ -1561,8 +1588,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       for (const k of [...busyUsers]) if (userIdOfLane(k) === userId) busyUsers.delete(k)
       for (const k of [...draining]) if (userIdOfLane(k) === userId) draining.delete(k)
       if (settled > 0) console.log(`[bridge] stopAll 结清在途账 user=${userId.slice(0, 8)}… count=${settled}`)
-      // 撤销对象=该会话上最新一条 QQ 派发且已落 prompt 的在途回回合，边界取其 promptId
-      const target = turns.find((e) => e.promptId)
+      // 撤销对象=该会话上最新一条独立 QQ 派发且已落 prompt 的在途回合，边界取其 promptId；
+      // steer 并入条目是回合中途插话，不以其 promptId 做整回合文件回滚。
+      const target = turns.find((e) => e.promptId && !e.steeredAt)
       if (target?.promptId) {
         const { outcome } = await revertTurn(userId, sid, target.promptId, "stop")
         const stillBusy = !outcome.ok && outcome.stillBusy
@@ -1581,7 +1609,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       }
       for (const lk of msgQueue.laneKeysOf(userId)) void drainQueue(userId, sessionIdOfLane(lk))
     }
-    return { cleared, title: session?.title, running, stopUndo, stoppedPending }
+    return { cleared, title: session?.title, running, stopUndo, stoppedPending, qqOwned: ownedTurnsCount > 0 }
   }
 
   // 台账诊断命令实现（/ledger /ledger check /ledger settle）
@@ -1996,6 +2024,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     }
     busyUsers.delete(lane)
     draining.delete(lane)
+    // 被中止会话上的 steered 跟踪即刻清理（已在上方按 cancelled 销账，不再投递结果）
+    void checkSteerWatch(sid)
     return { turns, interrupted }
   }
 
@@ -2423,8 +2453,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         const busyMode = resolveBusyMode(process.env.QQ_BUSY_DEFAULT)
         const busySid = laneBusySid
         if (busyMode === "ask" && !ctx.attachments?.length && busySid) {
-          // 待选消息的受理账保持打开（stage=held）：并入时按 steered 结清，排队时转 queued；
-          // 一直没点到时，当前回合一结束在 finally 里按排队放行，消息不丢。
+          // 待选消息的受理账保持打开（stage=held）：并入后保持 inflight 并标 steeredAt，回合真结束才结清；
+          // 排队时转 queued；一直没点到时，当前回合一结束在 finally 里按排队放行，消息不丢。
           watchLane(busySid, ctx.userId)
         const choice = busyChoice.hold(lane, { ctx, anchorSid }, busySid)
           if (ctx.msgId) inflight.markStage(ctx.msgId, "held")
@@ -2987,14 +3017,170 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     }
   }
 
-  /** 把一条消息并入在途回合（官方 steer）。成功=引擎已受理，账按 steered 结清；失败返回 false，调用方改走排队。 */
+  function releaseSteeredSessionQueues(sessionId: string): void {
+    const watchers = new Set([...usersOfSession(sessionId), ...(laneWatchers.get(sessionId) ?? [])])
+    for (const uid of watchers) {
+      const lk = laneOf(uid, sessionId)
+      void releaseHeldAsQueued(lk).then(() => drainQueue(uid, sessionId))
+    }
+  }
+
+  function teardownSteerWatch(sessionId: string): void {
+    const w = steerWatches.get(sessionId)
+    if (!w) return
+    clearInterval(w.timer)
+    try { w.unsub() } catch { /* 退订失败不阻断收尾 */ }
+    steerWatches.delete(sessionId)
+  }
+
+  function trackSteeredEntry(ctx: MessageContext, sessionId: string, promptId: string, baseline: number): void {
+    if (!ctx.msgId) return
+    const trackedCtx: MessageContext = { ...ctx, anchorSessionId: sessionId }
+    const existing = steerWatches.get(sessionId)
+    if (existing) {
+      existing.items.set(ctx.msgId, { promptId, baseline, ctx: trackedCtx })
+      return
+    }
+    const pollMs = resolveSteerPollMs(process.env.QQ_STEER_POLL_MS)
+    const items = new Map<string, { promptId: string; baseline: number; ctx: MessageContext }>()
+    items.set(ctx.msgId, { promptId, baseline, ctx: trackedCtx })
+    const w: SteerSessionWatch = {
+      items,
+      timer: setInterval(() => void checkSteerWatch(sessionId), pollMs),
+      unsub: () => {},
+      checking: false,
+      sseIdleAt: 0,
+      sseOutcome: "",
+    }
+    w.unsub = eventStream.subscribe(sessionId, (ev) => {
+      if (
+        ev.type === "session.idle" ||
+        ev.type === "session.execution.succeeded" ||
+        ev.type === "session.execution.failed" ||
+        ev.type === "session.execution.interrupted"
+      ) {
+        w.sseIdleAt = Date.now()
+        w.sseOutcome =
+          ev.type === "session.execution.interrupted"
+            ? "interrupted"
+            : ev.type === "session.execution.failed"
+              ? "failed"
+              : "succeeded"
+        void checkSteerWatch(sessionId)
+      }
+    })
+    w.timer.unref?.()
+    steerWatches.set(sessionId, w)
+  }
+
+  /**
+   * steer 完成核对（SSE 触发 + 周期轮询）：只对仍在台账 in-flight 的 steered 条目结算。
+   * 外部已销账（/stop cancelled、/ledger 人工结清等）只摘跟踪不重复投递。
+   */
+  async function checkSteerWatch(sessionId: string): Promise<void> {
+    const w = steerWatches.get(sessionId)
+    if (!w || w.checking) return
+    w.checking = true
+    try {
+      let pendingSteered = inflight.pending().filter((e) => e.sessionId === sessionId && e.steeredAt !== undefined)
+      const stillIds = new Set(pendingSteered.map((e) => e.msgId))
+      for (const id of [...w.items.keys()]) if (!stillIds.has(id)) w.items.delete(id)
+      if (pendingSteered.length === 0) {
+        teardownSteerWatch(sessionId)
+        releaseSteeredSessionQueues(sessionId)
+        return
+      }
+      const listJson = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
+      const msgs = listJson?.data ?? []
+      const trackItems = pendingSteered.map((e) => {
+        const t = w.items.get(e.msgId)
+        const promptId = t?.promptId || e.promptId || ""
+        return { msgId: e.msgId, ...(promptId ? { promptId } : {}), baseline: t?.baseline ?? e.at, at: e.at }
+      })
+      const r = steerCompletion({
+        messages: msgs,
+        items: trackItems,
+        signalIdle: w.sseIdleAt > 0 && Date.now() - w.sseIdleAt >= 800,
+        ...(w.sseOutcome ? { signalOutcome: w.sseOutcome } : {}),
+      })
+
+      for (const id of r.expiredIds) {
+        const e = pendingSteered.find((x) => x.msgId === id)
+        if (!e) continue
+        const ctx = w.items.get(e.msgId)?.ctx ?? { ...ctxForUser(e.userId), anchorSessionId: sessionId }
+        w.items.delete(e.msgId)
+        if (inflight.settle(e.msgId, e.attemptId, "expired")) {
+          await safeDeliver(
+            ctx,
+            "⚠️ 并入任务的消息未确认完成（超时，或回合在并入投递前先结束），本条未自动重发；如需执行请重发，进展可用 /history 查看",
+          ).catch(() => {})
+        }
+      }
+      if (r.expiredIds.length > 0) {
+        pendingSteered = pendingSteered.filter((e) => !r.expiredIds.includes(e.msgId))
+        if (pendingSteered.length === 0) {
+          teardownSteerWatch(sessionId)
+          releaseSteeredSessionQueues(sessionId)
+          return
+        }
+      }
+      if (!r.done) return
+
+      const reason: SettleReason =
+        r.outcome === "interrupted" ? "cancelled" : r.outcome === "failed" && !r.answer ? "error" : "answered"
+      for (const e of pendingSteered) inflight.settle(e.msgId, e.attemptId, reason)
+      console.log(
+        `[bridge] steer 并入回合已终结 session=${shortId(sessionId)} count=${pendingSteered.length} outcome=${r.outcome ?? "?"} reason=${reason}`,
+      )
+
+      // 本回合结果由 QQ steer 跟踪回传：通知镜像按 QQ 回合同口径去重摘要
+      mirror.beginTurn(sessionId)
+      const lastPrompt = [...pendingSteered].pop()?.promptId ?? ""
+      if (lastPrompt) mirror.markQqPrompt(sessionId, lastPrompt)
+      mirror.scheduleUnlock(sessionId)
+
+      const byUser = new Map<string, MessageContext>()
+      for (const e of pendingSteered) {
+        if (byUser.has(e.userId)) continue
+        const t = w.items.get(e.msgId)
+        byUser.set(e.userId, t?.ctx ?? { ...ctxForUser(e.userId), anchorSessionId: sessionId })
+      }
+      teardownSteerWatch(sessionId)
+      for (const ctx of byUser.values()) {
+        const body =
+          reason === "answered"
+            ? r.answer
+              ? `📤 你并入的消息已处理完成：\n\n${r.answer}`
+              : "📤 你并入的消息已随当前回合处理完成（未返回文本正文），详情可用 /history 查看"
+            : reason === "cancelled"
+              ? "⏹️ 你并入的消息所在回合已被中止，本条未继续执行；如需处理请重新发送"
+              : "⚠️ 你并入的消息所在回合执行失败，详情可用 /history 查看"
+        await safeDeliver(ctx, redactSecrets(body)).catch(() => {})
+      }
+      releaseSteeredSessionQueues(sessionId)
+    } catch (error) {
+      console.error(`[bridge] steer 跟踪轮询失败 session=${shortId(sessionId)}:`, toErrorMessage(error))
+    } finally {
+      w.checking = false
+    }
+  }
+
+  /**
+   * 把一条消息并入在途回合（官方 steer：delivery="steer" 在下一次模型调用前并入当前回合）。
+   * 引擎受理成功 ≠ 回合结束：保持 inflight（stage=running、steeredAt、promptId），指纹仍在 K2 防重内；
+   * 由 steer 跟踪器在会话回合真结束时结清并回传结果；失败返回 false，调用方改走排队。
+   */
   async function steerIntoSession(ctx: MessageContext, sessionId: string): Promise<boolean> {
     try {
-      await client.session.prompt({ path: { id: sessionId }, body: { text: ctx.content, delivery: "steer" } })
-      // 账侧：本条 msgId 由在途回合负责答复，steered 结清（孤儿收割不误伤）
-      if (ctx.msgId) inflight.settle(ctx.msgId, undefined, "steered")
+      const res = await client.session.prompt({ path: { id: sessionId }, body: { text: ctx.content, delivery: "steer" } })
+      const promptId = res?.data?.id ?? ""
+      const baseline = res?.data?.time?.created ?? Date.now()
+      // markSteered 原子确认仍在途（并发 /stop 已结清则不挂跟踪）
+      if (ctx.msgId && inflight.markSteered(ctx.msgId, sessionId, promptId)) {
+        trackSteeredEntry(ctx, sessionId, promptId, baseline)
+      }
       steerMarks.mark(sessionId)
-      console.log(`[bridge] 忙时 steer 并入 lane=${shortId(sessionId)} msg=${shortId(ctx.msgId)}`)
+      console.log(`[bridge] 忙时 steer 并入 lane=${shortId(sessionId)} msg=${shortId(ctx.msgId)}（回合结束再结清）`)
       return true
     } catch (error) {
       console.log(`[bridge] 忙时 steer 失败 msg=${shortId(ctx.msgId)}: ${toErrorMessage(error)}`)

@@ -145,7 +145,7 @@ export interface OpencodeClient {
       path: { id: string }
       query?: { limit?: number; cursor?: string }
     }): Promise<{ data?: SessionMessage[]; cursor?: { next?: string } }>
-    prompt(opts: { path: { id: string }; body: { text: string } & PromptOptions }): Promise<{ data?: { time?: { created?: number } } }>
+    prompt(opts: { path: { id: string }; body: { text: string } & PromptOptions }): Promise<{ data?: { id?: string; time?: { created?: number } } }>
     setModel(opts: { path: { id: string }; body: { model: { providerID: string; id: string; variant?: string } } }): Promise<unknown>
     setAgent(opts: { path: { id: string }; body: { agent: string } }): Promise<unknown>
   }

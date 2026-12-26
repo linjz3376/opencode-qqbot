@@ -1,6 +1,6 @@
 // @input:  ./inflight-journal（InflightEntry/SettleReason）, ./message-queue（QueuedJob/previewText/agoLabel）
 // @output: deriveQueueView, formatQueueReply, formatLedgerReply, formatStatusLine,
-//          shortId, ORPHAN_DEFAULT_MS, REJECTED_WINDOW_MS, QUEUE_REPLY_MAX_CHARS
+//          shortId, ORPHAN_DEFAULT_MS, REJECTED_WINDOW_MS, REJECTED_REASONS, QUEUE_REPLY_MAX_CHARS
 // @pos:    core - 队列/台账可观测性派生视图（纯函数：同一输入必得同一状态与文案）
 //
 // 背景（2026-11-05 队列测试1–20）：内存队列只回答"谁在等"，磁盘台账只回答"谁没答"，
@@ -12,8 +12,21 @@ import { messageFingerprint } from "./inbound-dedupe.js"
 
 /** 孤儿判定阈值：台账在途、不在队列、也不在运行/后台，超过该时长即孤儿。 */
 export const ORPHAN_DEFAULT_MS = 90_000
-/** "最近拒绝"展示窗口。 */
+/** "最近拒绝/取消"展示窗口（按结清时刻 updatedAt 计）。 */
 export const REJECTED_WINDOW_MS = 30 * 60_000
+/**
+ * 「最近拒绝」原因白名单：只有被拒绝/执行失败的结清才算拒绝。
+ * steered（已并入）/answered/superseded/redispatch/manual 属正常结清；
+ * cancelled/dropped 属用户主动取消，单列「最近取消」。
+ */
+export const REJECTED_REASONS: ReadonlySet<string> = new Set([
+  "error",
+  "queue-full",
+  "duplicate-msgid",
+  "duplicate-intent",
+  "blocked",
+  "expired",
+])
 /** 单条回复字符上限（超过分页，避免 QQ 长文体验崩坏）。 */
 export const QUEUE_REPLY_MAX_CHARS = 1800
 const PAGE_SIZE = 10
@@ -31,6 +44,7 @@ export type ViewStage =
   | "ghost"
   | "settled"
   | "rejected"
+  | "cancelled"
 
 export interface ViewEntry {
   msgId: string
@@ -73,8 +87,10 @@ export interface QueueView {
   orphan: ViewEntry[]
   /** 幽灵：队列有、台账无 */
   ghost: ViewEntry[]
-  /** 最近拒绝/作废（settled 且 reason != answered） */
+  /** 最近拒绝（settled 且原因命中 REJECTED_REASONS 白名单、结清时刻在窗口内） */
   rejected: ViewEntry[]
+  /** 最近取消/人工删除（cancelled / dropped，窗口内，不计入拒绝） */
+  cancelled: ViewEntry[]
   /** 最近已答（供 /ledger 展示） */
   settledRecent: ViewEntry[]
   /** 全部在途（含上述分类，按受理时间升序） */
@@ -89,6 +105,7 @@ export interface QueueView {
     orphan: number
     ghost: number
     rejected: number
+    cancelled: number
     settledRecent: number
   }
   warnings: string[]
@@ -105,6 +122,7 @@ const STAGE_LABEL: Record<ViewStage, string> = {
   ghost: "幽灵",
   settled: "已结",
   rejected: "已拒",
+  cancelled: "已取消",
 }
 
 const REASON_LABEL: Record<SettleReason, string> = {
@@ -308,10 +326,22 @@ export function deriveQueueView(input: DeriveQueueViewInput): QueueView {
     e.position = i + 1
   })
 
+  // 窗口按结清时刻（updatedAt 回落 at）计算并设 [0, window] 下上界：排队久后被取消不会迅速滑出窗口，
+  // 未来时间戳条目也不会误入；排序同样按结清时刻新→旧。
+  const inWindow = (e: InflightEntry): boolean => {
+    const age = now - (e.updatedAt ?? e.at)
+    return age >= 0 && age <= rejectedWindowMs
+  }
+  const bySettledAtDesc = (a: InflightEntry, b: InflightEntry): number =>
+    (b.updatedAt ?? b.at) - (a.updatedAt ?? a.at) || b.at - a.at
   const rejected = settled
-    .filter((e) => e.settleReason !== undefined && e.settleReason !== "answered" && now - e.at <= rejectedWindowMs)
-    .sort((a, b) => b.at - a.at)
+    .filter((e) => e.settleReason !== undefined && REJECTED_REASONS.has(e.settleReason) && inWindow(e))
+    .sort(bySettledAtDesc)
     .map((e) => toViewEntry(e, "rejected"))
+  const cancelled = settled
+    .filter((e) => (e.settleReason === "cancelled" || e.settleReason === "dropped") && inWindow(e))
+    .sort(bySettledAtDesc)
+    .map((e) => toViewEntry(e, "cancelled"))
 
   const settledRecent = settled
     .slice()
@@ -383,6 +413,7 @@ export function deriveQueueView(input: DeriveQueueViewInput): QueueView {
     orphan,
     ghost,
     rejected,
+    cancelled,
     settledRecent,
     inflightEntries,
     counts: {
@@ -395,6 +426,7 @@ export function deriveQueueView(input: DeriveQueueViewInput): QueueView {
       orphan: orphan.length,
       ghost: ghost.length,
       rejected: rejected.length,
+      cancelled: cancelled.length,
       settledRecent: settledRecent.length,
     },
     warnings,
@@ -569,7 +601,14 @@ export function formatQueueReply(view: QueueView, opts: QueueReplyOptions = {}):
   if (view.counts.rejected > 0) {
     lines.push(`最近拒绝 ${view.counts.rejected} 条`)
     for (const e of view.rejected.slice(0, 5)) {
-      lines.push(`  · ${previewText(e.text, PREVIEW)} · ${reasonLabel(e.settleReason)} · ${clock(e.at)}`)
+      lines.push(`  · ${previewText(e.text, PREVIEW)} · ${reasonLabel(e.settleReason)} · ${clock(e.updatedAt ?? e.at)}`)
+    }
+  }
+
+  if (view.counts.cancelled > 0) {
+    lines.push(`最近取消 ${view.counts.cancelled} 条`)
+    for (const e of view.cancelled.slice(0, 5)) {
+      lines.push(`  · ${previewText(e.text, PREVIEW)} · ${reasonLabel(e.settleReason)} · ${clock(e.updatedAt ?? e.at)}`)
     }
   }
 
@@ -633,7 +672,7 @@ export function formatLedgerReply(view: QueueView, opts: LedgerReplyOptions = {}
     } else {
       lines.push(filter === "rejected" ? `最近拒绝 ${list.length} 条：` : `最近结清 ${list.length} 条：`)
       for (const e of list.slice(0, 10)) {
-        lines.push(` · ${previewText(e.text, PREVIEW)} · ${clock(e.at)} · ${reasonLabel(e.settleReason)} · att ${shortId(e.attemptId)}`)
+        lines.push(` · ${previewText(e.text, PREVIEW)} · ${clock(e.updatedAt ?? e.at)} · ${reasonLabel(e.settleReason)} · att ${shortId(e.attemptId)}`)
       }
     }
   }
@@ -665,7 +704,8 @@ function formatLedgerDetail(entry: ViewEntry, maxChars: number): string {
   return clampReply(lines, maxChars, "详情过长")
 }
 
-/** /status 摘要行：五个数字回答"队列/台账是否健康"。 */
+/** /status 摘要行：回答"队列/台账是否健康"（有取消时单列最近取消，不混进拒绝）。 */
 export function formatStatusLine(view: QueueView): string {
-  return `队列/台账：排队 ${view.counts.queued} · 在途 ${view.counts.inflight} · 执行中 ${view.counts.running} · 孤儿 ${view.counts.orphan} · 最近拒绝 ${view.counts.rejected}`
+  const base = `队列/台账：排队 ${view.counts.queued} · 在途 ${view.counts.inflight} · 执行中 ${view.counts.running} · 孤儿 ${view.counts.orphan} · 最近拒绝 ${view.counts.rejected}`
+  return view.counts.cancelled > 0 ? `${base} · 最近取消 ${view.counts.cancelled}` : base
 }
