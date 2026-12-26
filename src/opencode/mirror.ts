@@ -9,7 +9,7 @@
 import type { SessionMessage } from "./client.js"
 import { redactSecrets } from "./history.js"
 import { labelBlock } from "../core/markdown.js"
-import { chronologicalMessages } from "../core/message-order.js"
+import { chronologicalMessages, lastTriggerBoundaryIndex } from "../core/message-order.js"
 
 const USER_CLIP = 160
 export const DIGEST_TITLE_MAX_WIDTH = 20 // 10 个中文，或 20 个 ASCII 的等效显示宽度
@@ -59,17 +59,7 @@ function answerClipLimit(): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
 }
 
-function isDigestBoundary(m: SessionMessage): boolean {
-  return m.type === "user" || (m.type as string | undefined) === "synthetic"
-}
 
-/** 最近回合边界下标（ordered 必须已按时间升序；user 与 synthetic 同属回合触发边界）。 */
-function digestBoundaryIndex(ordered: readonly SessionMessage[]): number {
-  for (let i = ordered.length - 1; i >= 0; i--) {
-    if (isDigestBoundary(ordered[i])) return i
-  }
-  return -1
-}
 
 /**
  * 摘要回合边界消息 id（QQ 直答身份守卫用）：与 digestTurnKey、buildDigest 同一锚点口径——
@@ -77,13 +67,13 @@ function digestBoundaryIndex(ordered: readonly SessionMessage[]): number {
  */
 export function digestAnchorUserId(messages: SessionMessage[]): string | undefined {
   const ordered = chronologicalMessages(messages)
-  const idx = digestBoundaryIndex(ordered)
+  const idx = lastTriggerBoundaryIndex(ordered)
   return idx >= 0 ? (ordered[idx].id ?? undefined) : undefined
 }
 
 export function digestTurnKey(messages: SessionMessage[]): string | null {
   const ordered = chronologicalMessages(messages)
-  const lastUserIdx = digestBoundaryIndex(ordered)
+  const lastUserIdx = lastTriggerBoundaryIndex(ordered)
   if (lastUserIdx < 0) return null
   for (let i = ordered.length - 1; i > lastUserIdx; i--) {
     const m = ordered[i]
@@ -113,7 +103,7 @@ export function buildDigest(
   // 同样 type=synthetic，带 metadata.source），单列「🤖 后台任务结果」，不冒名目标续跑；
   // 其余 synthetic 标「🎯 目标续跑摘要」。
   // kickoff 轮（引擎不打标）：边界 user 文本==goal 设定原文时同标（bot 侧标记近似）。
-  const lastUserIdx = digestBoundaryIndex(ordered)
+  const lastUserIdx = lastTriggerBoundaryIndex(ordered)
   if (lastUserIdx < 0) return null
   let goalDriven = ordered[lastUserIdx].type === "synthetic"
   let backgroundDriven = false

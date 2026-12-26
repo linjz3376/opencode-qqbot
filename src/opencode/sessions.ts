@@ -6,6 +6,8 @@ import { storedVariantOf } from "../core/model-ref.js"
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from "fs"
 import { dirname } from "path"
 import type { OpencodeClient } from "./client.js"
+import { fetchSessionPage } from "./message-fetch.js"
+import { newestFirstMessages } from "../core/message-order.js"
 
 interface UserSession {
   sessionId: string
@@ -215,11 +217,7 @@ export class SessionManager {
     sessionId: string,
   ): Promise<{ providerID: string; id: string; variant?: string } | undefined> {
     try {
-      const res = await this.client.session.messages({ path: { id: sessionId }, query: { limit: 20 } })
-      const items = [...(res?.data ?? [])]
-      if (items.some((m) => (m.time?.created ?? 0) > 0)) {
-        items.sort((a, b) => (b.time?.created ?? 0) - (a.time?.created ?? 0))
-      }
+      const items = newestFirstMessages(await fetchSessionPage(this.client.session, sessionId, 20))
       for (const m of items) {
         if (m.type !== "assistant") continue
         const model = m.model

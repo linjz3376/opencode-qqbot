@@ -17,7 +17,18 @@
 //   POST   /session/{id}/permission/{requestID}/reply {decision} -> 204
 //   GET    /agent                       -> { data: [...] }
 //   GET    /model                       -> { data: [ { providerID, modelID } ] } (flat)
-import { chronologicalMessages } from "../core/message-order.js"
+import { turnStateOf, fallbackAnswerStolen, SupersededError } from "../core/message-order.js"
+import { fetchSessionWindow } from "./message-fetch.js"
+
+// 消息域纯函数统一由 core/message-order.ts 实现；此处原路径再导出保持既有调用与测试导入兼容。
+export {
+  turnStateOf,
+  collectReplyText,
+  fallbackAnswerStolen,
+  needOlderMessagesPage,
+  SupersededError,
+} from "../core/message-order.js"
+export type { TurnState } from "../core/message-order.js"
 
 export type PermissionDecision = "once" | "always" | "reject"
 
@@ -211,191 +222,7 @@ function apiCallTimeoutMs(): number {
 }
 const API_CALL_TIMEOUT_MS = apiCallTimeoutMs()
 
-// 取 baseline 之后最后一个有正文的 assistant 消息，丢弃 reasoning/tool 与阶段前导语。
-// 长回合会产生多条“正在检查/进度总结”assistant 文本；全部拼接会把过程包装成多条
-// 相近答案。promptAndWait 与后台等待都只应交付最终回答。
-export function collectReplyText(msgs: SessionMessage[], baseline: number): string {
-  const latest = msgs
-    .filter((x) => x.type === "assistant" && (x.time?.created ?? 0) >= baseline)
-    .sort((a, b) => (b.time?.created ?? 0) - (a.time?.created ?? 0))
-    .find((x) => (x.content ?? []).some((p) => p.type === "text" && p.text?.trim()))
-  return (latest?.content ?? [])
-    .filter((p) => p.type === "text")
-    .map((p) => p.text ?? "")
-    .join("\n")
-    .trim()
-}
-
-// 修复⑧（2026-11-03 定案）：回合边界归属——共享会话错误源实证（expA 等 21 分钟
-// 拿到桌面排障报告）：collectReplyText 的「baseline 后最新 assistant」在共享会话
-// 会抓到别回合产物。正确口径=只取本回合自己：
-//   ① 定位本回合 user 行——promptId 精确匹配（prompt API 受理返回值）；
-//   ② 兜底时间锚：created == baseline 的 user 行（受理即落库，±1s 容差错 skew）；
-//   ③ 边界=该 user 行 → 下一条 user 行之前；hasIdle/text 都只看边界内。
-// 锚点全部失配（形状变化/兼容旧数据）→ 回落旧 baseline 判据（anchored=false）。
-export interface TurnState {
-  /** true=已按回合边界定位（text/hasIdle 只关乎本回合）；false=回落旧判据 */
-  anchored: boolean
-  /** 本回合（或旧判据窗口内）是否已出现 idle 终结标记 */
-  hasIdle: boolean
-  /** 本回合（或旧判据窗口内）最终 assistant 正文；无正文为空串 */
-  text: string
-  /** DEF-qqbot-20261107-P2：本回合已被同会话新输入接管（runner 接管语义，
-   *  回合已死，idle/正文永远不会到来）；前台/后台等待方据此按「被打断」终态结算 */
-  superseded: boolean
-  /** DEF-qqbot-20261112-2：text 所在 assistant 消息是否已终结（time.completed）。
-   *  正文可能已流式落库但消息未完成（典型=工具阻塞在权限审批）——此时正文≠回合已完，
-   *  完成判定必须继续等 idle/正文终结；引擎 step.ended/failed/interrupted 均落 completed，
-   *  被杀回合不受影响。未锚定回落路径不应用该守卫，恒 true。 */
-  textCompleted: boolean
-}
-
-/** DEF-qqbot-20261107-P2（2026-11-07）：本回合被同会话新输入接管。
- *  前台/后台等待方捕获后给用户可见交代并按 superseded 销账——不等 30 分钟超时、
- *  不谎称「转后台继续执行」、不再交付占位符。 */
-export class SupersededError extends Error {
-  constructor(readonly sessionId: string) {
-    super(`superseded: 会话 ${sessionId} 的回合被同会话新输入接管`)
-    this.name = "SupersededError"
-  }
-}
-
-export function turnStateOf(msgs: SessionMessage[], promptId: string, baseline: number): TurnState {
-  const ordered = chronologicalMessages(msgs, { reverseWhenUntimed: false })
-  let userIdx = -1
-  if (promptId) userIdx = ordered.findIndex((m) => m.type === "user" && m.id === promptId)
-  if (userIdx < 0 && baseline > 0) {
-    // 修复⑧时间锚兜底：baseline 即本回合 user 行 created（受理即落库），取最近命中；
-    // 容差 200ms 仅吸收毫秒级落库偏差，防同窗紧邻行误绑（17:37 定案：5 连发行距 ms 级，锚必最准）。
-    let best = -1
-    let bestDelta = Number.POSITIVE_INFINITY
-    for (let i = ordered.length - 1; i >= 0; i--) {
-      if (ordered[i].type !== "user") continue
-      const delta = Math.abs((ordered[i].time?.created ?? 0) - baseline)
-      if (delta < bestDelta) {
-        bestDelta = delta
-        best = i
-      }
-    }
-    if (best >= 0 && bestDelta <= 200) userIdx = best
-  }
-  if (userIdx < 0) {
-    // 回落旧判据：在升序序列上取最早一条 >= baseline 的 idle，与输入数组顺序无关
-    const idle = ordered.find((x) => x.type === "idle" && (x.time?.created ?? 0) >= baseline)
-    return {
-      anchored: false,
-      hasIdle: Boolean(idle),
-      text: collectReplyText(msgs, baseline),
-      superseded: false,
-      textCompleted: true, // 回落路径不应用 textCompleted 守卫（后台 finish 只信 anchored）
-    }
-  }
-  let end = ordered.length
-  for (let i = userIdx + 1; i < ordered.length; i++) {
-    if (ordered[i].type === "user") {
-      end = i
-      break
-    }
-  }
-  const boundary = ordered.slice(userIdx + 1, end)
-  let text = ""
-  let textCompleted = false
-  for (let i = boundary.length - 1; i >= 0; i--) {
-    const m = boundary[i]
-    if (m.type !== "assistant") continue
-    const joined = (m.content ?? [])
-      .filter((p) => p.type === "text" && p.text?.trim())
-      .map((p) => p.text ?? "")
-      .join("\n")
-      .trim()
-    if (joined) {
-      text = joined
-      // DEF-qqbot-20261112-2：正文消息是否已终结——权限挂起中消息 streamed 但无
-      // completed，正文已见而回合未完（2026-11-12 ZERO2 实证：此类回合被误结、
-      // 交付「无文本产出」假完成）
-      textCompleted = Boolean(m.time?.completed)
-      break
-    }
-  }
-  // 防线 A 修正（2026-11-07 第二版，实测早交后钉死）：下一 user 接替判 done 必须
-  // 以「本回合正文已落库」为守卫——POST /prompt 受理即建 user 行（排队消息不等
-  // 前回合结束），无守卫会把「正文未生成的进行中回合」判 done，交付
-  // (AI 未返回内容) 且丢失真实答案（11-07 10:16 实证）。正文在=回合实质已完，
-  // 接替判据才安全；正文空则继续等 idle/正文。
-  const nextTurnStarted = end < ordered.length && Boolean(text)
-  // DEF-qqbot-20261107-P2（11-07 10:16/10:29 实证 ×2）：OpenCode V2 runner 对忙会话的
-  // 新 /prompt 是「接管」语义——新 user 行受理即在途回合被 打断（消息链实证：assistant
-  // finish=tool_calls 后无第二步，死回合）。防线 A 守卫只防早交占位符，防不了「等一个
-  // 永远不会来的 idle/正文」：死回合会挂到前台 30 分钟超时，转后台还谎称任务继续执行。
-  // 判定口径：边界内无正文、无 idle（回合未完），但边界外（下一条 user 行之后）已出现
-  // assistant/idle 活动 → runner 已在推进后续回合，本回合死亡。正文已落库或本回合 idle
-  // 已现时不适用（superseded 仅在 !text 下计算，正常终结维持原判定）。
-  let superseded = false
-  if (!text && end < ordered.length) {
-    const lastBoundaryCreated = boundary.length
-      ? (boundary[boundary.length - 1].time?.created ?? 0)
-      : (ordered[userIdx].time?.created ?? 0)
-    superseded = ordered
-      .slice(end + 1)
-      .some((m) => (m.type === "assistant" || m.type === "idle") && (m.time?.created ?? 0) > lastBoundaryCreated)
-  }
-  return {
-    anchored: true,
-    hasIdle: boundary.some((m) => m.type === "idle") || nextTurnStarted,
-    text,
-    superseded,
-    textCompleted,
-  }
-}
-
 let client: OpencodeClient | null = null
-
-/**
- * DEF-qqbot-20261110-9 归属守卫（纯函数，导出供测试）：
- * anchored=false 的回落命中是否属于「邻回合答案」——命中的 assistant 正文若位于
- * 消息窗口中最后一条 user 行之前，则它属于更早的回合（本回合 user 尚未落库），
- * 回落不得取用它（否则该回合被假完成，内容再被 24h 去重拦截后无声消失）。
- */
-export function fallbackAnswerStolen(
-  msgs: Array<{ type?: string; time?: { created?: number }; content?: Array<{ type?: string; text?: string }> }>,
-  text: string,
-): boolean {
-  if (!text.trim()) return false
-  const ordered = chronologicalMessages(msgs, { reverseWhenUntimed: false })
-  let lastUserIdx = -1
-  ordered.forEach((m, i) => {
-    if (m.type === "user") lastUserIdx = i
-  })
-  if (lastUserIdx < 0) return false
-  const needle = text.trim()
-  const idx = ordered.findIndex(
-    (m, i) =>
-      m.type === "assistant" &&
-      i < lastUserIdx &&
-      (m.content ?? []).some((p) => p.type === "text" && typeof p.text === "string" && p.text.trim() === needle),
-  )
-  return idx >= 0
-}
-
-/**
- * 回合窗口是否因分页截断缺少本回合锚点 user 行、需要向更早分页补抓。
- * 判据：本窗口既无 promptId 精确命中，也无 baseline（±200ms）时间锚命中，
- * 且窗口内最老消息晚于 baseline（本回合 user 行的 created 等于 baseline，必比窗口内所有项都旧 → 属分页截断；
- * 若窗口最老项早于 baseline，说明窗口只是尚未看到本回合 user 行，继续轮询本页即可，不浪费补抓）。
- * 引擎 `/message` limit 上限为 200。
- */
-export function needOlderMessagesPage(
-  pageItems: ReadonlyArray<{ id?: string; type?: string; time?: { created?: number } }>,
-  promptId: string,
-  baseline: number,
-  nextCursor: string | undefined,
-): boolean {
-  if (!nextCursor || pageItems.length === 0 || baseline <= 0) return false
-  if (promptId && pageItems.some((m) => m.type === "user" && m.id === promptId)) return false
-  if (pageItems.some((m) => m.type === "user" && Math.abs((m.time?.created ?? 0) - baseline) <= 200)) return false
-  const oldestCreated = Math.min(...pageItems.map((m) => m.time?.created ?? 0))
-  return oldestCreated > baseline
-}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -447,6 +274,16 @@ export function createClient(baseUrl: string): OpencodeClient {
     return JSON.parse(txt)
   }
 
+  // /message 唯一 HTTP 构造点：limit 夹紧到 1 至 200（引擎上限 200，缺省不回落 50），游标统一编码
+  const sessionMessages: OpencodeClient["session"]["messages"] = async (opts) => {
+    const rawLimit = Number(opts.query?.limit ?? 200)
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 200
+    const query = new URLSearchParams()
+    query.set("limit", String(limit))
+    if (opts.query?.cursor) query.set("cursor", opts.query.cursor)
+    return json(await req(`/session/${opts.path.id}/message?${query.toString()}`))
+  }
+
   const oc: OpencodeClient = {
     get baseUrl() {
       return base
@@ -495,13 +332,7 @@ export function createClient(baseUrl: string): OpencodeClient {
       async revertDiscard(opts) {
         return json(await req(`/session/${opts.path.id}/revert`, { method: "DELETE" }))
       },
-      async messages(opts) {
-        const query = new URLSearchParams()
-        if (opts.query?.limit !== undefined) query.set("limit", String(opts.query.limit))
-        if (opts.query?.cursor) query.set("cursor", opts.query.cursor)
-        const suffix = query.size > 0 ? `?${query.toString()}` : ""
-        return json(await req(`/session/${opts.path.id}/message${suffix}`))
-      },
+      messages: sessionMessages,
       async prompt(opts) {
         return json(await req(`/session/${opts.path.id}/prompt`, { method: "POST", body: JSON.stringify(opts.body) }))
       },
@@ -735,27 +566,9 @@ export function createClient(baseUrl: string): OpencodeClient {
         // 无响应」终态抛错（走调用方响应超时→转后台路径接管）。SupersededError
         // 是正常终态不是故障，必须穿透不计数。
         try {
-          const listJson = await json(await req(`/session/${sessionId}/message?limit=200`))
+          // 窗口与锚点补抓统一走 message-fetch 出口（底层复用 sessionMessages 单页方法）
+          const msgs = await fetchSessionWindow({ messages: sessionMessages }, sessionId, { promptId, baseline })
           consecutivePollFails = 0
-          const msgs: SessionMessage[] = [...(listJson?.data ?? [])]
-          // 超 200 条消息的长回合锚点 user 行可能被挤出首页：仅在窗口内无法锚定且游标存在时向更早翻页补抓（有界）
-          let nextCursor: string | undefined = listJson?.cursor?.next
-          let extraPages = 0
-          const seenIds = new Set(msgs.map((m) => m.id).filter((id): id is string => Boolean(id)))
-          while (needOlderMessagesPage(msgs, promptId, baseline, nextCursor) && extraPages < 5) {
-            const moreJson = await json(
-              await req(`/session/${sessionId}/message?limit=200&cursor=${encodeURIComponent(nextCursor as string)}`),
-            )
-            const items: SessionMessage[] = moreJson?.data ?? []
-            for (const it of items) {
-              if (it.id && seenIds.has(it.id)) continue
-              if (it.id) seenIds.add(it.id)
-              msgs.push(it)
-            }
-            extraPages++
-            nextCursor = moreJson?.cursor?.next
-            if (items.length === 0) break
-          }
           // Completion = the idle marker of THIS turn (修复⑧ 回合边界归属)。
           // Tool-using turns emit several assistant messages (reasoning+tool) before
           // the final text one, so "first completed assistant" would return an empty

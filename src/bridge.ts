@@ -113,7 +113,12 @@ import { startRecallRequestConsumer, tryRecallSentMessage } from "./core/recall-
 import { getSentIndex, recordSentReceipt, sentTargetOf } from "./core/sent-index.js"
 import { createExternalTurnLog, externalTurnLogFile } from "./core/external-turns.js"
 import { steerCompletion, resolveSteerPollMs } from "./core/steer-tracker.js"
-import { chronologicalMessages } from "./core/message-order.js"
+import { chronologicalMessages, locatePromptAnchorIndex } from "./core/message-order.js"
+import { finalAnswerText } from "./core/message-order.js"
+import { fetchSessionWindow, fetchSessionHistory } from "./opencode/message-fetch.js"
+
+// 终稿纯函数统一在 core/message-order.ts 实现，原路径再导出保持测试导入兼容
+export { finalAnswerText } from "./core/message-order.js"
 import type { InteractionEvent } from "./qq/types.js"
 // O7b：解析/格式化保持经 bridge 再导出——单测与既有调用方导入路径不变
 export { parsePermissionDecision, formatPermissionPrompt, formatPermissionConflictNotice } from "./core/permission.js"
@@ -379,17 +384,7 @@ export function streamLivenessDetail(
   // 回合边界（与 turnStateOf 同构：promptId 精确锚 > 200ms 时间锚）
   let startIdx = 0
   if (turn.anchored) {
-    let userIdx = ordered.findIndex((m) => m.type === "user" && m.id === promptId)
-    if (userIdx < 0 && baseline > 0) {
-      let best = -1
-      let bestDelta = Number.POSITIVE_INFINITY
-      for (let i = ordered.length - 1; i >= 0; i--) {
-        if (ordered[i].type !== "user") continue
-        const delta = Math.abs((ordered[i].time?.created ?? 0) - baseline)
-        if (delta < bestDelta) { bestDelta = delta; best = i }
-      }
-      if (best >= 0 && bestDelta <= 200) userIdx = best
-    }
+    const userIdx = locatePromptAnchorIndex(ordered, promptId, baseline)
     startIdx = userIdx >= 0 ? userIdx + 1 : 0
   }
   let latestActivity = 0
@@ -418,47 +413,7 @@ export function streamLivenessDetail(
   return { state: "alive", runningTools: [...runningTools] }
 }
 
-// ===== 终稿提取（2026-11-10 工作稿误投事故根修）=====
-// 事故：owner 收到「📤…结果如下：更新测试（新文案+missingIdleDone 用例）：」——那是被打断回合
-// 的【工作稿】（同消息文本段后带工具段），不是答案。口径：同消息含工具段=工作稿，不作答案投递；
-// 只取边界内最后一条「纯文本 assistant 消息」；一条都没有=未产出，走 superseded 如实交代。
-function assistantTextOf(m: SessionMessage): string {
-  return (m.content ?? [])
-    .filter((p) => p.type === "text" && p.text?.trim())
-    .map((p) => p.text ?? "")
-    .join("\n")
-    .trim()
-}
-function hasToolPart(m: SessionMessage): boolean {
-  return (m.parts ?? []).some((p) => p.type === "tool") || (m.content ?? []).some((p) => p.type === "tool")
-}
 
-export function finalAnswerText(msgs: SessionMessage[], promptId: string, baseline: number): string {
-  const ordered = chronologicalMessages(msgs, { reverseWhenUntimed: false })
-  let userIdx = promptId ? ordered.findIndex((m) => m.type === "user" && m.id === promptId) : -1
-  if (userIdx < 0 && baseline > 0) {
-    let best = -1
-    let bestDelta = Number.POSITIVE_INFINITY
-    for (let i = ordered.length - 1; i >= 0; i--) {
-      if (ordered[i].type !== "user") continue
-      const delta = Math.abs((ordered[i].time?.created ?? 0) - baseline)
-      if (delta < bestDelta) { bestDelta = delta; best = i }
-    }
-    if (best >= 0 && bestDelta <= 200) userIdx = best
-  }
-  const inBoundary = (m: SessionMessage, idx: number): boolean => {
-    if (userIdx >= 0) return idx > userIdx
-    return (m.time?.created ?? 0) >= baseline
-  }
-  let text = ""
-  for (let i = 0; i < ordered.length; i++) {
-    const m = ordered[i]
-    if (m.type !== "assistant" || !inBoundary(m, i)) continue
-    const t = assistantTextOf(m)
-    if (t && !hasToolPart(m)) text = t // 工作稿（含工具段）跳过
-  }
-  return text
-}
 
 interface SteerSessionWatch {
   items: Map<string, { promptId: string; baseline: number; ctx: MessageContext }>
@@ -728,10 +683,10 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     /** 接管前抢救：旧回合已有产出 → 先投递结果再按 answered 销账；否则 superseded。 */
     async function rescueThenSettle(tid: string): Promise<void> {
       try {
-        const probe = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
+        const probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
         if (finished) return // 探测期间 finish 已赢 race（已结算/已投递），不得双投
-        // 终稿提取（2026-11-10 工作稿误投事故）：只取纯文本终稿；工作稿不算结果
-        const rescuedText = finalAnswerText(probe?.data ?? [], promptId, baseline)
+        // 终稿提取（统一 message-order 纯函数）：只取纯文本终稿；工作稿不算结果
+        const rescuedText = finalAnswerText(probeMsgs, promptId, baseline)
         if (rescuedText) {
           finished = true
           inflight.settle(tid, undefined, "answered")
@@ -757,8 +712,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       // 落在死回合上时改按被打断终态结算，不交付「后台任务完成」假结果。
       if (kind === "done" && promptId) {
         try {
-          const probe = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
-          const turn = turnStateOf(probe?.data ?? [], promptId, baseline)
+          const probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
+          const turn = turnStateOf(probeMsgs, promptId, baseline)
           if (turn.anchored && turn.superseded) return finish("superseded")
           // 2026-11-10 修正：无 idle 但有正文=被杀回合实质已完（重复派发→接管打断链不产生 idle），
           // 不得再以「本回合尚未结束」为由忽略——正文在即交付（与防线 A 同口径）。
@@ -795,8 +750,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       // SSE 完成事件后给最终消息落库留 2 秒余量，避免读到半截
       await new Promise((r) => setTimeout(r, 2000))
       try {
-        const listJson = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
-        const msgs = listJson?.data ?? []
+        const msgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
         // 终稿提取：与 rescue 同口径——工作稿（含工具段）不作答案投递
         const text = finalAnswerText(msgs, promptId, baseline)
         await safeDeliver(
@@ -890,10 +844,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     async function tick(): Promise<void> {
       if (cancelled || finished) return
       try {
-        const listJson = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
+        const msgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
         probeFails = 0
         unreachableAlerted = false
-        const msgs = listJson?.data ?? []
 
         // H2 停滞检测：消息数或最新 created 变化=有进展；零进展超窗则提醒用户。
         // 回合状态先于提醒计算（2026-11-03：提醒文案要带「执行中/已停滞/状态不明」）。
@@ -1806,8 +1759,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       // bgWait 会话有自带 giveup/停滞保险网
       if (!sid || bgWaits.has(sid)) continue
       // 引擎探针：会话消息列表 + turnStateOf（与 bgWait finish 同判据）；失败=本轮不动手
-      const probe = await client.session.messages({ path: { id: sid }, query: { limit: 200 } }).catch(() => undefined)
-      const msgs = probe?.data
+      const msgs = await fetchSessionWindow(client.session, sid, { promptId: entry.promptId ?? "", baseline: entry.at }).catch(() => undefined)
       const lastMsgAt = msgs?.length ? Math.max(...msgs.map((m) => m.time?.created ?? 0)) : entry.at
       const turn = msgs ? turnStateOf(msgs, entry.promptId ?? "", entry.at) : null
       const dec = decideReap({
@@ -1855,8 +1807,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       const lane = laneOf(entry.userId, entry.sessionId)
       const until = reaperCooldown.get(lane) ?? 0
       if (now < until) continue
-      const probe = await client.session.messages({ path: { id: entry.sessionId } }).catch((error: unknown) => error)
-      const sessionExists = probe instanceof Error ? sessionExistsFromProbeError(probe.message) : true
+      const probeErr = await fetchSessionWindow(client.session, entry.sessionId).then(() => undefined, (error: unknown) => error)
+      const sessionExists = probeErr instanceof Error ? sessionExistsFromProbeError(probeErr.message) : true
       const dec = decideDispatchStall({ entry, sessionExists, now, stallMs: DISPATCH_STALL })
       if (dec.kind !== "reap-ghost" && dec.kind !== "reap-lost") continue
       // 动作前重验：账仍 inflight 同 attemptId；lane 若忙（该会话正被别的回合占用）一并释放
@@ -2074,9 +2026,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     const session = sessions.getSession(userId)
     if (!session) return "没有绑定的会话，无事可撤销"
     const sid = session.sessionId
-    let msgs: Awaited<ReturnType<typeof client.session.messages>>["data"] = []
+    let msgs: SessionMessage[] = []
     try {
-      msgs = (await client.session.messages({ path: { id: sid }, query: { limit: 200 } })).data ?? []
+      msgs = await fetchSessionWindow(client.session, sid)
     } catch (error) {
       return `读取会话失败：${toErrorMessage(error)}`
     }
@@ -2643,8 +2595,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             setTimeout(() => {
               void (async () => {
                 try {
-                  const listJson = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
-                  const msgs = listJson?.data ?? []
+                  const msgs = await fetchSessionWindow(client.session, sessionId)
                   const progressed = msgs.some((m) => (m.time?.created ?? 0) >= conflictAt)
                   if (!progressed) {
                     await safeDeliver(
@@ -2732,8 +2683,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           // 「已完成未投递」——完成于竞态窗口的答案先补投，不得谎称未产出。
           let rescuedText = ""
           try {
-            const probe = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
-            const turn = turnStateOf(probe?.data ?? [], promptId, 0)
+            const probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId })
+            const turn = turnStateOf(probeMsgs, promptId, 0)
             if (turn.text) rescuedText = turn.text
           } catch {
             /* 探测失败落到原 superseded 交代 */
@@ -3091,8 +3042,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         releaseSteeredSessionQueues(sessionId)
         return
       }
-      const listJson = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
-      const msgs = listJson?.data ?? []
+      const msgs = await fetchSessionWindow(client.session, sessionId)
       const trackItems = pendingSteered.map((e) => {
         const t = w.items.get(e.msgId)
         const promptId = t?.promptId || e.promptId || ""
@@ -3279,25 +3229,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
 }
 
 export async function fetchRecoveryMessages(client: OpencodeClient, sessionId: string): Promise<SessionMessage[]> {
-  const all: SessionMessage[] = []
-  const seenIds = new Set<string>()
-  let cursor: string | undefined
-  // 单页上限 200（引擎硬上限），最多 10 页共 2000 条；按 id 去重并保持服务端返回顺序（默认降序）。
-  for (let page = 0; page < 10; page++) {
-    const res = await client.session.messages({ path: { id: sessionId }, query: { limit: 200, cursor } })
-    const items = res?.data ?? []
-    for (const m of items) {
-      if (m.id) {
-        if (seenIds.has(m.id)) continue
-        seenIds.add(m.id)
-      }
-      all.push(m)
-    }
-    const next = res?.cursor?.next
-    if (!next || next === cursor || items.length === 0) break
-    cursor = next
-  }
-  return all
+  // 多页历史抓取统一委托 opencode/message-fetch.ts 出口（200/页、上限 10 页、按 id 去重）
+  return fetchSessionHistory(client.session, sessionId)
 }
 
 async function maybeHandlePendingSelection(

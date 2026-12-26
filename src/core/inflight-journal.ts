@@ -12,7 +12,7 @@ import { storageFile } from "./storage.js"
 import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, openSync, closeSync, unlinkSync, statSync } from "fs"
 import { join } from "path"
 import { admissionDecision } from "./inbound-dedupe.js"
-import { chronologicalMessages } from "./message-order.js"
+import { chronologicalMessages, slicePromptWindow } from "./message-order.js"
 
 export interface InflightEntry {
   /** 跟踪键：真实 QQ msgId；重派回合为合成键 redispatch-<sessionId>-<ts> */
@@ -532,15 +532,8 @@ export function classifyInflight(
   }
   if (userIdx < 0) return { kind: "lost" }
 
-  // 回合边界 = 原用户消息之后、下一条用户消息之前。后续新回合的 idle/答案
-  // 不能拿来给原回合销账。
-  let turnEnd = ordered.length
-  for (let i = userIdx + 1; i < ordered.length; i++) {
-    if (ordered[i].type === "user") {
-      turnEnd = i
-      break
-    }
-  }
+  // 回合边界复用 message-order 的 slicePromptWindow 统一口径（本 user 之后、下一 user 之前）
+  const { end: turnEnd } = slicePromptWindow(ordered, userIdx)
 
   // 有 assistant 正文 ≠ 回合完成。必须在该回合边界内看到 idle，才允许补投。
   const completed = ordered.slice(userIdx + 1, turnEnd).some((m) => m.type === "idle")

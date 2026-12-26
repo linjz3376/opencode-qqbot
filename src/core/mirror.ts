@@ -17,6 +17,7 @@ import {
 } from "../opencode/mirror.js"
 import { laneKeyOf } from "./message-queue.js"
 import { chronologicalMessages } from "./message-order.js"
+import { fetchSessionWindow } from "../opencode/message-fetch.js"
 import { redactSecrets } from "../opencode/history.js"
 import type { SessionMessage } from "../opencode/client.js"
 import type { DeliveryContentOptions, OnSentMessage } from "./delivery.js"
@@ -288,8 +289,7 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
           console.log(`[mirror] 摘要为空，${retryDelays[attempt]}ms 后重试（${attempt}/${retryDelays.length - 1}）session=${sessionID}`)
           await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]))
         }
-        const listJson = await client.session.messages({ path: { id: sessionID }, query: { limit: 200 } })
-        const messages = listJson?.data ?? []
+        const messages = await fetchSessionWindow(client.session, sessionID)
         const turnKey = digestTurnKey(messages)
         if (turnKey && mirroredTurns.get(sessionID) === turnKey) {
           console.log(`[mirror] 跳过：逻辑回合已镜像 session=${sessionID} turn=${turnKey}`)

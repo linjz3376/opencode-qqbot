@@ -139,7 +139,8 @@
 
 | 模块路径 | 职责 | 关键机制 |
 |---|---|---|
-| `opencode/client.ts` | V2 REST 客户端与前台回合运行器 | 原生 fetch 直连（Basic Auth：`OPENCODE_PASSWORD` 存在时注入，401 脱敏）；`promptAndWait` 用 `delivery:"steer"` 下发（声明前台在场 → 引擎审批门闭合），≈1s 轮询 `/message` 按 `turnStateOf` 聚合直到本回合 `idle`，识别 `SupersededError`；`turnTimeoutMinutes` 由 `OPENCODE_TURN_TIMEOUT_MINUTES`（默认 30）控制，超时抛「响应超时」由 bridge 转后台等待；会话加载携带自身 `location.directory`；权限/表单/revert/compact/generate/interrupt 端点封装 |
+| `opencode/client.ts` | V2 REST 客户端与前台回合运行器 | 原生 fetch 直连（Basic Auth：`OPENCODE_PASSWORD` 存在时注入，401 脱敏）；`session.messages` 是全仓唯一的 `/message` HTTP 方法定义（limit 缺省 200、夹紧 ≤200）；`promptAndWait` 用 `delivery:"steer"` 下发（声明前台在场 → 引擎审批门闭合），≈1s 轮询经统一窗口出口取消息并按 `turnStateOf` 聚合直到本回合 `idle`，识别 `SupersededError`；`turnTimeoutMinutes` 由 `OPENCODE_TURN_TIMEOUT_MINUTES`（默认 30）控制，超时抛「响应超时」由 bridge 转后台等待；会话加载携带自身 `location.directory`；权限/表单/revert/compact/generate/interrupt 端点封装。消息纯函数只在此做兼容再导出，实现在 `core/message-order.ts` |
+| `opencode/message-fetch.ts` | 会话消息分页/窗口抓取唯一 IO 出口 | 只依赖最小接口 `session.messages`：`fetchSessionPage`（单页、limit 夹紧 ≤200）、`fetchSessionWindow`（窗口读取 + 锚点 user 被挤出窗口时经 `cursor.next` 向更旧补抓最多 5 页）、`fetchSessionHistory`（多页向更旧拉取最多 10 页、按 id 去重、游标回显保护）。业务层读取会话消息一律经这三个出口 |
 | `opencode/eventstream.ts` | 全局 SSE 事件流客户端 | 单连接 `/api/event`、按 `data.sessionID` 分流到多订阅者；`permission.asked` 即时送达；坏帧忽略、指数退避重连、20 万字节缓冲上限、静默超时重连 |
 | `opencode/sessions.ts` | 用户↔会话映射与模型/Agent 设置 | 持久化角色目录下 `sessions.json`；创建与 `/new` 目录解析继承；`/new` 继承模型/Agent（含变体），`/sessions` 切换后回读服务端当前模型与推理强度；`getModel` 回写缓存 |
 | `opencode/history.ts` | 历史读取与回复提取 | 会话消息拉取、助手正文提取与 `redactSecrets` 脱敏，供 `/history` 与对账使用 |
@@ -211,19 +212,25 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 模型引用解析唯一出口是 `core/model-ref.ts`：引擎写入推理强度变体时不校验合法性，因此切换前必须对照模型目录 `variants`
 归一与校验；绑定记录保存变体，`/new` 一并继承。命令门前置表情规范化（faceType 实体 + emoji 字符剥离）。
 
-**会话消息列表分页与时间序契约**：
+**会话消息域分层与统一出口（架构边界，机器闸强制）**：
 
-- 引擎 `GET /session/:id/message` 缺省返回**降序（最新在前）**，不传 `limit` 默认只回 **50** 条，`limit` 硬上限 **200**；
-  游标 `cursor.next` 沿当前序向**更早**翻页（跟游标时不得混传 `order` 参数）。单页 200 条拼装与跨页拼接必须按 `id` 去重。
-- 所有按时间先后切分回合边界的计算先经 `chronologicalMessages`（按 `time.created` 升序归一）排序，不依赖输入数组是升序、降序还是乱序；
-  `lastUserMessageId` 恒取时间最新 user 作为回滚边界，`fallbackAnswerStolen` 恒按最新 user 之前的历史 assistant 正文判归属。
-- 回合探针（`promptAndWait`、`bgWait` tick/finish/rescue/终稿、僵尸收割、steer 跟踪）统一拉取 `limit: 200` 避免默认 50 条截断；
-  `promptAndWait` 当首页既无 `promptId` 也无 baseline（±200ms）锚点 user、且窗口最老项仍晚于 baseline（证明锚点被挤出窗口而非未落库）时，
-  经 `cursor.next` 向更旧补抓（单次迭代最多 5 页）后再判 `turnStateOf`。
-- `/undo` 非运行路径拉 `limit: 200` 并以 `lastUserMessageId` 取时间最新 user 边界，只调 `revertStage`（`files: true`）做暂存、不 `commit`；
-  运行中先遇 409 经 `undo-flow` 中止后暂存。`/history` 拉 `limit: 200` 按 user 切轮后取末尾最近 N 轮；`renderHistory` 用户正文优先顶层 `text`、回落 `content` 文本块。
-- 摘要边界三函数（`buildDigest` / `digestTurnKey` / `digestAnchorUserId`）**共用最后一个 `user` 或 `synthetic` 行**作为回合边界锚点：
-  摘要 `synthetic`（后台任务结果、目标续跑）回合的身份守卫键就是该 `synthetic` 行 id，绝不退化成更早的 QQ user prompt id 触发 `qqPromptIds` 误拦截。
+- **纯逻辑唯一出口 `core/message-order.ts`**（零 IO、零网络、不反向依赖 `opencode` 类型）：集中定义时序归一（`chronologicalMessages` / `newestFirstMessages`）、
+  锚点与切片（`locatePromptAnchorIndex` / `slicePromptWindow`）、回合触发边界（`isTriggerBoundary` / `lastTriggerBoundaryIndex`）、
+  回合状态与文本（`TurnState` / `SupersededError` / `turnStateOf` / `collectReplyText` / `finalAnswerText` / `fallbackAnswerStolen` / `lastUserMessageId`）
+  以及分页补抓纯判定（`needOlderMessagesPage`）。`client.ts` / `bridge.ts` / `turn-correction.ts` 只做原路径 re-export 保持导入与 `instanceof` 兼容，禁止重复实现。
+- **IO 抓取唯一出口 `opencode/message-fetch.ts`**：除 `client.ts` 内的 `session.messages` 底层 HTTP 方法外，全仓业务代码不得直接调用 `session.messages(...)`，
+  必须经 `fetchSessionPage` / `fetchSessionWindow` / `fetchSessionHistory` 读取（底层仍调 `client.session.messages`，因此测试注入 mock `session.messages` 的接缝保持不变）。
+  `client.ts` 中 `/message` HTTP URL 只构造一次，`limit` 缺省即为 200、夹紧上限 200（即使底层被直接调用也不会回落到引擎默认 50）。
+- **两种显式边界语义（按名区分，不混用）**：
+  - 用户 prompt 轮次边界（`isPromptBoundary`：`type=user`）——用于 `turnStateOf` 回合状态、`/undo` 回滚边界、对账切轮（`classifyInflight` 经 `slicePromptWindow` 同切片）；
+    `lastUserMessageId` 恒取时间最新 user，`fallbackAnswerStolen` 恒按最新 user 之前的历史 assistant 正文判归属。
+  - 回合触发边界（`isTriggerBoundary` / `lastTriggerBoundaryIndex`：`user` 或 `synthetic`）——用于摘要三函数（`buildDigest` / `digestTurnKey` / `digestAnchorUserId`）；
+    摘要 `synthetic`（后台任务结果、目标续跑）回合的身份守卫键就是该 `synthetic` 行 id，绝不退化成更早的 QQ user prompt id 触发 `qqPromptIds` 误拦截。
+- 时间序规则：所有按先后切分边界的计算先经 `chronologicalMessages` 归一为时间升序（有 `time.created` 排序、无时按约定翻转/保持），不依赖输入数组升/降/乱序。
+- 分页规则：引擎 `GET /session/:id/message` 缺省降序（最新在前）、默认页 50、`limit` 硬上限 200；游标 `cursor.next` 沿当前序向更旧翻页（跟游标不混传 `order`）。
+  多页拼接与窗口补抓都在 `message-fetch.ts` 内按 `id` 去重并做游标回显保护；`fetchRecoveryMessages`（bridge 导出）为 `fetchSessionHistory` 的兼容薄包装。
+- `/undo` 非运行路径经 `fetchSessionWindow` 取窗口并以 `lastUserMessageId` 取时间最新 user 边界，只调 `revertStage`（`files: true`）暂存、不 `commit`；运行中先遇 409 经 `undo-flow` 中止后暂存。
+  `/history` 经 `fetchSessionWindow` 取窗口后由 `renderHistory` 按 `user` 切轮取末尾最近 N 轮（`renderHistory` 用户正文优先顶层 `text`、回落 `content` 文本块）。
 
 ### 3.4 消息管道与队列
 

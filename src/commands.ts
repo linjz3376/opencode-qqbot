@@ -3,7 +3,8 @@
 // @pos:    根层 - 命令系统: /new /stop /status /sessions /help /models /agents /rename /history /send /progress /queue /ledger /goal /compact /redo /btw /undo /amend /review /init /automation
 import type { Config } from "./config.js"
 import type { MessageContext } from "./qq/types.js"
-import type { OpencodeClient, SessionMessage } from "./opencode/client.js"
+import type { OpencodeClient } from "./opencode/client.js"
+import { fetchSessionWindow } from "./opencode/message-fetch.js"
 import { renderHistory } from "./opencode/history.js"
 import { SessionManager } from "./opencode/sessions.js"
 import { sendLocalFile } from "./core/send-media.js"
@@ -602,8 +603,7 @@ async function handleHistory(ctx: MessageContext, args: string, cmdCtx: CommandC
   }
 
   const n = /^\d+$/.test(args.trim()) ? Math.min(Math.max(Number(args.trim()), 1), 10) : 3
-  const res = await cmdCtx.client.session.messages({ path: { id: session.sessionId }, query: { limit: 200 } })
-  const messages: SessionMessage[] = res?.data ?? []
+  const messages = await fetchSessionWindow(cmdCtx.client.session, session.sessionId)
   const body = renderHistory(messages, n)
   if (!body) {
     return "该会话暂无历史消息"
