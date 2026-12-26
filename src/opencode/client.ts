@@ -17,6 +17,8 @@
 //   POST   /session/{id}/permission/{requestID}/reply {decision} -> 204
 //   GET    /agent                       -> { data: [...] }
 //   GET    /model                       -> { data: [ { providerID, modelID } ] } (flat)
+import { chronologicalMessages } from "../core/message-order.js"
+
 export type PermissionDecision = "once" | "always" | "reject"
 
 // L 项（2026-10-30）：V2 Form（选择表单）类型——P0 实证 openapi Form.* schema。
@@ -259,7 +261,7 @@ export class SupersededError extends Error {
 }
 
 export function turnStateOf(msgs: SessionMessage[], promptId: string, baseline: number): TurnState {
-  const ordered = [...msgs].sort((a, b) => (a.time?.created ?? 0) - (b.time?.created ?? 0))
+  const ordered = chronologicalMessages(msgs, { reverseWhenUntimed: false })
   let userIdx = -1
   if (promptId) userIdx = ordered.findIndex((m) => m.type === "user" && m.id === promptId)
   if (userIdx < 0 && baseline > 0) {
@@ -278,8 +280,8 @@ export function turnStateOf(msgs: SessionMessage[], promptId: string, baseline: 
     if (best >= 0 && bestDelta <= 200) userIdx = best
   }
   if (userIdx < 0) {
-    // 回落旧判据：行为与 collectReplyText 时代一致，不引入新风险
-    const idle = msgs.find((x) => x.type === "idle" && (x.time?.created ?? 0) >= baseline)
+    // 回落旧判据：在升序序列上取最早一条 >= baseline 的 idle，与输入数组顺序无关
+    const idle = ordered.find((x) => x.type === "idle" && (x.time?.created ?? 0) >= baseline)
     return {
       anchored: false,
       hasIdle: Boolean(idle),
@@ -354,21 +356,45 @@ let client: OpencodeClient | null = null
  * 消息窗口中最后一条 user 行之前，则它属于更早的回合（本回合 user 尚未落库），
  * 回落不得取用它（否则该回合被假完成，内容再被 24h 去重拦截后无声消失）。
  */
-export function fallbackAnswerStolen(msgs: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>, text: string): boolean {
+export function fallbackAnswerStolen(
+  msgs: Array<{ type?: string; time?: { created?: number }; content?: Array<{ type?: string; text?: string }> }>,
+  text: string,
+): boolean {
   if (!text.trim()) return false
+  const ordered = chronologicalMessages(msgs, { reverseWhenUntimed: false })
   let lastUserIdx = -1
-  msgs.forEach((m, i) => {
+  ordered.forEach((m, i) => {
     if (m.type === "user") lastUserIdx = i
   })
   if (lastUserIdx < 0) return false
   const needle = text.trim()
-  const idx = msgs.findIndex(
+  const idx = ordered.findIndex(
     (m, i) =>
       m.type === "assistant" &&
       i < lastUserIdx &&
       (m.content ?? []).some((p) => p.type === "text" && typeof p.text === "string" && p.text.trim() === needle),
   )
   return idx >= 0
+}
+
+/**
+ * 回合窗口是否因分页截断缺少本回合锚点 user 行、需要向更早分页补抓。
+ * 判据：本窗口既无 promptId 精确命中，也无 baseline（±200ms）时间锚命中，
+ * 且窗口内最老消息晚于 baseline（本回合 user 行的 created 等于 baseline，必比窗口内所有项都旧 → 属分页截断；
+ * 若窗口最老项早于 baseline，说明窗口只是尚未看到本回合 user 行，继续轮询本页即可，不浪费补抓）。
+ * 引擎 `/message` limit 上限为 200。
+ */
+export function needOlderMessagesPage(
+  pageItems: ReadonlyArray<{ id?: string; type?: string; time?: { created?: number } }>,
+  promptId: string,
+  baseline: number,
+  nextCursor: string | undefined,
+): boolean {
+  if (!nextCursor || pageItems.length === 0 || baseline <= 0) return false
+  if (promptId && pageItems.some((m) => m.type === "user" && m.id === promptId)) return false
+  if (pageItems.some((m) => m.type === "user" && Math.abs((m.time?.created ?? 0) - baseline) <= 200)) return false
+  const oldestCreated = Math.min(...pageItems.map((m) => m.time?.created ?? 0))
+  return oldestCreated > baseline
 }
 
 function sleep(ms: number): Promise<void> {
@@ -711,7 +737,25 @@ export function createClient(baseUrl: string): OpencodeClient {
         try {
           const listJson = await json(await req(`/session/${sessionId}/message?limit=200`))
           consecutivePollFails = 0
-          const msgs: SessionMessage[] = listJson?.data ?? []
+          const msgs: SessionMessage[] = [...(listJson?.data ?? [])]
+          // 超 200 条消息的长回合锚点 user 行可能被挤出首页：仅在窗口内无法锚定且游标存在时向更早翻页补抓（有界）
+          let nextCursor: string | undefined = listJson?.cursor?.next
+          let extraPages = 0
+          const seenIds = new Set(msgs.map((m) => m.id).filter((id): id is string => Boolean(id)))
+          while (needOlderMessagesPage(msgs, promptId, baseline, nextCursor) && extraPages < 5) {
+            const moreJson = await json(
+              await req(`/session/${sessionId}/message?limit=200&cursor=${encodeURIComponent(nextCursor as string)}`),
+            )
+            const items: SessionMessage[] = moreJson?.data ?? []
+            for (const it of items) {
+              if (it.id && seenIds.has(it.id)) continue
+              if (it.id) seenIds.add(it.id)
+              msgs.push(it)
+            }
+            extraPages++
+            nextCursor = moreJson?.cursor?.next
+            if (items.length === 0) break
+          }
           // Completion = the idle marker of THIS turn (修复⑧ 回合边界归属)。
           // Tool-using turns emit several assistant messages (reasoning+tool) before
           // the final text one, so "first completed assistant" would return an empty

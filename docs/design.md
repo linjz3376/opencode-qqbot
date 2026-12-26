@@ -172,7 +172,7 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 | 撤回出站 | 插件注册的 `recall_message`（`qq.recall_message`）工具 → 写 `recall-requests/` 文件请求 → bot 校验所有权（仅限本 bot 发给该用户的消息、仅单聊、平台 2min 时限）与计划后撤回并回执；用户引用机器人消息时附其消息 id | `core/recall-requests.ts` |
 | 服务健康 | SSE 断线退避重连 + `/status` 服务探活；`discovery` 自动发现端口漂移（`OPENCODE_BASE_URL` 未固定时自动纠正） | `core/discovery.ts` |
 | 引擎命令路由 | `/compact` → `POST /session/:id/compact`；`/btw` → `POST /session/:id/generate`（不写入历史）；`/redo` → `DELETE /session/:id/revert`；`/goal`、`/review`、`/init`、`/automation` 先查 `GET /command` 注册表再 `POST /session/:id/command`（注册表外直接拒绝） | `core/engine-command.ts`、`core/model-ref.ts` |
-| 纯函数决策与状态册 | 回合修正纯函数（忙时模式 `resolveBusyMode`、amend prompt 构造与条目选择、user 边界与文本提取、goal 状态报文解析）；自 steer 接管提示标记册；主动中止回合标记册；数据根与角色目录路径解析唯一出口 | `core/turn-correction.ts`、`core/steer-notice.ts`、`core/abort-marks.ts`、`core/storage.ts` |
+| 纯函数决策与状态册 | 回合修正纯函数（忙时模式 `resolveBusyMode`、amend prompt 构造与条目选择、最新 user 边界 `lastUserMessageId`、文本提取、goal 状态报文解析）；会话消息时间序归一纯函数 `chronologicalMessages`；自 steer 接管提示标记册；主动中止回合标记册；数据根与角色目录路径解析唯一出口 | `core/turn-correction.ts`、`core/message-order.ts`、`core/steer-notice.ts`、`core/abort-marks.ts`、`core/storage.ts` |
 
 **命令面（`src/commands.ts` 权威清单，机器闸与 switch 双向比对）**：
 
@@ -210,6 +210,20 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 
 模型引用解析唯一出口是 `core/model-ref.ts`：引擎写入推理强度变体时不校验合法性，因此切换前必须对照模型目录 `variants`
 归一与校验；绑定记录保存变体，`/new` 一并继承。命令门前置表情规范化（faceType 实体 + emoji 字符剥离）。
+
+**会话消息列表分页与时间序契约**：
+
+- 引擎 `GET /session/:id/message` 缺省返回**降序（最新在前）**，不传 `limit` 默认只回 **50** 条，`limit` 硬上限 **200**；
+  游标 `cursor.next` 沿当前序向**更早**翻页（跟游标时不得混传 `order` 参数）。单页 200 条拼装与跨页拼接必须按 `id` 去重。
+- 所有按时间先后切分回合边界的计算先经 `chronologicalMessages`（按 `time.created` 升序归一）排序，不依赖输入数组是升序、降序还是乱序；
+  `lastUserMessageId` 恒取时间最新 user 作为回滚边界，`fallbackAnswerStolen` 恒按最新 user 之前的历史 assistant 正文判归属。
+- 回合探针（`promptAndWait`、`bgWait` tick/finish/rescue/终稿、僵尸收割、steer 跟踪）统一拉取 `limit: 200` 避免默认 50 条截断；
+  `promptAndWait` 当首页既无 `promptId` 也无 baseline（±200ms）锚点 user、且窗口最老项仍晚于 baseline（证明锚点被挤出窗口而非未落库）时，
+  经 `cursor.next` 向更旧补抓（单次迭代最多 5 页）后再判 `turnStateOf`。
+- `/undo` 非运行路径拉 `limit: 200` 并以 `lastUserMessageId` 取时间最新 user 边界，只调 `revertStage`（`files: true`）做暂存、不 `commit`；
+  运行中先遇 409 经 `undo-flow` 中止后暂存。`/history` 拉 `limit: 200` 按 user 切轮后取末尾最近 N 轮；`renderHistory` 用户正文优先顶层 `text`、回落 `content` 文本块。
+- 摘要边界三函数（`buildDigest` / `digestTurnKey` / `digestAnchorUserId`）**共用最后一个 `user` 或 `synthetic` 行**作为回合边界锚点：
+  摘要 `synthetic`（后台任务结果、目标续跑）回合的身份守卫键就是该 `synthetic` 行 id，绝不退化成更早的 QQ user prompt id 触发 `qqPromptIds` 误拦截。
 
 ### 3.4 消息管道与队列
 

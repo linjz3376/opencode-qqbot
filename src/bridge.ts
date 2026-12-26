@@ -113,6 +113,7 @@ import { startRecallRequestConsumer, tryRecallSentMessage } from "./core/recall-
 import { getSentIndex, recordSentReceipt, sentTargetOf } from "./core/sent-index.js"
 import { createExternalTurnLog, externalTurnLogFile } from "./core/external-turns.js"
 import { steerCompletion, resolveSteerPollMs } from "./core/steer-tracker.js"
+import { chronologicalMessages } from "./core/message-order.js"
 import type { InteractionEvent } from "./qq/types.js"
 // O7b：解析/格式化保持经 bridge 再导出——单测与既有调用方导入路径不变
 export { parsePermissionDecision, formatPermissionPrompt, formatPermissionConflictNotice } from "./core/permission.js"
@@ -374,7 +375,7 @@ export function streamLivenessDetail(
   const turn = turnStateOf(msgs, promptId, baseline)
   // 完成判据优先：有 idle 或全部 assistant 已终结 → 不归活性监督
   if (turn.hasIdle) return { state: "alive", runningTools: [] }
-  const ordered = [...msgs].sort((a, b) => (a.time?.created ?? 0) - (b.time?.created ?? 0))
+  const ordered = chronologicalMessages(msgs, { reverseWhenUntimed: false })
   // 回合边界（与 turnStateOf 同构：promptId 精确锚 > 200ms 时间锚）
   let startIdx = 0
   if (turn.anchored) {
@@ -433,7 +434,7 @@ function hasToolPart(m: SessionMessage): boolean {
 }
 
 export function finalAnswerText(msgs: SessionMessage[], promptId: string, baseline: number): string {
-  const ordered = [...msgs].sort((a, b) => (a.time?.created ?? 0) - (b.time?.created ?? 0))
+  const ordered = chronologicalMessages(msgs, { reverseWhenUntimed: false })
   let userIdx = promptId ? ordered.findIndex((m) => m.type === "user" && m.id === promptId) : -1
   if (userIdx < 0 && baseline > 0) {
     let best = -1
@@ -727,7 +728,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     /** 接管前抢救：旧回合已有产出 → 先投递结果再按 answered 销账；否则 superseded。 */
     async function rescueThenSettle(tid: string): Promise<void> {
       try {
-        const probe = await client.session.messages({ path: { id: sessionId } })
+        const probe = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
         if (finished) return // 探测期间 finish 已赢 race（已结算/已投递），不得双投
         // 终稿提取（2026-11-10 工作稿误投事故）：只取纯文本终稿；工作稿不算结果
         const rescuedText = finalAnswerText(probe?.data ?? [], promptId, baseline)
@@ -756,7 +757,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       // 落在死回合上时改按被打断终态结算，不交付「后台任务完成」假结果。
       if (kind === "done" && promptId) {
         try {
-          const probe = await client.session.messages({ path: { id: sessionId } })
+          const probe = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
           const turn = turnStateOf(probe?.data ?? [], promptId, baseline)
           if (turn.anchored && turn.superseded) return finish("superseded")
           // 2026-11-10 修正：无 idle 但有正文=被杀回合实质已完（重复派发→接管打断链不产生 idle），
@@ -794,7 +795,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       // SSE 完成事件后给最终消息落库留 2 秒余量，避免读到半截
       await new Promise((r) => setTimeout(r, 2000))
       try {
-        const listJson = await client.session.messages({ path: { id: sessionId } })
+        const listJson = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
         const msgs = listJson?.data ?? []
         // 终稿提取：与 rescue 同口径——工作稿（含工具段）不作答案投递
         const text = finalAnswerText(msgs, promptId, baseline)
@@ -889,7 +890,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     async function tick(): Promise<void> {
       if (cancelled || finished) return
       try {
-        const listJson = await client.session.messages({ path: { id: sessionId } })
+        const listJson = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
         probeFails = 0
         unreachableAlerted = false
         const msgs = listJson?.data ?? []
@@ -1805,7 +1806,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       // bgWait 会话有自带 giveup/停滞保险网
       if (!sid || bgWaits.has(sid)) continue
       // 引擎探针：会话消息列表 + turnStateOf（与 bgWait finish 同判据）；失败=本轮不动手
-      const probe = await client.session.messages({ path: { id: sid } }).catch(() => undefined)
+      const probe = await client.session.messages({ path: { id: sid }, query: { limit: 200 } }).catch(() => undefined)
       const msgs = probe?.data
       const lastMsgAt = msgs?.length ? Math.max(...msgs.map((m) => m.time?.created ?? 0)) : entry.at
       const turn = msgs ? turnStateOf(msgs, entry.promptId ?? "", entry.at) : null
@@ -2075,7 +2076,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     const sid = session.sessionId
     let msgs: Awaited<ReturnType<typeof client.session.messages>>["data"] = []
     try {
-      msgs = (await client.session.messages({ path: { id: sid }, query: { limit: 50 } })).data ?? []
+      msgs = (await client.session.messages({ path: { id: sid }, query: { limit: 200 } })).data ?? []
     } catch (error) {
       return `读取会话失败：${toErrorMessage(error)}`
     }
@@ -2642,7 +2643,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             setTimeout(() => {
               void (async () => {
                 try {
-                  const listJson = await client.session.messages({ path: { id: sessionId } })
+                  const listJson = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
                   const msgs = listJson?.data ?? []
                   const progressed = msgs.some((m) => (m.time?.created ?? 0) >= conflictAt)
                   if (!progressed) {
@@ -2731,7 +2732,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           // 「已完成未投递」——完成于竞态窗口的答案先补投，不得谎称未产出。
           let rescuedText = ""
           try {
-            const probe = await client.session.messages({ path: { id: sessionId } })
+            const probe = await client.session.messages({ path: { id: sessionId }, query: { limit: 200 } })
             const turn = turnStateOf(probe?.data ?? [], promptId, 0)
             if (turn.text) rescuedText = turn.text
           } catch {
@@ -3279,14 +3280,21 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
 
 export async function fetchRecoveryMessages(client: OpencodeClient, sessionId: string): Promise<SessionMessage[]> {
   const all: SessionMessage[] = []
+  const seenIds = new Set<string>()
   let cursor: string | undefined
-  // 上限 2000 条防异常分页循环；常规长会话已足够覆盖原始在途回合。
+  // 单页上限 200（引擎硬上限），最多 10 页共 2000 条；按 id 去重并保持服务端返回顺序（默认降序）。
   for (let page = 0; page < 10; page++) {
     const res = await client.session.messages({ path: { id: sessionId }, query: { limit: 200, cursor } })
     const items = res?.data ?? []
-    all.push(...items)
+    for (const m of items) {
+      if (m.id) {
+        if (seenIds.has(m.id)) continue
+        seenIds.add(m.id)
+      }
+      all.push(m)
+    }
     const next = res?.cursor?.next
-    if (!next || items.length === 0) break
+    if (!next || next === cursor || items.length === 0) break
     cursor = next
   }
   return all

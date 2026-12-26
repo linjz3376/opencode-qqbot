@@ -12,6 +12,7 @@ import { storageFile } from "./storage.js"
 import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, openSync, closeSync, unlinkSync, statSync } from "fs"
 import { join } from "path"
 import { admissionDecision } from "./inbound-dedupe.js"
+import { chronologicalMessages } from "./message-order.js"
 
 export interface InflightEntry {
   /** 跟踪键：真实 QQ msgId；重派回合为合成键 redispatch-<sessionId>-<ts> */
@@ -476,7 +477,7 @@ export function classifyInflight(
   entry: Pick<InflightEntry, "text"> & Partial<Pick<InflightEntry, "at">>,
   messages: HistoryMessage[],
 ): InflightClass {
-  const ordered = [...messages].reverse()
+  const ordered = chronologicalMessages(messages)
   const probe = entry.text.trim().slice(0, PROBE_LENGTH)
   let userIdx = -1
   if (probe === "") {

@@ -1,13 +1,15 @@
-// @input:  ./client (SessionMessage), ./history (redactSecrets)
-// @output: buildDigest
+// @input:  ./client (SessionMessage), ./history (redactSecrets), ../core/message-order
+// @output: buildDigest, digestTurnKey, digestAnchorUserId, clipDigestTitle, digestSessionLabel
 // @pos:    opencode层 - 摘要镜像（桌面轮次完成 → QQ 摘要卡）
 //
-// GET /session/{id}/message 实测倒序（新→旧）：最后一条 user 消息至末尾 = 最近一轮。
-// 无 assistant 正文的轮次（纯工具/中断）返回 null 不镜像，避免噪音（E1 债务清单）。
+// 消息列表先按 time.created 归一为时间升序（无时戳数据按 REST 降序翻转）：以最后一个
+// user 或 synthetic 行为回合边界，至末尾为最近一轮；buildDigest/digestTurnKey/digestAnchorUserId 共用该边界。
+// 无 assistant 正文的轮次（纯工具/中断）返回 null 不镜像，避免噪音。
 
 import type { SessionMessage } from "./client.js"
 import { redactSecrets } from "./history.js"
 import { labelBlock } from "../core/markdown.js"
+import { chronologicalMessages } from "../core/message-order.js"
 
 const USER_CLIP = 160
 export const DIGEST_TITLE_MAX_WIDTH = 20 // 10 个中文，或 20 个 ASCII 的等效显示宽度
@@ -57,32 +59,37 @@ function answerClipLimit(): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
 }
 
-// 逻辑回合并发幂等键：同一用户消息 + 最终 assistant。不同 location 的
-// execution.succeeded 事件 ID 可以不同，但同一逻辑回合仍只应镜像一次。
-// 摘要锚定用户消息 id（DEF-20261118-P6 来源身份守卫用）：与 digestTurnKey 同一
-// 锚点口径——时间序最后的 user 消息。无 user 消息返回 undefined（守卫放行给既有逻辑）。
-export function digestAnchorUserId(messages: SessionMessage[]): string | undefined {
-  const ordered = [...messages].reverse()
+function isDigestBoundary(m: SessionMessage): boolean {
+  return m.type === "user" || (m.type as string | undefined) === "synthetic"
+}
+
+/** 最近回合边界下标（ordered 必须已按时间升序；user 与 synthetic 同属回合触发边界）。 */
+function digestBoundaryIndex(ordered: readonly SessionMessage[]): number {
   for (let i = ordered.length - 1; i >= 0; i--) {
-    if (ordered[i].type === "user") return ordered[i].id ?? undefined
+    if (isDigestBoundary(ordered[i])) return i
   }
-  return undefined
+  return -1
+}
+
+/**
+ * 摘要回合边界消息 id（QQ 直答身份守卫用）：与 digestTurnKey、buildDigest 同一锚点口径——
+ * 时间序最后的 user 或 synthetic 边界消息 id。无边界消息返回 undefined。
+ */
+export function digestAnchorUserId(messages: SessionMessage[]): string | undefined {
+  const ordered = chronologicalMessages(messages)
+  const idx = digestBoundaryIndex(ordered)
+  return idx >= 0 ? (ordered[idx].id ?? undefined) : undefined
 }
 
 export function digestTurnKey(messages: SessionMessage[]): string | null {
-  const ordered = [...messages].reverse()
-  let lastUserIdx = -1
-  for (let i = ordered.length - 1; i >= 0; i--) {
-    if (ordered[i].type === "user") {
-      lastUserIdx = i
-      break
-    }
-  }
+  const ordered = chronologicalMessages(messages)
+  const lastUserIdx = digestBoundaryIndex(ordered)
   if (lastUserIdx < 0) return null
   for (let i = ordered.length - 1; i > lastUserIdx; i--) {
     const m = ordered[i]
     if (m.type !== "assistant" || !(m.content ?? []).some((p) => p.type === "text" && p.text?.trim())) continue
-    return `${ordered[lastUserIdx].id ?? `user@${lastUserIdx}`}:${m.id ?? `assistant@${i}`}`
+    const bAnchor = ordered[lastUserIdx].id ?? `user@${ordered[lastUserIdx].time?.created ?? lastUserIdx}`
+    return `${bAnchor}:${m.id ?? `assistant@${m.time?.created ?? i}`}`
   }
   return null
 }
@@ -98,7 +105,7 @@ export function buildDigest(
   goalObjective?: string,
   identity?: DigestIdentity,
 ): string | null {
-  const ordered = [...messages].reverse()
+  const ordered = chronologicalMessages(messages)
 
   // A 方案第三桶（owner 2026-11-23）：回合边界消息 type=synthetic = 引擎自主注入
   // （goal 续跑/自动化/后台任务完成通知）——既非 QQ 派发也非桌面输入。
@@ -106,18 +113,10 @@ export function buildDigest(
   // 同样 type=synthetic，带 metadata.source），单列「🤖 后台任务结果」，不冒名目标续跑；
   // 其余 synthetic 标「🎯 目标续跑摘要」。
   // kickoff 轮（引擎不打标）：边界 user 文本==goal 设定原文时同标（bot 侧标记近似）。
-  let lastUserIdx = -1
-  let goalDriven = false
-  let backgroundDriven = false
-  for (let i = ordered.length - 1; i >= 0; i--) {
-    const t = (ordered[i] as { type?: string }).type
-    if (t === "user" || t === "synthetic") {
-      lastUserIdx = i
-      goalDriven = t === "synthetic"
-      break
-    }
-  }
+  const lastUserIdx = digestBoundaryIndex(ordered)
   if (lastUserIdx < 0) return null
+  let goalDriven = ordered[lastUserIdx].type === "synthetic"
+  let backgroundDriven = false
 
   const boundaryMsg = ordered[lastUserIdx] as { text?: string; content?: Array<{ type?: string; text?: string }> }
   const boundaryText = ((boundaryMsg.text ?? (boundaryMsg.content ?? []).filter((p) => p.type === "text").map((p) => p.text ?? "").join("")) ?? "").trim()

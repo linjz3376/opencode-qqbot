@@ -210,13 +210,17 @@ export class SessionManager {
     }
   }
 
-  /** 最近一条 assistant 消息的 model 元数据（REST 实测倒序，新→旧）；无则 undefined。 */
+  /** 最近一条 assistant 消息的 model 元数据（按 time.created 新→旧排序后取首条）；无则 undefined。 */
   private async lastAssistantModel(
     sessionId: string,
   ): Promise<{ providerID: string; id: string; variant?: string } | undefined> {
     try {
       const res = await this.client.session.messages({ path: { id: sessionId }, query: { limit: 20 } })
-      for (const m of res?.data ?? []) {
+      const items = [...(res?.data ?? [])]
+      if (items.some((m) => (m.time?.created ?? 0) > 0)) {
+        items.sort((a, b) => (b.time?.created ?? 0) - (a.time?.created ?? 0))
+      }
+      for (const m of items) {
         if (m.type !== "assistant") continue
         const model = m.model
         if (model?.providerID && model?.id) {

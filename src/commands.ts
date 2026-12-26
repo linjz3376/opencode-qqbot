@@ -602,7 +602,7 @@ async function handleHistory(ctx: MessageContext, args: string, cmdCtx: CommandC
   }
 
   const n = /^\d+$/.test(args.trim()) ? Math.min(Math.max(Number(args.trim()), 1), 10) : 3
-  const res = await cmdCtx.client.session.messages({ path: { id: session.sessionId } })
+  const res = await cmdCtx.client.session.messages({ path: { id: session.sessionId }, query: { limit: 200 } })
   const messages: SessionMessage[] = res?.data ?? []
   const body = renderHistory(messages, n)
   if (!body) {

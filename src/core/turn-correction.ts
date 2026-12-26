@@ -4,6 +4,7 @@
 //          纯函数收敛于此，bridge 再导出保测试导入路径兼容——测试纪律「保持导入路径兼容」）
 //
 // 归属：undo/amend/steer 的判定与构造——无副作用、可单测、bridge 闭包函数只做编排。
+import { chronologicalMessages } from "./message-order.js"
 
 /** 并入 prompt 构造：原 prompt + 补充指令块，模型读历史接着做。 */
 export function buildAmendPrompt(original: string, amendment: string): string {
@@ -21,10 +22,17 @@ export function selectAmendEntry(
     .sort((a, b) => b.at - a.at)[0]
 }
 
-/** 取会话消息列表中最后一条 user 消息的 id（回滚边界）。 */
-export function lastUserMessageId(msgs: Array<{ id?: string; type?: string }>): string | null {
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i].type === "user" && msgs[i].id) return msgs[i].id as string
+/**
+ * 取会话消息列表中时间最新一条 user 消息的 id（回滚边界）。
+ * 不依赖调用方传入数组的升/降序：带 time.created 时按时间戳排序后取最后一条 user；
+ * 全无时间戳时按输入序列最后一条 user 处理（兼容只给形状的纯函数调用）。
+ */
+export function lastUserMessageId(
+  msgs: Array<{ id?: string; type?: string; time?: { created?: number } }>,
+): string | null {
+  const ordered = chronologicalMessages(msgs, { reverseWhenUntimed: false })
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    if (ordered[i].type === "user" && ordered[i].id) return ordered[i].id as string
   }
   return null
 }

@@ -16,6 +16,7 @@ import {
   digestTurnKey,
 } from "../opencode/mirror.js"
 import { laneKeyOf } from "./message-queue.js"
+import { chronologicalMessages } from "./message-order.js"
 import { redactSecrets } from "../opencode/history.js"
 import type { SessionMessage } from "../opencode/client.js"
 import type { DeliveryContentOptions, OnSentMessage } from "./delivery.js"
@@ -108,7 +109,7 @@ export interface Mirror {
 
 /** ISSUE-1：空轮诊断字段——区分「真空轮」与「竞态未落库」（最后 user id / assistant 数 / 末条 part 类型）。 */
 function diagnoseEmptyTurn(messages: SessionMessage[]): string {
-  const ordered = [...messages].reverse() // REST 倒序（新→旧）→ 翻成正序
+  const ordered = chronologicalMessages(messages) // 按时间升序归一（无时间戳按 REST 降序翻转）
   let lastUser = "∅"
   let assistantCount = 0
   let lastParts = "∅"
@@ -287,7 +288,7 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
           console.log(`[mirror] 摘要为空，${retryDelays[attempt]}ms 后重试（${attempt}/${retryDelays.length - 1}）session=${sessionID}`)
           await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]))
         }
-        const listJson = await client.session.messages({ path: { id: sessionID } })
+        const listJson = await client.session.messages({ path: { id: sessionID }, query: { limit: 200 } })
         const messages = listJson?.data ?? []
         const turnKey = digestTurnKey(messages)
         if (turnKey && mirroredTurns.get(sessionID) === turnKey) {

@@ -9,6 +9,7 @@
 //   idle:      { id, time, type:"idle", outcome }
 import type { MessagePart, SessionMessage } from "./client.js"
 import { labelBlock } from "../core/markdown.js"
+import { chronologicalMessages } from "../core/message-order.js"
 
 // H1（2026-10-30，/history 格式化重做）：默认上限放宽——/history 的目的是"回看
 // 内容"，旧 400 字/160 字无意义；保留 env 逃生门。按字符计（投递层管字节）。
@@ -47,8 +48,8 @@ function toolRunOf(part: MessagePart): ToolRun {
 // 渲染最近 turns 轮对话（每轮以 user 消息为界）；无内容返回 null（调用方回兜底文案）。
 // H1 重做：轮次头编号 + 换行保留 + 全文脱敏 + 工具行聚合（失败单列详情）。
 export function renderHistory(messages: SessionMessage[], turns: number): string | null {
-  // 倒序转正序，按 user 消息切轮次
-  const ordered = [...messages].reverse()
+  // 按 time.created 归一为时间升序（无时间戳时按输入为降序翻转），按 user 消息切轮次
+  const ordered = chronologicalMessages(messages)
   const segments: SessionMessage[][] = []
   let cur: SessionMessage[] = []
   for (const m of ordered) {
@@ -77,7 +78,12 @@ export function renderHistory(messages: SessionMessage[], turns: number): string
 
     for (const m of seg) {
       if (m.type === "user") {
-        const text = (m as { text?: string }).text ?? ""
+        const topText = (m as { text?: string }).text
+        const partText = (m.content ?? [])
+          .filter((p) => p.type === "text")
+          .map((p) => p.text ?? "")
+          .join("")
+        const text = topText?.trim() ? topText : partText
         // H1 安全修复：正文全量脱敏（旧版只脱工具行，用户/AI 正文可外泄密钥）
         // 2026-11-10：标签走 labelBlock，正文以围栏/标题/列表开头时标签独占一行。
         if (text.trim()) lines.push(labelBlock("🧑", clipBlock(redactSecrets(text.trim()), userClip)))
