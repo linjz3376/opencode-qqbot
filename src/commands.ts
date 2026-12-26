@@ -87,11 +87,11 @@ export interface CommandContext {
     /** 被停的会话是否有 QQ 侧（含 steer 并入）在途回合记录 */
     qqOwned?: boolean
   }>
-  /** steer 降级版：/amend <补充> 打断当前任务并以「原 prompt+补充」续跑（2026-11-22，参考 Hermes update_prompt） */
+  /** /amend <补充>：忙时插话——优先以官方 steer 并入在途回合，被拒时回落「中止+暂存回滚+合并原指令续跑」。 */
   amend: (userId: string, amendment: string) => Promise<string>
-  /** 对齐官方 /undo：回滚上一回合并恢复文件，回执带被撤 prompt（2026-11-23，opencode.ai/docs/snapshots 为准） */
+  /** /undo：按官方暂存回滚撤销最后一条 user 消息边界并恢复文件（运行中先中止）；/redo 取消暂存，发新消息提交。 */
   undo: (userId: string) => Promise<string>
-  /** 显性入队（/queue <文本>，owner 2026-11-23）：steer 默认下的显式排队动词——排进 FIFO，当前任务跑完才执行 */
+  /** /queue <文本>：显式排进当前绑定会话 FIFO（不弹选择卡）；当前空闲即执行，忙时等前序任务结束自动执行。 */
   enqueue: (ctx: MessageContext, text: string) => Promise<string>
   /** 引擎命令路由（owner 2026-11-23；2026-12-06 重修）：/goal 走注册表命令直通，
    *  /compact /btw 走专用端点，与桌面端同语义 */
@@ -152,7 +152,7 @@ export async function handleCommand(ctx: MessageContext, cmdCtx: CommandContext)
       return handleNew(ctx, cmdCtx)
     case "stop": // 唯一中止命令（owner 2026-12-06 命名基准：TUI 无中止 slash → QQ 官方插件 /stop）
       return handleStop(ctx, cmdCtx)
-    case "amend": // steer 降级版：忙时插话并入当前任务（参考 Hermes update_prompt）
+    case "amend": // 忙时插话：steer 优先并入在途回合，被拒回落中止重跑
       return cmdCtx.amend(ctx.userId, parsed.args)
     case "undo": // 对齐官方 TUI /undo：回滚上一回合+恢复文件（prompt 回盒由回执承担）
       return cmdCtx.undo(ctx.userId)
@@ -355,8 +355,7 @@ function handleQueue(ctx: MessageContext, args: string, cmdCtx: CommandContext):
   if (/^\d+$/.test(sub)) {
     return cmdCtx.queue.listAll(ctx.userId, Math.max(1, Number(sub)))
   }
-  // 显性入队动词（owner 2026-11-23）：steer 默认模式下，/queue <文本>=把这条文本
-  // 排进 FIFO（当前任务跑完才执行），而不是默认的并入当前任务。
+  // /queue <文本> 是显式入队动词：直接排进 FIFO（不弹忙时选择卡），由 lane 忙闲决定立即或后续执行。
   if (args.trim()) {
     return cmdCtx.enqueue(ctx, args.trim())
   }
@@ -826,7 +825,7 @@ export function buildHelpText(): string {
   return [
     "可用命令：",
     "/new - 创建新会话",
-    "/stop - 停止当前任务并撤销该回合（清空忙碌队列；/redo 可恢复现场）",
+    "/stop - 停止当前任务：清队列与挂起物并中止回合；QQ 独立在途回合同步暂存撤销（/redo 可恢复），桌面/外部/steered 回合或空闲只停不撤",
     "/status - 驾驶舱：服务器/会话/模型/Agent/观察/镜像/队列/日志；/status watch on|off 观察开关；/status mirror on|off 镜像开关",
     "/sessions - 列出历史会话并回复序号切换",
     "/help - 查看帮助",
@@ -839,7 +838,7 @@ export function buildHelpText(): string {
     "/history [N] - 查看当前会话最近 N 轮历史（默认 3，最多 10）",
     "/send <路径> - 把白名单目录内的文件/图片发到 QQ",
     "/progress - 手动进度查询（工具调用/失败统计、在途状态，本地事件源零模型调用）",
-    "/queue - 队列与台账对账视图；/queue all [页码] 全量；/queue clear 清空；/queue drop <编号> 定点删除；/queue <文本> 显性入队（steer 默认下排进 FIFO）",
+    "/queue - 队列与台账对账视图；/queue all [页码] 全量；/queue clear 清空；/queue drop <编号> 定点删除；/queue <文本> 显式入队 FIFO（空闲即执行，忙时排队）",
     "/goal <目标> - 官方目标模式（引擎内置 v2.2.1+）；/goal 查状态；pause/resume/clear 控制",
     "/compact /redo /btw - 官方引擎端点直通（压缩会话 / 恢复撤销 / 侧问不写入历史）",
     "/ledger - 台账快照（在途/孤儿/最近拒绝）；/ledger check 对账会话历史；/ledger settle <尾号> confirm 人工结清",
@@ -851,7 +850,7 @@ export function buildHelpText(): string {
     "/cancel 已退役 → /stop（TUI 无中止 slash，对齐 QQ 官方插件命名）",
     "",
     "权限审批（AI 请求权限时）：",
-    "点卡片按钮（允许一次/总是允许/拒绝/忽略），或回复「允许」= 本次允许｜「总是」= 总是允许｜「拒绝」= 拒绝",
+    "点卡片按钮（允许一次 / 总是允许 / 拒绝；不点即忽略），或回复「允许」= 本次允许｜「总是」= 总是允许｜「拒绝」= 拒绝",
     "（30 分钟无响应自动拒绝）",
   ].join("\n")
 }
