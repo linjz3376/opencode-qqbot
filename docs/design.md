@@ -161,7 +161,7 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 | 功能域 | 机制 | 相关模块路径 |
 |---|---|---|
 | 调度与选择卡 | 每 lane 串行；`pendingSelections` 存 `/sessions`、`/models` 序号选择（60s TTL，新命令到达作废，选择模型列表时 `/models` 本身不清）；首条消息问候；队列完成回执开关制 | `core/message-queue.ts`、`core/busy-choice.ts` |
-| 回合边界 | prompt 受理返回 `promptId` 为主锚；`turnStateOf` 以锚点 user 行为起点、下一 user 行为终点，判 `hasIdle`（含正文已落库时的接替判定）、`text`、`textCompleted` 与 `superseded` | `opencode/client.ts` |
+| 回合边界 | prompt 受理返回 `promptId` 为主锚；`turnStateOf` 以锚点 user 行为起点、下一 user 行为终点，判 `hasIdle`、`text`（排除含 tool 段的 assistant 工作稿）、`textCompleted` 与 `superseded`；接替判 `hasIdle` 要求边界末条为已完成（`time.completed`）纯文本终稿，`allowNextTurnDone=false`（steer 在途）时禁用接替判完成 | `core/message-order.ts`、`opencode/client.ts` |
 | 后台等待 | 前台超时后转 `bgWait` 继续等结果：SSE `session.execution.succeeded` + 1min 轮询兜底，24h 上限；停滞提醒（30min 节奏，先取快照再重置时间）；15min 进度心跳；`missingIdleDone` 完成兜底；`finalAnswerText` 跳过含工具段的工作稿 | `core/notices.ts` |
 | 流活性监督与续作 | 锚定 assistant 最后活动超过 `QQ_BG_STREAM_DEAD_MS`（默认 15min，running 工具在 `QQ_BG_TOOL_GRACE_MS` 默认 60min 豁免窗内保活）判死回合；判死先 abort（记录 `abortConfirmed`）再自动续作（上限 `QQ_BG_RESUME_MAX` 默认 3，落盘 `resumeCount` 重启不洗白），超限 `expired` 结清并放行队列；死在工具内续作附只读核查提示 | `core/error-rescue.ts` |
 | 引用上下文 | 引用解析 LRU 缓存（QQ 103 内嵌被引正文优先，本地缓存兜底）+ 出站回复登记；用户引用机器人自己消息时附 `[message_id: …]` 供撤回工具用 | `core/context-buffer.ts`、`core/quote-context.ts` |
@@ -240,7 +240,7 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 |---|---|---|---|
 | 入站重放闸（`createReplayGuard`） | msgId | 防「已处理完毕后」的同 msgId 平台重放（RESUME 回补/重试）落在在途账空档：认领 → 处理 → 提交；处理失败释放认领允许再来；已提交默认保留 24h（`QQ_INBOUND_DEDUPE_HOURS` 可调，≤0 关闭）；未提交认领 10min 后视为认领方已死可重认 | `core/replay-guard.ts`、`core/throttled-store.ts` |
 | K1 msgId 原子认领 | msgId | 在途台账 `claimDetailed` 跨进程文件锁临界区内认领；同 msgId 仍 `inflight` → `duplicate-msgid` 静默跳过 | `core/inbound-dedupe.ts`、`core/inflight-journal.ts` |
-| K2 内容指纹 | 用户 + 归一化意图键的哈希（去尾段随机后缀） | 同指纹仍有 `inflight` 记录（含排队、待选择、steered 未结清）→ `duplicate-intent`，回一句「正在处理中」并忽略；结清即释放指纹，重发按新消息放行（不加结清后冷却窗） | `core/inbound-dedupe.ts`、`core/message-queue.ts` |
+| K2 内容指纹 | 用户 + 归一化意图键的哈希（`stableIntentText` 去尾段随机后缀：只剥剥离后前缀非空且不含汉字的尾 token，整条无空格中文含 `L3` 等编号不被清空） | 同指纹仍有 `inflight` 记录（含排队、待选择、steered 未结清）→ `duplicate-intent`，回一句「正在处理中」并忽略；结清即释放指纹，重发按新消息放行（不加结清后冷却窗） | `core/inbound-dedupe.ts`、`core/message-queue.ts` |
 
 **忙时语义（缺省 `ask`）**：
 
@@ -266,6 +266,9 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
   （`QQ_STEER_POLL_MS` 默认 3s）：只有本批全部 steer 的 user 行都出现在消息列表、且最后一条并入 user 行之后出现 `idle` 标记
   才算完成（无 `idle` 行引擎由 SSE 结束信号加宽限期兜底）。完成后按 `outcome` 结清（`succeeded` → `answered`；`interrupted` → `cancelled`；
   `failed` → 有正文答 `answered`、无正文 `error`），按用户合并回传最终正文（跳过工具工作稿），并通知镜像按 QQ 回合同口径去重摘要、放行队列。
+- steer 并入在途（`steerSessionActive`：`steerWatches` 未结或台账有未销 `steeredAt`）时，前台 `promptAndWait` 与后台 `bgWait` 传
+  `allowNextTurnDone=false` 禁用 `nextTurnStarted`：被并入 user 行切开但未产生自身 `idle` 的前台回合按 `superseded` 退出，
+  静默结清旧账（不补投旧窗口切片文本、不发外部接管提示），合并终稿由 `steerCompletion` 唯一回传；lane 忙仍由 `steeredAt` 保持至真完成。
 - 已被外部结清的 steered 条目（`/stop`、`/undo`、`/ledger settle`）跟踪器只摘跟踪不再投递。跟踪上限 24h；
   steer 发出前已被并发 `/stop` 结清的不挂跟踪；明确 `promptId` 在回合结束后宽限内仍未落消息列表判「未投递」按 `expired` 结清并提示。
 - bot 重启后内存跟踪器不存在，落盘的 `steeredAt` 条目由启动对账 `recoverInflightRounds` 统一接管（含指纹恢复与忙 lane 判据）。
@@ -588,7 +591,7 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 | 会话隔离与锚定 | `QQ_LANE_SCOPE` 缺省 `per-session-peer`；入队锚定快照，drain 按锚定派发；出站推送门要求锚定 = 当前绑定 | 长任务只堵所在会话；切绑后不把旧会话消息误投到当前聊天流，也不对旧会话隐形写入 |
 | 摘要引用 fail-closed | 摘要带会话身份；用 `ref_idx` 建 `(角色, 用户, refIdx)` 锚点；引用仅放行来源 = 当前绑定 | 已送达旧摘要无法撤回；跨会话隐式写入的结果会被推送门隐藏，用户不可见却改了文件 |
 | 审批 fail-closed 与实例定位 | 无匹配裁决拒绝；权限 REST 全程带 `x-opencode-directory`；弹卡统一延迟闸 + 桌面先审撤回死卡 | 权限仓按 location 实例隔离；桌面自动审批与 QQ 卡片并发必须靠统一延迟闸与撤回避免死卡与误拒 |
-| 回合边界与防早交 | `turnStateOf` 以 `promptId` 锚定；正文必须 `time.completed` 才算实质完成（工具运行中的流式正文不算完） | 共享会话中无锚点的文本启发式会串回合；权限挂起中提前交付会产出「假完成」 |
+| 回合边界与防早交 | `turnStateOf` 以 `promptId` 锚定；`text` 排除含 tool 段工作稿，接替完成要求末条 `time.completed` 纯文本终稿；steer 在途禁用接替完成 | 共享会话中无锚点的文本启发式会串回合；权限挂起中提前交付会产出「假完成」；steer 的 user 行插入在途回合不等于前回合已结束 |
 | 超时语义 | 前台回合超 `OPENCODE_TURN_TIMEOUT_MINUTES`（默认 30min）不杀任务，转 `bgWait` 后台等待；24h 上限；审批挂起时间不计入前台超时 | 长任务合法，硬杀会引发 `-32603` 占用与重复执行；`finalAnswerText` 跳过含工具段工作稿 |
 | 官方端透传与来源分级 | QQ 竞品（openclaw/dsh/SDK）用于消息链路参照；交互与命令行为以 OpenCode 官方端（TUI/Desktop）与官方 OpenAPI/文档为 P0 基准 | 本项目是 OpenCode 的客户端，宿主端交互语义以宿主官方实现为准，不自行发明命令映射 |
 

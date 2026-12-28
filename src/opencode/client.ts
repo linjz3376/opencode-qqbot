@@ -95,6 +95,9 @@ export interface PromptAndWaitOptions extends PromptOptions {
   // 2026-11-07：回调带裁决值——「拒绝」遇 404 说明动作可能已执行，须告警（DEF-qqbot-20261107-1）。
   // 2026-12-20：回调带请求本身——裁决若来自审批门面的代答（桌面端已处理/轮询对账放开），调用方据此不告警。
   onPermissionConflict?: (decision: PermissionDecision, request?: PermissionRequest) => void
+  // 会话正有本 bot 发出的 steer 并入在途：返回 true 时禁用 nextTurnStarted 接替判 done，
+  // 防止把 steer 注入的 user 行当成串行接替而提前交付半截工作稿（回合合并结果由 steer 跟踪统一回传）。
+  isSteerActive?: () => boolean
 }
 
 export interface MessagePart {
@@ -573,7 +576,7 @@ export function createClient(baseUrl: string): OpencodeClient {
           // Tool-using turns emit several assistant messages (reasoning+tool) before
           // the final text one, so "first completed assistant" would return an empty
           // tool message. 共享会话下别回合的 idle/assistant 都不再计入本回合判定。
-          const turn = turnStateOf(msgs, promptId, baseline)
+          const turn = turnStateOf(msgs, promptId, baseline, { allowNextTurnDone: !(options?.isSteerActive?.() ?? false) })
           if (turn.hasIdle) {
             // DEF-qqbot-20261110-9（2026-11-10 回归实证）：anchored=false 回落命中时
             // 必须校验答案归属——若命中正文属于「最后一条 user 行之前」的更早回合

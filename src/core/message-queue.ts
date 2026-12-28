@@ -84,16 +84,22 @@ export function intentKeyOf(ctx: MessageContext): string {
 export function stableIntentText(text: string): string {
   let out = text
   const NOISE = /(?:^|\s)(\S{8,}|\d{6,})$/
+  const CJK = /[㐀-鿿]/
   for (;;) {
     const m = NOISE.exec(out)
     if (!m || m[1] === undefined) break
-    // ① 混合形态：字母数字混杂（含大小写混合或数字插入）；纯字母词（如"继续"后的
-    // 英文单词）或纯数字走 ② 的长度门槛，避免误伤正常结尾词
+    // ① 混合形态：字母数字混杂（含大小写混合或数字插入）且不含汉字（无空格中文句含
+    // L3/B13 等编号时，整句会命中 ^ 起点匹配，不得把含 CJK 的句子当 nonce 尾段剥掉）；
+    // 纯字母词或纯数字走 ② 的长度门槛，避免误伤正常结尾词。
+    // ② 剥离后的剩余前缀必须非空：随机段剥离永不允许把整条非空输入清成空串（空串会导致
+    // K2 指纹归一，把同用户所有此类在途消息误判为同一意图）。
     const token = m[1]
-    const mixedAlnum = /[a-zA-Z]/.test(token) && /\d/.test(token)
+    const mixedAlnum = /[a-zA-Z]/.test(token) && /\d/.test(token) && !CJK.test(token)
     const longDigit = /^\d{6,}$/.test(token)
     if (!mixedAlnum && !longDigit) break
-    out = out.slice(0, m.index).trimEnd()
+    const prefix = out.slice(0, m.index).trimEnd()
+    if (!prefix) break
+    out = prefix
   }
   return out
 }

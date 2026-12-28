@@ -491,6 +491,11 @@ export function createBridge(
   const steerMarks = new SteerMarks()
   // steer 并入回合跟踪器：sessionId → 未结 steered 条目与监听（完成/中止/超期才销账）
   const steerWatches = new Map<string, SteerSessionWatch>()
+  /** 本会话是否有本 bot 发起的 steer 并入仍在途（内存跟踪器未结或台账 steeredAt 条目仍未销账）。 */
+  const steerSessionActive = (sessionId: string | undefined): boolean =>
+    sessionId !== undefined &&
+    (steerWatches.has(sessionId) ||
+      inflight.pending().some((e) => e.sessionId === sessionId && e.steeredAt !== undefined))
   // 用户主动中止标记册（/undo 运行中撤销）：按会话×回合绑定，等待方消费后不补发空回执
   const abortMarks = new AbortMarks()
   // /undo 进行中持有的 lane：drain 跳过，撤销完成后再出队
@@ -713,7 +718,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       if (kind === "done" && promptId) {
         try {
           const probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
-          const turn = turnStateOf(probeMsgs, promptId, baseline)
+          const turn = turnStateOf(probeMsgs, promptId, baseline, { allowNextTurnDone: !steerSessionActive(sessionId) })
           if (turn.anchored && turn.superseded) return finish("superseded")
           // 2026-11-10 修正：无 idle 但有正文=被杀回合实质已完（重复派发→接管打断链不产生 idle），
           // 不得再以「本回合尚未结束」为由忽略——正文在即交付（与防线 A 同口径）。
@@ -737,6 +742,11 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       // Q1：后台等待终态 → 放行该 lane 队列（此前为串行而挂起；会话隔离后只放本会话 lane）
       void drainQueue(ctx.userId, sessionId)
       if (kind === "superseded") {
+        // 自 steer 并入仍在途：任务未死，是合并执行中，终稿由 steer 跟踪统一回传，不发误导性「打断请重发」。
+        if (steerSessionActive(sessionId)) {
+          console.log(`[bridge] 后台回合被自 steer 并入接管（合并终稿由 steer 跟踪统一回传）session=${sessionId}`)
+          return
+        }
         // DEF-qqbot-20261107-P2：后台等到的回合已被同会话新输入接管——任务已死，
         // 明确交代而非沉默到 24 小时 giveup。
         console.log(`[bridge] 后台回合被同会话新输入接管（superseded）session=${sessionId}`)
@@ -810,6 +820,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         void client.promptAndWait(sessionId, promptText, {
           files: promptFiles.length ? promptFiles : undefined,
           directory: anchorDirectory,
+          isSteerActive: () => steerSessionActive(sessionId),
           onAccepted: (info) => {
             promptId = info.promptId
             baseline = info.baseline
@@ -832,6 +843,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             if (notice) void safeDeliver(ctx, notice)
           },
         }).catch((error) => {
+          // 被自 steer 接管而退出等待是正常终态（由 steer 跟踪或后台 tick 接管），不按续作失败告警
+          if (error instanceof SupersededError) return
           console.error("[bridge] 续作重派失败:", error)
           // 续作本身失败：计一次消耗并交下轮判死/续作或 giveup（不静默）
           void safeDeliver(ctx, `⚠️ 续作重派失败：${toErrorMessage(error)}；后台监督继续，将再次尝试或按上限停止`).catch(() => {})
@@ -850,7 +863,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
 
         // H2 停滞检测：消息数或最新 created 变化=有进展；零进展超窗则提醒用户。
         // 回合状态先于提醒计算（2026-11-03：提醒文案要带「执行中/已停滞/状态不明」）。
-        const turn = turnStateOf(msgs, promptId, baseline)
+        const turn = turnStateOf(msgs, promptId, baseline, { allowNextTurnDone: !steerSessionActive(sessionId) })
         let maxCreated = 0
         for (const m of msgs) {
           const created = m.time?.created ?? 0
@@ -917,7 +930,10 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         if (turn.superseded) {
           // DEF-qqbot-20261107-P2：死回合立即按被打断终态结算（交付+销账在 finish）
           await finish("superseded")
-        } else if (turn.hasIdle || missingIdleDone(turn, lastProgressAt, now, MISSING_IDLE_GRACE_MS, probe.runningTools.length > 0)) {
+        } else if (
+          turn.hasIdle ||
+          (!steerSessionActive(sessionId) && missingIdleDone(turn, lastProgressAt, now, MISSING_IDLE_GRACE_MS, probe.runningTools.length > 0))
+        ) {
           // 2026-11-10 僵尸事故根修：被杀回合无 idle（重复派发→接管打断链），
           // 有正文+超宽限即实质已完，按完成投递，杜绝假心跳僵尸。
           await finish("done")
@@ -2558,6 +2574,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           // location 实例分仓，裸查失明/裸 reply 404——见 design §3.6 权限实例上下文）。
           // 会话隔离：目录=锚定会话自身目录（锚定≠绑定时已从服务端回读）。
           directory: anchorDirectory,
+          isSteerActive: () => steerSessionActive(sessionId),
           // 修复⑧：受领即落台账锚点 + 本地闭合变量（前台超时转后台等待要带上）
           onAccepted: (info) => {
             promptId = info.promptId
@@ -2675,6 +2692,16 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           return
         }
         if (error instanceof SupersededError) {
+          // 自 steer 并入接管（steerSessionActive 为真）：引擎把 steered user 行并入在途回合继续合并执行，
+          // 本回合并未死亡，合并终稿由 steerCompletion（steerWatches）统一回传。此处静默按 superseded 结清
+          // 前台旧账并释放 busyUsers（lane 忙仍由台账 steeredAt 条目保持，队列不会提前 drain），
+          // 不做旧窗口抢救补投、不发「被打断请重发」提示，保证整个合并回合对用户只回传一次完整终稿。
+          if (steerSessionActive(sessionId)) {
+            steerMarks.consume(sessionId)
+            console.log(`[bridge] 回合被自 steer 并入接管（合并终稿由 steer 跟踪统一回传）msg=${shortId(trackId)} sid=${shortId(sessionId)}`)
+            inflight.settle(trackId, undefined, "superseded")
+            return
+          }
           // DEF-qqbot-20261107-P2：同会话新输入（桌面端/他端直注）接管了本回合——
           // runner 接管语义下本回合已被打断且不会有正文。给用户可见交代并按
           // superseded 销账：不转后台（任务已死，「继续执行」是谎言）、不占位符、

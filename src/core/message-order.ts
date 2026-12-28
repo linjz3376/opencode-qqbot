@@ -166,7 +166,18 @@ export function collectReplyText(msgs: readonly MessageLike[], baseline: number)
     .trim()
 }
 
-export function turnStateOf(msgs: readonly MessageLike[], promptId: string, baseline: number): TurnState {
+/**
+ * 锚定回合状态。
+ * opts.allowNextTurnDone（缺省 true）= 允许「下一 user 接替」作为完成判据（仅非 steer 的串行接替场景）。
+ * 官方 delivery:"steer" 会把并入指令作为 user 行插入在途回合、原执行继续合并推进（回合整体 idle 在最后才落），
+ * 因此 steer 在途时调用方必须传 false：下一 user 行不是本回合终结，只是合并段边界。
+ */
+export function turnStateOf(
+  msgs: readonly MessageLike[],
+  promptId: string,
+  baseline: number,
+  opts?: { allowNextTurnDone?: boolean },
+): TurnState {
   const ordered = chronologicalMessages(msgs, { reverseWhenUntimed: false })
   const userIdx = locatePromptAnchorIndex(ordered, promptId, baseline)
   if (userIdx < 0) {
@@ -179,12 +190,15 @@ export function turnStateOf(msgs: readonly MessageLike[], promptId: string, base
       textCompleted: true,
     }
   }
+  const allowNextTurnDone = opts?.allowNextTurnDone ?? true
   const { end, boundary } = slicePromptWindow(ordered, userIdx)
+  // 终稿口径与 finalAnswerText 对齐：跳过含 tool 段的 assistant 工作稿，只取纯文本 assistant 正文，
+  // 防把「继续把最后几处…：」这类调工具前的导语当成最终答案直发。
   let text = ""
   let textCompleted = false
   for (let i = boundary.length - 1; i >= 0; i--) {
     const m = boundary[i]
-    if (m.type !== "assistant") continue
+    if (m.type !== "assistant" || hasToolPart(m)) continue
     const joined = assistantTextOf(m)
     if (joined) {
       text = joined
@@ -192,9 +206,21 @@ export function turnStateOf(msgs: readonly MessageLike[], promptId: string, base
       break
     }
   }
-  const nextTurnStarted = end < ordered.length && Boolean(text)
+  const hasBoundaryIdle = boundary.some((m) => m.type === "idle")
+  const lastBoundaryMsg = boundary.length > 0 ? boundary[boundary.length - 1] : undefined
+  // 接替判 done 的守卫：boundary 末条消息本身就是已终结（time.completed）且无 tool 的纯文本终稿。
+  // 末条仍是工具工作稿或正文未 completed（流式中）时，下一 user 出现不等于本回合已产出终稿。
+  const nextTurnStarted = Boolean(
+    allowNextTurnDone &&
+      end < ordered.length &&
+      lastBoundaryMsg &&
+      lastBoundaryMsg.type === "assistant" &&
+      !hasToolPart(lastBoundaryMsg) &&
+      Boolean(assistantTextOf(lastBoundaryMsg)) &&
+      lastBoundaryMsg.time?.completed,
+  )
   let superseded = false
-  if (!text && end < ordered.length) {
+  if (!hasBoundaryIdle && end < ordered.length && (!text || !allowNextTurnDone)) {
     const lastBoundaryCreated = boundary.length
       ? (boundary[boundary.length - 1].time?.created ?? 0)
       : (ordered[userIdx].time?.created ?? 0)
@@ -204,7 +230,7 @@ export function turnStateOf(msgs: readonly MessageLike[], promptId: string, base
   }
   return {
     anchored: true,
-    hasIdle: boundary.some((m) => m.type === "idle") || nextTurnStarted,
+    hasIdle: hasBoundaryIdle || nextTurnStarted,
     text,
     superseded,
     textCompleted,
