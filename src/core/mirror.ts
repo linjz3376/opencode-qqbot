@@ -96,6 +96,8 @@ export interface MirrorDeps {
   externalTurnLog?: ExternalTurnLog
   /** 外部回合结束时回调：bridge 放行该会话上的待选消息并排水（忙时选择卡「没点到时回合结束按排队放行」） */
   onExternalTurnEnd?: (sessionId: string) => void
+  /** steer 并入回合在途判定（bridge 传 steerSessionActive）：在途时镜像不解锁、不登记外部回合、不投摘要（结果由 steer 跟踪回传） */
+  steerActiveOf?: (sessionId: string) => boolean
 }
 
 export interface Mirror {
@@ -187,7 +189,7 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
     // 结束事件一律清除（并入进 QQ 回合的外部回合随 QQ 回合一起结束，不能留下陈旧标记让 lane 一直算忙）；
     // 开始类事件在 QQ 回合在途时属于 QQ 回合本身，不记。
     if (EXTERNAL_ENDED.has(type)) clearExternal(sessionId)
-    else if (EXTERNAL_ACTIVE.has(type) && !qqTurnActive.has(sessionId)) markExternal(sessionId)
+    else if (EXTERNAL_ACTIVE.has(type) && !qqTurnActive.has(sessionId) && !deps.steerActiveOf?.(sessionId)) markExternal(sessionId)
   }
   // 启动即清空：上一进程留下的标记不作数（重启后仍在跑的回合，下一次步进或工具调用会重新记上）
   externalTurns?.reset()
@@ -221,10 +223,11 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
           }
           if (!mirrorState.enabled) return
           if (ev.type !== "session.execution.succeeded") return
-          if (qqTurnActive.has(sessionId)) {
-            // 并入进 QQ 回合的外部回合随它一起结束：镜像跳过，外部标记同步清除
+          if (qqTurnActive.has(sessionId) || deps.steerActiveOf?.(sessionId)) {
+            // 并入进 QQ 回合的外部回合随它一起结束：镜像跳过，外部标记同步清除；
+            // steer 合并回合亦由 steer 跟踪统一回传，镜像绝不抢发摘要
             clearExternal(sessionId)
-            console.log(`[mirror] 跳过：QQ 回合在途（由 promptAndWait 直答）session=${sessionId}`)
+            console.log(`[mirror] 跳过：QQ/steer 回合在途（由直答或 steer 跟踪回传）session=${sessionId}`)
             return
           }
           void mirrorTurn(sessionId).finally(() => clearExternal(sessionId))
@@ -251,6 +254,8 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
   function scheduleMirrorUnlock(sessionId: string): void {
     setTimeout(() => {
       if (bgWaits.has(sessionId)) return
+      // steer 并入回合仍在途则不解锁镜像（防止前回合退出后把合并后半程当外部桌面回合投摘要）
+      if (deps.steerActiveOf?.(sessionId)) return
       // 会话隔离（owner 2026-11-14）：busyUsers 存 lane 键——只看本会话 lane 是否忙，
       // 该用户的其他会话在跑不阻止本会话镜像解锁。
       const ownerBusy = sessions

@@ -271,6 +271,10 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
   静默结清旧账（不补投旧窗口切片文本、不发外部接管提示），合并终稿由 `steerCompletion` 唯一回传；lane 忙仍由 `steeredAt` 保持至真完成。
   若 steer 在轮询间隙已完成（`steerSessionActive` 回 false）或仍在 TTL 自 steer 标记内，`SupersededError` 分支凭 `steerMarks` 仍按自 steer 静默结清；
   非自 steer 的外部接管抢救补投只认边界内确有自身 `idle` 的完成回合，不冒称半路纯文本进展为已完成。
+- **steer 单一回传与镜像互斥**：所有 steer 入口（忙时选择卡并入、`QQ_BUSY_DEFAULT=steer` 自动并入、`/amend`）统一经 `steerIntoSession` 挂跟踪器与 `steeredAt` 账
+  （`/amend` 以 steer 自身 `promptId` 建跟踪账；steer 被拒时仍回落原 abort+revert 链）；受理成功即刻调用 `mirror.markQqPrompt` + `mirror.beginTurn`。
+  镜像持有 `steerActiveOf`（= `steerSessionActive`）：steer 在途时镜像不解锁 `qqTurnActive`、不登记外部回合、不投摘要；`steerCompletion` 完成时给本批全部 steered `promptId` 补身份标记——
+  合并回合对用户只由 steer 跟踪回传一次终稿，不再出现「一条桌面问答摘要 + 一条合并回复」双发。
 - 已被外部结清的 steered 条目（`/stop`、`/undo`、`/ledger settle`）跟踪器只摘跟踪不再投递。跟踪上限 24h；
   steer 发出前已被并发 `/stop` 结清的不挂跟踪；明确 `promptId` 在回合结束后宽限内仍未落消息列表判「未投递」按 `expired` 结清并提示。
 - bot 重启后内存跟踪器不存在，落盘的 `steeredAt` 条目由启动对账 `recoverInflightRounds` 统一接管（含指纹恢复与忙 lane 判据）。
@@ -455,19 +459,19 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 第二行说明「引用回复仅在该会话仍为当前绑定时受理」。标题与正文同口径 `redactSecrets`；标题读取失败显示「未命名会话」并保留 sessionId 短码。
 长文拆片时首片可兼容「此前有未能送达的消息」前缀，续片加 `📋 摘要续 · 会话短码`（或对应类型）受控前缀；任一片都带可识别的摘要来源身份。
 
-**键口径：`ref_idx` 才是引用索引，消息 `id` 不是**：
+**键口径：`ref_idx` 为主索引，消息 `id` 为同用户/TTL 下的兼容回退键；入站索引按官方 103 优先级解析**：
 
-- 发送成功响应的 `id` 是消息 ID（用于撤回与诊断），`ext_info.ref_idx` 才是后续被引用时带回的索引；
-- 入站引用在 `message_scene.ext.ref_msg_idx`（兼容存量 `message_reference.message_id`）带回，网关归一写入 `ctx.referencedMsgId`；
-- 103 内嵌被引正文只作 `quoteText` 展示/识别，摘要锚点 lookup 必须独立查 `ref_idx`，不能被内嵌正文短路。
+- 发送成功响应的 `ext_info.ref_idx` 是标准引用索引，`id` 是消息 ID（用于撤回、诊断，以及入站只回带消息 ID 时的兼容锚点回退查找）；
+- 入站引用索引 `referencedMessageId` 对齐官方 SDK `parseRefIndices`：`message_type=103` 且 `msg_elements[0].msg_idx` 非空时最优先，其次 `message_scene.ext` 的 `ref_msg_idx=`（兼容 `refMsgIdx:`），最后回退 `message_reference.message_id`，归一写入 `ctx.referencedMsgId`；
+- 103 内嵌被引正文只作 `quoteText` 识别摘要身份，绝不替代锚点归属核验；锚点 lookup 由 `mirror-anchors.resolve` 在锁/快照内按 `refIdx` 或 `messageId` 双键匹配。
 
 `core/mirror-anchors.ts` 锚点表字段：
 
 | 字段 | 语义 |
 |---|---|
 | `refIdx` | 发送响应 `ext_info.ref_idx`；入站引用 lookup 主键 |
-| `messageId` | 发送响应 `id`；仅诊断与撤回关联 |
-| `userId` / `sessionId` | 摘要接收者 / 摘要来源会话（隔离查找边界为 `(role, userId, refIdx)`） |
+| `messageId` | 发送响应 `id`；兼容回退 lookup 键（与 `refIdx` 同权，同样要求 `userId` 一致且未超 TTL） |
+| `userId` / `sessionId` | 摘要接收者 / 摘要来源会话（隔离查找边界为 `(role, userId, refKey)`，存储主键去重仍按 `refIdx`） |
 | `title` / `sentAt` | 发送时标题脱敏快照 / 实际发送成功时间 |
 
 - **登记与持久化**：推送门放行且某分片真实发送成功后登记该分片锚点（去重抑制、推送门拦截、发送失败均不登记）；原子写 `mirror-anchors.json`，启动加载，保留 24h、每用户上限 500 条；文件损坏保留原件并 fail-closed。
@@ -484,7 +488,7 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 | 无引用 | 以入站时当前绑定建立 `ctx.anchorSessionId` 快照 |
 | 引用命中本人有效摘要锚点，且来源会话 = 当前绑定（`anchorSid`） | 接受，显式把来源 sessionId 写入 `ctx.anchorSessionId` |
 | 引用命中本人有效摘要锚点，但来源会话 ≠ 当前绑定 | 拒绝：不 steer、不入队、不下发 prompt；提示摘要来源与当前绑定，请 `/sessions` 切回后重发 |
-| 识别为摘要引用，但锚点缺失/过期/跨用户/存储不可读 | fail-closed 拒绝并提示无法确认来源，用户可去掉引用后直接发到当前会话 |
+| 识别为摘要引用，但锚点缺失/过期/跨用户/存储不可读 | fail-closed 拒绝并提示「无法确认这条引用的摘要锚点，当前会话绑定未改动」（不再误导切会话），用户可去掉引用后直接发到当前会话 |
 | 非摘要引用 | 保持「引用内容作上下文、发到当前绑定」语义，不扩张跨会话路由 |
 
 - 「当前绑定」指**入站开始时的 `anchorSid` 快照**，排队后不再改读实时绑定。拒绝回执用当前绑定或无会话锚的控制面上下文（严禁带旧摘要锚导致回执被自己 push gate 拦截）。

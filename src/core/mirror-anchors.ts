@@ -1,6 +1,6 @@
 // @input:  fs/path/crypto（角色级摘要锚点持久化）
 // @output: createMirrorAnchorStore、pruneMirrorAnchorEntries、MirrorAnchorEntry
-// @pos:    core - QQ 发送回执 ref_idx → (用户,会话) 的有界持久化索引
+// @pos:    core - QQ 发送回执 ref_idx / 消息 id → (用户,会话) 的有界持久化索引（严格 userId + TTL）
 import {
   existsSync,
   mkdirSync,
@@ -18,7 +18,7 @@ export const MIRROR_ANCHOR_MAX_PER_USER = 500
 export interface MirrorAnchorEntry {
   /** 发送响应 ext_info.ref_idx；入站 ref_msg_idx 的 lookup 主键 */
   refIdx: string
-  /** 发送响应 id；仅诊断/撤回关联，不参与引用 lookup */
+  /** 发送响应 id：入站未携带 ref_msg_idx 回退为 message_reference.message_id 时的兼容 lookup 键（与 refIdx 同权，同受 userId+TTL 约束） */
   messageId: string
   userId: string
   sessionId: string
@@ -29,7 +29,7 @@ export interface MirrorAnchorEntry {
 export interface MirrorAnchorStore {
   readonly filePath: string
   record: (entry: MirrorAnchorEntry) => void
-  resolve: (userId: string, refIdx: string | undefined, now?: number) => MirrorAnchorEntry | undefined
+  resolve: (userId: string, refKey: string | undefined, now?: number) => MirrorAnchorEntry | undefined
   list: () => MirrorAnchorEntry[]
 }
 
@@ -124,9 +124,9 @@ export function createMirrorAnchorStore(filePath: string): MirrorAnchorStore {
       save(next)
       entries = next
     },
-    resolve(userId, refIdx, now = Date.now()): MirrorAnchorEntry | undefined {
-      if (!refIdx) return undefined
-      const entry = entries.find((item) => item.userId === userId && item.refIdx === refIdx)
+    resolve(userId, refKey, now = Date.now()): MirrorAnchorEntry | undefined {
+      if (!refKey) return undefined
+      const entry = entries.find((item) => item.userId === userId && (item.refIdx === refKey || item.messageId === refKey))
       if (!entry) return undefined
       if (entry.sentAt > now || now - entry.sentAt >= MIRROR_ANCHOR_TTL_MS) {
         const before = entries.length

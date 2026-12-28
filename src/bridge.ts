@@ -1042,8 +1042,16 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
 
   function mirrorAnchorDecision(ctx: MessageContext, currentSessionId: string | null): MirrorAnchorGateDecision {
     const { quoted } = quoteContextOf(ctx)
+    const key = ctx.referencedMsgId ?? ""
     const anchor = mirrorAnchors.resolve(ctx.userId, ctx.referencedMsgId)
-    return decideMirrorAnchorGate({ anchor, quoteText: quoted, currentSessionId })
+    const decision = decideMirrorAnchorGate({ anchor, quoteText: quoted, currentSessionId })
+    // 观测面：只记键类别与尾号（不落完整 ref_idx/正文），一眼区分是键类型未识别还是真无锚点
+    if (key || decision.kind !== "pass") {
+      const refKind = key.startsWith("REFIDX_") ? "refidx" : key ? "msgid" : "none"
+      const keyTail = key ? `…${key.slice(-6)}` : "-"
+      console.log(`[anchor-gate] probe refKind=${refKind} key=${keyTail} found=${anchor ? 1 : 0} decision=${decision.kind}`)
+    }
+    return decision
   }
 
   function anchorRejectText(
@@ -1052,7 +1060,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     userId: string,
   ): string {
     if (decision.kind === "unknown") {
-      return "⚠️ 无法确认这条旧摘要所属会话，本次未发送。请去掉引用后重发，或先通过 /sessions 切换到摘要所属会话。"
+      return "⚠️ 无法确认这条引用的摘要锚点（引用索引未命中或已过期），本次未发送，你的当前会话绑定未改动。请去掉引用后直接发送，或粘贴要点重发。"
     }
     const source = `${clipDigestTitle(redactSecrets(decision.anchor.title))}（${digestSessionLabel(decision.anchor.sessionId)}）`
     const current = sessions.getSession(userId)
@@ -1183,6 +1191,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     settingsFile: storageAppId ? roleFile("settings.json") : undefined,
     // 外部回合（后台通知、桌面端发起）在途登记：restart/stop 的空闲判据读它（路径由登记处给出，多角色按角色分文件）
     externalTurnLog: externalTurns,
+    // steer 合并回合在途时镜像不解锁、不登记外部回合、不抢发摘要（终稿由 steer 跟踪统一回传）
+    steerActiveOf: (sid: string) => steerSessionActive(sid),
     // 外部回合结束：该会话上还没点的待选消息按排队放行并排水（与 QQ 回合结束时同一套处置）
     onExternalTurnEnd: (sid) => {
       const watchers = new Set([...usersOfSession(sid), ...(laneWatchers.get(sid) ?? [])])
@@ -1891,17 +1901,16 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     // .Delivery=steer|queue）——此前「引擎无 steer」结论系关键词检索漏判（教训同
     // form 命名空间事件，已入技能纪律）。steer=补充直达在途回合：无 abort、无 token
     // 沉没、死回合残骸为零。失败（引擎旧版/竞态）回落 v2 abort+revert 链。
-    try {
-      await client.session.prompt({
-        path: { id: session.sessionId },
-        body: { text: `【补充指令】${add}`, delivery: "steer" },
-      })
-      steerMarks.mark(session.sessionId)
+    const steerOk = await steerIntoSession(
+      { ...ctxForUser(userId), anchorSessionId: session.sessionId },
+      session.sessionId,
+      { bodyText: `【补充指令】${add}`, newLedgerEntry: true },
+    )
+    if (steerOk) {
       console.log(`[bridge] amend steer 已送达 user=${userId.slice(0, 8)}… session=${shortId(session.sessionId)}`)
       return "✅ 已把补充送进当前任务（官方 steer 语义：模型把这条指令并入正在跑的回合，完成照常回传）"
-    } catch (error) {
-      console.log(`[bridge] amend steer 被拒，回落 abort+revert 链: ${toErrorMessage(error)}`)
     }
+    console.log(`[bridge] amend steer 被拒，回落 abort+revert 链`)
     // —— 回落链（v2，2026-11-22）：abort → revert 清残骸 → 合并重发 ——
     // 原 prompt 取在途账：本用户锚定会话里已落 promptId 的活动回合（stage running/background
     // 或 dispatched——只要 state=inflight 且有 promptId 即本回合；取最新一条）
@@ -3114,8 +3123,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
 
       // 本回合结果由 QQ steer 跟踪回传：通知镜像按 QQ 回合同口径去重摘要
       mirror.beginTurn(sessionId)
-      const lastPrompt = [...pendingSteered].pop()?.promptId ?? ""
-      if (lastPrompt) mirror.markQqPrompt(sessionId, lastPrompt)
+      for (const e of pendingSteered) {
+        if (e.promptId) mirror.markQqPrompt(sessionId, e.promptId)
+      }
       mirror.scheduleUnlock(sessionId)
 
       const byUser = new Map<string, MessageContext>()
@@ -3149,14 +3159,32 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
    * 引擎受理成功 ≠ 回合结束：保持 inflight（stage=running、steeredAt、promptId），指纹仍在 K2 防重内；
    * 由 steer 跟踪器在会话回合真结束时结清并回传结果；失败返回 false，调用方改走排队。
    */
-  async function steerIntoSession(ctx: MessageContext, sessionId: string): Promise<boolean> {
+  async function steerIntoSession(
+    ctx: MessageContext,
+    sessionId: string,
+    opts?: { bodyText?: string; newLedgerEntry?: boolean },
+  ): Promise<boolean> {
+    const bodyText = opts?.bodyText ?? ctx.content
     try {
-      const res = await client.session.prompt({ path: { id: sessionId }, body: { text: ctx.content, delivery: "steer" } })
+      const res = await client.session.prompt({ path: { id: sessionId }, body: { text: bodyText, delivery: "steer" } })
       const promptId = res?.data?.id ?? ""
       const baseline = res?.data?.time?.created ?? Date.now()
-      // markSteered 原子确认仍在途（并发 /stop 已结清则不挂跟踪）
-      if (ctx.msgId && inflight.markSteered(ctx.msgId, sessionId, promptId)) {
+      if (opts?.newLedgerEntry) {
+        // /amend 等命令侧入口本身无持久在途条目可标 steered：以 steer 自身 promptId 建跟踪账并挂跟踪器，
+        // 保证合并终稿有唯一回传方（与忙时选择卡并入共用同一 steerCompletion 出口）。
+        if (!promptId) return false
+        const trackMsgId = promptId
+        inflight.record({ msgId: trackMsgId, userId: ctx.userId, sessionId, text: bodyText.slice(0, 300), at: baseline })
+        if (!inflight.markSteered(trackMsgId, sessionId, promptId)) return false
+        trackSteeredEntry({ ...ctx, msgId: trackMsgId }, sessionId, promptId, baseline)
+      } else if (ctx.msgId && inflight.markSteered(ctx.msgId, sessionId, promptId)) {
+        // markSteered 原子确认仍在途（并发 /stop 已结清则不挂跟踪）
         trackSteeredEntry(ctx, sessionId, promptId, baseline)
+      }
+      // steer 一经引擎受理立即入镜像 QQ 身份册并保持 QQ 回合镜像锁：身份去重与镜像互斥从回合中途生效，不等回合结束才补
+      if (promptId) {
+        mirror.markQqPrompt(sessionId, promptId)
+        mirror.beginTurn(sessionId)
       }
       steerMarks.mark(sessionId)
       console.log(`[bridge] 忙时 steer 并入 lane=${shortId(sessionId)} msg=${shortId(ctx.msgId)}（回合结束再结清）`)

@@ -327,14 +327,34 @@ function briefAttachments(atts: MessageAttachment[]): unknown[] {
 }
 
 export function referencedMessageId(
-  event: Pick<C2CMessageEvent, "message_scene" | "message_reference">,
+  event: Pick<C2CMessageEvent, "message_scene" | "message_reference" | "message_type" | "msg_elements">,
 ): string | undefined {
-  const prefix = "ref_msg_idx="
-  const official = event.message_scene?.ext
-    ?.find((item) => typeof item === "string" && item.startsWith(prefix))
-    ?.slice(prefix.length)
-    .trim()
-  return official || event.message_reference?.message_id
+  // 对齐官方 SDK parseRefIndices（text-parsing.ts）：103 引用消息以 msg_elements[0].msg_idx 为最权威索引，
+  // 优先于 message_scene.ext 的 ref_msg_idx 与 message_reference.message_id。
+  if (Number(event.message_type) === 103 && Array.isArray(event.msg_elements)) {
+    const first = event.msg_elements[0] as { msg_idx?: unknown } | undefined
+    const idx = typeof first?.msg_idx === "string" ? first.msg_idx.trim() : ""
+    if (idx) return idx
+  }
+  const ext = event.message_scene?.ext
+  let official = ""
+  if (Array.isArray(ext)) {
+    for (const item of ext) {
+      if (typeof item === "string" && item.startsWith("ref_msg_idx=")) {
+        const v = item.slice("ref_msg_idx=".length).trim()
+        if (v) { official = v; break }
+      }
+    }
+    if (!official) {
+      for (const item of ext) {
+        if (typeof item === "string" && item.startsWith("refMsgIdx:")) {
+          const v = item.slice("refMsgIdx:".length).trim()
+          if (v) { official = v; break }
+        }
+      }
+    }
+  }
+  return official || event.message_reference?.message_id || undefined
 }
 
 /** 单聊消息 → MessageContext（导出供网关第二实现复用：入站装配与手写层逐字段一致）。 */
