@@ -1,6 +1,6 @@
 {
   "name": "@linjz/opencode-qqbot",
-  "version": "0.3.35",
+  "version": "0.3.36",
   "type": "module",
   "description": "QQ Bot for OpenCode AI - chat with AI coding assistant via QQ",
   "exports": {
