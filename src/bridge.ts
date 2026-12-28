@@ -2696,8 +2696,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           // 本回合并未死亡，合并终稿由 steerCompletion（steerWatches）统一回传。此处静默按 superseded 结清
           // 前台旧账并释放 busyUsers（lane 忙仍由台账 steeredAt 条目保持，队列不会提前 drain），
           // 不做旧窗口抢救补投、不发「被打断请重发」提示，保证整个合并回合对用户只回传一次完整终稿。
-          if (steerSessionActive(sessionId)) {
-            steerMarks.consume(sessionId)
+          const ownSteerMarked = steerMarks.consume(sessionId)
+          if (steerSessionActive(sessionId) || ownSteerMarked) {
             console.log(`[bridge] 回合被自 steer 并入接管（合并终稿由 steer 跟踪统一回传）msg=${shortId(trackId)} sid=${shortId(sessionId)}`)
             inflight.settle(trackId, undefined, "superseded")
             return
@@ -2708,11 +2708,13 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           // 不挂 30 分钟超时。账本结清后 finally 正常 drain 队列。
           // P0-1 补修（与 bgWait rescueThenSettle 同族）：前台被接管同样先核实
           // 「已完成未投递」——完成于竞态窗口的答案先补投，不得谎称未产出。
+          // 自检加固（封闭边界判 superseded 后）：抢救补投只认 boundary 内有自身 idle 终结标记的真完成回合，
+          // 严禁把被新 user 切开的半路纯文本进展冒称「上一回合已完成」。
           let rescuedText = ""
           try {
             const probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId })
             const turn = turnStateOf(probeMsgs, promptId, 0)
-            if (turn.text) rescuedText = turn.text
+            if (turn.hasIdle && turn.text) rescuedText = turn.text
           } catch {
             /* 探测失败落到原 superseded 交代 */
           }
@@ -2721,9 +2723,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             await safeDeliver(ctx, `📤 你发来新消息前，上一回合已完成，结果如下：\n\n${rescuedText}`).catch(() => {})
             inflight.settle(trackId, undefined, "answered")
           } else {
-            // ISSUE-4：自 steer（忙时 steer / /amend）接管时 ACK 已交代「新消息已接管」，
-            // 不再发第二条「未产出请重发」的矛盾提示；外部接管才保留重发建议。
-            const notice = supersedeNoticeFor(steerMarks.consume(sessionId) ? "own-steer" : "external")
+            // 此处已到外部接管分支（ownSteerMarked=false 且无在途 steer），只发外部接管提示。
+            const notice = supersedeNoticeFor("external")
             console.log(`[bridge] 回合被同会话新输入接管（superseded）msg=${shortId(trackId)} sid=${shortId(sessionId)} notice=${notice ? "external" : "own-steer-silent"}`)
             if (notice) await safeDeliver(ctx, notice)
             inflight.settle(trackId, undefined, "superseded")

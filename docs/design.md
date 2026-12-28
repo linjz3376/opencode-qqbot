@@ -161,7 +161,7 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 | 功能域 | 机制 | 相关模块路径 |
 |---|---|---|
 | 调度与选择卡 | 每 lane 串行；`pendingSelections` 存 `/sessions`、`/models` 序号选择（60s TTL，新命令到达作废，选择模型列表时 `/models` 本身不清）；首条消息问候；队列完成回执开关制 | `core/message-queue.ts`、`core/busy-choice.ts` |
-| 回合边界 | prompt 受理返回 `promptId` 为主锚；`turnStateOf` 以锚点 user 行为起点、下一 user 行为终点，判 `hasIdle`、`text`（排除含 tool 段的 assistant 工作稿）、`textCompleted` 与 `superseded`；接替判 `hasIdle` 要求边界末条为已完成（`time.completed`）纯文本终稿，`allowNextTurnDone=false`（steer 在途）时禁用接替判完成 | `core/message-order.ts`、`opencode/client.ts` |
+| 回合边界 | prompt 受理返回 `promptId` 为主锚；`turnStateOf` 以锚点 user 行为起点、下一 user 行为终点（消息列表只追加，下一 user 出现后当前边界永久封闭，不会再有 idle 落入其中），判 `hasIdle`、`text`（排除含 tool 段工作稿）、`textCompleted` 与 `superseded`；无自身 idle 且未满足接替终稿（末条 `time.completed` 纯文本且 `allowNextTurnDone=true`）即判 `superseded` 退出等待，严禁死等超时 | `core/message-order.ts`、`opencode/client.ts` |
 | 后台等待 | 前台超时后转 `bgWait` 继续等结果：SSE `session.execution.succeeded` + 1min 轮询兜底，24h 上限；停滞提醒（30min 节奏，先取快照再重置时间）；15min 进度心跳；`missingIdleDone` 完成兜底；`finalAnswerText` 跳过含工具段的工作稿 | `core/notices.ts` |
 | 流活性监督与续作 | 锚定 assistant 最后活动超过 `QQ_BG_STREAM_DEAD_MS`（默认 15min，running 工具在 `QQ_BG_TOOL_GRACE_MS` 默认 60min 豁免窗内保活）判死回合；判死先 abort（记录 `abortConfirmed`）再自动续作（上限 `QQ_BG_RESUME_MAX` 默认 3，落盘 `resumeCount` 重启不洗白），超限 `expired` 结清并放行队列；死在工具内续作附只读核查提示 | `core/error-rescue.ts` |
 | 引用上下文 | 引用解析 LRU 缓存（QQ 103 内嵌被引正文优先，本地缓存兜底）+ 出站回复登记；用户引用机器人自己消息时附 `[message_id: …]` 供撤回工具用 | `core/context-buffer.ts`、`core/quote-context.ts` |
@@ -269,6 +269,8 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 - steer 并入在途（`steerSessionActive`：`steerWatches` 未结或台账有未销 `steeredAt`）时，前台 `promptAndWait` 与后台 `bgWait` 传
   `allowNextTurnDone=false` 禁用 `nextTurnStarted`：被并入 user 行切开但未产生自身 `idle` 的前台回合按 `superseded` 退出，
   静默结清旧账（不补投旧窗口切片文本、不发外部接管提示），合并终稿由 `steerCompletion` 唯一回传；lane 忙仍由 `steeredAt` 保持至真完成。
+  若 steer 在轮询间隙已完成（`steerSessionActive` 回 false）或仍在 TTL 自 steer 标记内，`SupersededError` 分支凭 `steerMarks` 仍按自 steer 静默结清；
+  非自 steer 的外部接管抢救补投只认边界内确有自身 `idle` 的完成回合，不冒称半路纯文本进展为已完成。
 - 已被外部结清的 steered 条目（`/stop`、`/undo`、`/ledger settle`）跟踪器只摘跟踪不再投递。跟踪上限 24h；
   steer 发出前已被并发 `/stop` 结清的不挂跟踪；明确 `promptId` 在回合结束后宽限内仍未落消息列表判「未投递」按 `expired` 结清并提示。
 - bot 重启后内存跟踪器不存在，落盘的 `steeredAt` 条目由启动对账 `recoverInflightRounds` 统一接管（含指纹恢复与忙 lane 判据）。
@@ -493,7 +495,8 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 **离线通知与工具侧通道**：`core/linkwatch.ts`（链接/文件监视）、`core/notify-sink.ts` 与 `core/outbox.ts` 提供离线通知出队与消费
 （TTL、日配额、幂等键，CLI 可离线入队，角色目录隔离：`roles/<appId>/outbox.json`，`--bot` 显式指定或按收件人唯一匹配角色）。
 - `outbox` 原子写耐久与自愈契约：临时文件必须先 `fsyncSync(fd)` 数据落盘再关闭并 `renameSync`（Windows 目标瞬时占用短退避，目录 fsync 尽力而为）；
-  读写与 mutation 统一在文件锁内读文档，仅对确证 JSON 解析/结构损坏执行原子改名隔离为 `outbox.json.corrupt-<时间戳>`（原字节 100% 保留，绝不删除或静默覆盖坏文件），
+  读写与 mutation 统一在文件锁内读文档，仅对 `OutboxDocumentCorruptError`（JSON 解析失败/结构损坏）执行原子改名隔离为 `outbox.json.corrupt-<时间戳>`（`ENOENT` 读取竞态按无文件处理；
+  `EPERM`/`EBUSY`/`EISDIR` 等文件系统 I/O 错误原样抛出绝不搬动或清空文件），原字节 100% 保留，
   同时 fsync 落盘干净空台账并在锁释放后触发 `onQuarantine`；并发多实例经同一文件锁只隔离一次。
 - `start()` 用 `try/catch` 兜住启动 `recover` 异常后无条件建立轮询定时器（`pollIntervalMs=0` 除外），瞬时锁/IO 失败在后续轮询中重试自愈，不再一次失败终身停摆；
   `notify-sink` 收到 `onQuarantine` 时经直连 `deliver`（不经 outbox 自身）向 `allowedUsers` 发送隔离与恢复告知。

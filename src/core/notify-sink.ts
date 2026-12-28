@@ -66,7 +66,8 @@ export function createNotifySink(options: NotifySinkOptions): NotifySink {
         `干净队列已重建，通知通道已恢复可用。原因为：${info.reason.slice(0, 100)}`
       for (const userId of quarantineAlertUsers) {
         const ctx: MessageContext = { type: "c2c", userId, msgId: "", content: "(outbox quarantine)", timestamp: String(Date.now()) }
-        void options.deliver(ctx, text).catch(() => false)
+        // 显式经 Promise 链调用：同步抛错与异步拒绝统一收敛为已处理拒绝，跨 Bun/node 运行时都不逃逸出微任务。
+        void Promise.resolve().then(() => options.deliver(ctx, text)).catch(() => false)
       }
     },
   })

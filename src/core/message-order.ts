@@ -219,15 +219,11 @@ export function turnStateOf(
       Boolean(assistantTextOf(lastBoundaryMsg)) &&
       lastBoundaryMsg.time?.completed,
   )
-  let superseded = false
-  if (!hasBoundaryIdle && end < ordered.length && (!text || !allowNextTurnDone)) {
-    const lastBoundaryCreated = boundary.length
-      ? (boundary[boundary.length - 1].time?.created ?? 0)
-      : (ordered[userIdx].time?.created ?? 0)
-    superseded = ordered
-      .slice(end + 1)
-      .some((m) => (m.type === "assistant" || m.type === "idle") && (m.time?.created ?? 0) > lastBoundaryCreated)
-  }
+  // 只追加不变量：一旦出现下一 user 行（end < ordered.length），当前 boundary 已被永久封闭，
+  // 此后任何新 idle/assistant 都只落在 u2 之后、绝不会再插入 boundary。因此除「自身已有 idle」或
+  // 「非 steer 接替且末条已是 completed 纯文本终稿」之外，本窗口永不会在本回合内产出完成——
+  // 必须判 superseded 让调用方退出等待，不能返回 hasIdle:false 且 superseded:false 死等到超时。
+  const superseded = !hasBoundaryIdle && !nextTurnStarted && end < ordered.length
   return {
     anchored: true,
     hasIdle: hasBoundaryIdle || nextTurnStarted,

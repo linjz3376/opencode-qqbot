@@ -133,6 +133,9 @@ interface OutboxDocument {
   entries: OutboxEntry[]
 }
 
+/** 确证的台账内容损坏（仅 JSON 解析失败或文档结构非 version:1 兼容形）。文件系统 I/O 错误绝不使用本类型。 */
+export class OutboxDocumentCorruptError extends Error {}
+
 export const OUTBOX_SENT_RETENTION_MS = 24 * 60 * 60 * 1000
 export const OUTBOX_SENT_RETENTION_LIMIT = 20
 export const OUTBOX_DEFAULT_RETRY_BASE_MS = 1_000
@@ -224,8 +227,16 @@ function atomicWrite(filePath: string, document: OutboxDocument, fsyncImpl: (fd:
 
 function readDocument(filePath: string, now: number): OutboxDocument {
   if (!existsSync(filePath)) return { version: 1, entries: [] }
-  const raw = JSON.parse(readFileSync(filePath, "utf8")) as unknown
-  // 只接受本模块明确的文档形状；损坏文件不得被静默当空台账覆盖。
+  // 先读原始字节：readFileSync 的文件系统 I/O 错误（EPERM/EBUSY/EACCES/EISDIR 等）原样抛出，
+  // 只有 JSON 解析失败或结构非法才包装成 OutboxDocumentCorruptError 进入隔离通道。
+  const rawText = readFileSync(filePath, "utf8")
+  let raw: unknown
+  try {
+    raw = JSON.parse(rawText)
+  } catch (error) {
+    throw new OutboxDocumentCorruptError(`JSON 解析失败: ${errorText(error)}`)
+  }
+  // 只接受本模块明确的文档形状；内容损坏只隔离保留、不静默删除。
   if (Array.isArray(raw)) {
     return { version: 1, entries: pruneOutboxEntries(raw as OutboxEntry[], now) }
   }
@@ -234,7 +245,7 @@ function readDocument(filePath: string, now: number): OutboxDocument {
     (raw as { version?: unknown }).version !== 1 ||
     !Array.isArray((raw as { entries?: unknown }).entries)
   ) {
-    throw new Error(`Outbox 文件格式无效: ${filePath}`)
+    throw new OutboxDocumentCorruptError(`Outbox 文件格式无效: ${filePath}`)
   }
   const entries = (raw as { entries: OutboxEntry[] }).entries
   return { version: 1, entries: pruneOutboxEntries(entries, now) }
@@ -320,6 +331,9 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
     try {
       return readDocument(filePath, now)
     } catch (error) {
+      // ENOENT 读取竞态（文件在间隙被外部移走）按无文件处理；其余非内容损坏的 I/O 错误原样抛出，绝不搬动文件。
+      if ((error as { code?: string } | null)?.code === "ENOENT") return { version: 1, entries: [] }
+      if (!(error instanceof OutboxDocumentCorruptError)) throw error
       if (!existsSync(filePath)) return { version: 1, entries: [] }
       const reason = errorText(error)
       const quarantinePath = `${filePath}.corrupt-${now}-${randomUUID().slice(0, 8)}`
