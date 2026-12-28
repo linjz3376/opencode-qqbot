@@ -492,6 +492,11 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 
 **离线通知与工具侧通道**：`core/linkwatch.ts`（链接/文件监视）、`core/notify-sink.ts` 与 `core/outbox.ts` 提供离线通知出队与消费
 （TTL、日配额、幂等键，CLI 可离线入队，角色目录隔离：`roles/<appId>/outbox.json`，`--bot` 显式指定或按收件人唯一匹配角色）。
+- `outbox` 原子写耐久与自愈契约：临时文件必须先 `fsyncSync(fd)` 数据落盘再关闭并 `renameSync`（Windows 目标瞬时占用短退避，目录 fsync 尽力而为）；
+  读写与 mutation 统一在文件锁内读文档，仅对确证 JSON 解析/结构损坏执行原子改名隔离为 `outbox.json.corrupt-<时间戳>`（原字节 100% 保留，绝不删除或静默覆盖坏文件），
+  同时 fsync 落盘干净空台账并在锁释放后触发 `onQuarantine`；并发多实例经同一文件锁只隔离一次。
+- `start()` 用 `try/catch` 兜住启动 `recover` 异常后无条件建立轮询定时器（`pollIntervalMs=0` 除外），瞬时锁/IO 失败在后续轮询中重试自愈，不再一次失败终身停摆；
+  `notify-sink` 收到 `onQuarantine` 时经直连 `deliver`（不经 outbox 自身）向 `allowedUsers` 发送隔离与恢复告知。
 
 ### 3.9 运维监督
 

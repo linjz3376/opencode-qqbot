@@ -7,6 +7,7 @@
 //          设计文档：Desktop `opencode-qqbot-feature-request.md` Part 1（0.3.14 现存缺口：
 //          `opencode run` 新会话无 QQ 映射 → 镜像「无映射主人」跳过 → 结果推不到 QQ）。
 //          交付层不换实现：deliver 内含配额记账/被动→主动降级/分条/24h 同文去重。
+import { basename } from "node:path"
 import { storageFile } from "./storage.js"
 import type { Config } from "../config.js"
 import type { MessageContext } from "../qq/types.js"
@@ -52,7 +53,23 @@ export function createNotifySink(options: NotifySinkOptions): NotifySink {
     options.maxAttempts ?? process.env.QQ_NOTIFY_MAX_ATTEMPTS ?? DEFAULT_NOTIFY_MAX_ATTEMPTS,
   )
   const maxAttempts = Number.isFinite(maxRaw) && maxRaw > 0 ? Math.floor(maxRaw) : DEFAULT_NOTIFY_MAX_ATTEMPTS
-  const outbox = createOutbox({ ...(options.filePath ? { filePath: options.filePath } : {}) })
+  // 隔离告警绝不经过 outbox 自身（否则坏队列未恢复时告警也发不出）：直接走 delivery 的配额/降级链路到配置允许的用户。
+  const quarantineAlertUsers = Array.isArray(options.config.allowedUsers)
+    ? [...new Set(options.config.allowedUsers.filter((u): u is string => typeof u === "string" && !!u.trim()))]
+    : []
+  const outbox = createOutbox({
+    ...(options.filePath ? { filePath: options.filePath } : {}),
+    onQuarantine: (info) => {
+      if (quarantineAlertUsers.length === 0) return
+      const text =
+        `🛠️ 检测到通知队列 outbox 文件损坏，已自动隔离并自愈：原坏文件字节已完整保留为 ${basename(info.quarantinePath)}（未删除），` +
+        `干净队列已重建，通知通道已恢复可用。原因为：${info.reason.slice(0, 100)}`
+      for (const userId of quarantineAlertUsers) {
+        const ctx: MessageContext = { type: "c2c", userId, msgId: "", content: "(outbox quarantine)", timestamp: String(Date.now()) }
+        void options.deliver(ctx, text).catch(() => false)
+      }
+    },
+  })
   outbox.register("notify", (entry) => {
     if (Date.now() - entry.createdAt > ttlMs) {
       return { skipped: "ttl-expired" }

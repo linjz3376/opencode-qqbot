@@ -2,13 +2,15 @@
 // @output: createOutbox 及 Outbox 公共类型、保留/退避常量、pruneOutboxEntries
 // @pos:    core - 独立持久化出站 Outbox（先落账后发送，至少一次恢复）
 //
-// 文件格式：{ "version": 1, "entries": OutboxEntry[] }。所有 mutation 都在
-// <outbox>.lock 短文件锁内重新读盘，再经临时文件 + rename 原子替换。
+// 文件格式：{ "version": 1, "entries": OutboxEntry[] }。所有读写与 mutation 都在
+// <outbox>.lock 短文件锁内安全读盘，再经「临时文件 fsync 落盘 + rename」原子替换（先数据后元数据，防硬断电零填充）。
+// 确证损坏文件在锁内原子改名隔离为 <outbox>.corrupt-*（原字节完整保留）并重建干净空台账；start 的 recover 异常不阻断轮询定时器。
 // 网络 handler 不持文件锁；sending + leaseOwner/leaseUntil 防跨进程并发双发。
 import { storageFile } from "./storage.js"
 import {
   closeSync,
   existsSync,
+  fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -74,6 +76,16 @@ export interface OutboxOptions {
   /** 短文件锁参数；通常无需修改。 */
   lockWaitMs?: number
   lockStaleMs?: number
+  /** 损坏台账已被原子改名隔离并重建空队列后的通知（锁释放后 microtask 触发一次，绝不因隔离删除原始字节）。 */
+  onQuarantine?: (info: OutboxQuarantineInfo) => void
+  /** 测试注入：临时文件 fsync 实现（默认 node:fs fsyncSync）；正常部署勿传。 */
+  fsyncSync?: (fd: number) => void
+}
+
+export interface OutboxQuarantineInfo {
+  filePath: string
+  quarantinePath: string
+  reason: string
 }
 
 export interface OutboxRecoverResult {
@@ -158,14 +170,54 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function atomicWrite(filePath: string, document: OutboxDocument): void {
+/** Windows 上外部读取/杀软扫描偶发瞬时占用目标文件导致 rename EPERM/EEXIST/EBUSY：短退避后重试。 */
+function renameWithRetry(from: string, to: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      renameSync(from, to)
+      return
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code ?? ""
+      if (code !== "EPERM" && code !== "EEXIST" && code !== "EBUSY") throw error
+      if (attempt >= 5) throw error
+      Atomics.wait(sleepArray, 0, 0, 20)
+    }
+  }
+}
+
+/** 目录项 fsync 尽力而为（Windows 不支持目录句柄 fsync 时静默跳过）。 */
+function fsyncDirectoryBestEffort(dir: string): void {
+  let dfd: number | undefined
+  try {
+    dfd = openSync(dir, "r")
+    fsyncSync(dfd)
+  } catch {
+    /* 平台不支持目录 fsync */
+  } finally {
+    if (dfd !== undefined) {
+      try { closeSync(dfd) } catch { /* 已关闭 */ }
+    }
+  }
+}
+
+function atomicWrite(filePath: string, document: OutboxDocument, fsyncImpl: (fd: number) => void = fsyncSync): void {
   mkdirSync(dirname(filePath), { recursive: true })
   const temporary = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+  let fd: number | undefined
   try {
-    writeFileSync(temporary, JSON.stringify(document, null, 2), { mode: 0o600 })
-    renameSync(temporary, filePath)
+    fd = openSync(temporary, "w", 0o600)
+    writeFileSync(fd, JSON.stringify(document, null, 2), "utf8")
+    // 先 fsync 临时文件数据到磁盘再 rename：硬断电时 NTFS 才不会出现「长度已提交、数据簇全 0x00」
+    fsyncImpl(fd)
+    closeSync(fd)
+    fd = undefined
+    renameWithRetry(temporary, filePath)
+    fsyncDirectoryBestEffort(dirname(filePath))
   } catch (error) {
-    try { unlinkSync(temporary) } catch { /* 已 rename 或清理失败 */ }
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* 已关闭 */ }
+    }
+    try { unlinkSync(temporary) } catch { /* 已 rename 或不存在 */ }
     throw error
   }
 }
@@ -216,6 +268,7 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
   const lockWaitMs = positive(options.lockWaitMs, DEFAULT_LOCK_WAIT_MS, "lockWaitMs")
   const lockStaleMs = positive(options.lockStaleMs, DEFAULT_LOCK_STALE_MS, "lockStaleMs")
   const owner = `${process.pid}:${randomUUID()}`
+  const fsyncImpl = options.fsyncSync ?? fsyncSync
   const handlers = new Map<string, OutboxHandler>()
   const inFlight = new Map<string, Promise<OutboxEntry | null>>()
   const automatic = new Set<string>()
@@ -223,7 +276,7 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
   let stopped = false
   let flushing: Promise<OutboxEntry[]> | undefined
 
-  function withLock<T>(fn: () => T): T {
+  function withLock<T>(fn: (quarantines: OutboxQuarantineInfo[]) => T): T {
     mkdirSync(dirname(filePath), { recursive: true })
     const lockPath = `${filePath}.lock`
     const token = `${owner}:${Date.now()}:${randomUUID()}`
@@ -241,21 +294,54 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
         Atomics.wait(sleepArray, 0, 0, 10)
       }
     }
+    const quarantines: OutboxQuarantineInfo[] = []
     try {
-      return fn()
+      return fn(quarantines)
     } finally {
       try {
         if (readFileSync(lockPath, "utf8") === token) unlinkSync(lockPath)
       } catch { /* 锁已被 stale 清理 */ }
+      // 锁已释放后再回调，防回调里读写文件/投递与锁临界区交叉
+      for (const info of quarantines) {
+        queueMicrotask(() => {
+          console.error(`[outbox] 台账文件损坏已隔离保留并重建空队列 file=${info.filePath} quarantine=${info.quarantinePath} reason=${info.reason.slice(0, 120)}`)
+          try { options.onQuarantine?.(info) } catch { /* 回调异常不影响已完成的隔离与恢复 */ }
+        })
+      }
     }
   }
 
+  /**
+   * 锁内安全读：仅对确证损坏（JSON 解析失败 / 文档结构非 version:1 且非数组兼容形）执行隔离自愈——
+   * 原坏文件原子改名到 <outbox>.corrupt-*（原始字节 100% 保留，绝不删除），再 fsync 落盘一份干净空台账。
+   * 隔离 rename 本身失败时向上抛错，绝不覆盖原坏文件。调用方必须已持有本文件锁。
+   */
+  function readDocumentLocked(quarantines: OutboxQuarantineInfo[], now: number): OutboxDocument {
+    try {
+      return readDocument(filePath, now)
+    } catch (error) {
+      if (!existsSync(filePath)) return { version: 1, entries: [] }
+      const reason = errorText(error)
+      const quarantinePath = `${filePath}.corrupt-${now}-${randomUUID().slice(0, 8)}`
+      renameWithRetry(filePath, quarantinePath)
+      const fresh: OutboxDocument = { version: 1, entries: [] }
+      atomicWrite(filePath, fresh, fsyncImpl)
+      quarantines.push({ filePath, quarantinePath, reason })
+      return fresh
+    }
+  }
+
+  /** 非持锁调用方的读取包装：一律走文件锁内的安全读，损坏在锁内一次性隔离，防双实例重复隔离。 */
+  function readDocWithLock(now = Date.now()): OutboxDocument {
+    return withLock((q) => readDocumentLocked(q, now))
+  }
+
   function mutate<T>(fn: (entries: OutboxEntry[]) => T): T {
-    return withLock(() => {
-      const document = readDocument(filePath, Date.now())
+    return withLock((q) => {
+      const document = readDocumentLocked(q, Date.now())
       const result = fn(document.entries)
       document.entries = pruneOutboxEntries(document.entries)
-      atomicWrite(filePath, document)
+      atomicWrite(filePath, document, fsyncImpl)
       return result
     })
   }
@@ -303,15 +389,15 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
   }
 
   async function dispatchInternal(id: string, dispatchOptions: OutboxDispatchOptions): Promise<OutboxEntry | null> {
-    const handlerlessSnapshot = readDocument(filePath, Date.now()).entries.find((entry) => entry.id === id)
+    const handlerlessSnapshot = readDocWithLock().entries.find((entry) => entry.id === id)
     if (!handlerlessSnapshot) return null
     const handler = handlers.get(handlerlessSnapshot.kind)
     if (!handler) return clone(handlerlessSnapshot)
 
     const now = Date.now()
     const token = `${owner}:${randomUUID()}`
-    const claimed = withLock(() => {
-      const document = readDocument(filePath, now)
+    const claimed = withLock((q) => {
+      const document = readDocumentLocked(q, now)
       const entry = document.entries.find((candidate) => candidate.id === id)
       if (!entry) return { entry: null } as const
       if (entry.state === "sent") return { entry: clone(entry) } as const
@@ -330,7 +416,7 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
           entry.state = "failed"
           entry.updatedAt = now
           clearLease(entry)
-          atomicWrite(filePath, document)
+          atomicWrite(filePath, document, fsyncImpl)
         }
         return { entry: clone(entry) } as const
       }
@@ -341,7 +427,7 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
       entry.leaseUntil = now + leaseMs
       delete entry.lastError
       // 状态必须先原子落盘，函数返回后才允许调用 handler。
-      atomicWrite(filePath, document)
+      atomicWrite(filePath, document, fsyncImpl)
       return { entry: clone(entry), token } as const
     })
 
@@ -400,7 +486,7 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
       for (;;) {
         // 启动时未过期的崩溃 lease 之后也会在这里被接管；活跃 lease 仍由 recover 尊重。
         await recover({ maxAttempts: flushOptions.maxAttempts })
-        const entries = readDocument(filePath, Date.now()).entries
+        const entries = readDocWithLock().entries
         const candidates = entries.filter((entry) => {
           if (entry.state !== "pending" && entry.state !== "failed") return false
           if (!handlers.has(entry.kind)) return false
@@ -413,7 +499,7 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
           return result
         }))
         if (!flushOptions.wait) break
-        const after = readDocument(filePath, Date.now()).entries
+        const after = readDocWithLock().entries
         const active = after.filter((entry) =>
           (entry.state === "pending" || entry.state === "failed") && handlers.has(entry.kind) &&
           (flushOptions.maxAttempts === undefined || entry.attempts < flushOptions.maxAttempts)
@@ -497,7 +583,12 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
     flush,
     async start(startOptions: { recover?: boolean; maxAttempts?: number } = {}) {
       stopped = false
-      if (startOptions.recover !== false) await recover({ maxAttempts: startOptions.maxAttempts })
+      // recover 失败（瞬时 IO/锁超时或外部异常）绝不阻断定时轮询创建——失败在轮询中按轮重试自愈。
+      try {
+        if (startOptions.recover !== false) await recover({ maxAttempts: startOptions.maxAttempts })
+      } catch (error) {
+        console.error(`[outbox] 启动 recover 异常已容错，继续启动轮询 file=${filePath} err=${errorText(error).slice(0, 120)}`)
+      }
       if (pollIntervalMs === 0 || timer) return
       timer = setInterval(() => {
         if (stopped) return
@@ -513,10 +604,10 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
     },
     drain,
     async list() {
-      return readDocument(filePath, Date.now()).entries.map((entry) => clone(entry))
+      return readDocWithLock().entries.map((entry) => clone(entry))
     },
     async get(id) {
-      const entry = readDocument(filePath, Date.now()).entries.find((candidate) => candidate.id === id)
+      const entry = readDocWithLock().entries.find((candidate) => candidate.id === id)
       return entry ? clone(entry) : undefined
     },
   }
