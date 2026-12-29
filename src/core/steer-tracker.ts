@@ -45,10 +45,17 @@ export interface SteerCompletionInput {
   messages: readonly SteerHistoryMessage[]
   items: readonly SteerTrackItem[]
   now?: number
-  /** SSE 收到 session.idle / execution.succeeded 且已过宽限期（无 idle 行引擎的兜底信号） */
+  /** SSE 收到 session.idle / execution.succeeded 且已过宽限期（无 idle 行引擎的兜底信号；调用方须在每次判定后复位，禁止陈旧恒真） */
   signalIdle?: boolean
   /** SSE 报回合失败/被打断（消息列表无 idle 行时的结局兜底） */
   signalOutcome?: string
+  /**
+   * 引擎 session_inbox 当前未投递项 id 列表（调用方成功查询 GET /inbox 时传入）。
+   * 传入数组 = 调用方已核实 inbox：某 promptId 不在 messages 但仍在 inboxItemIds 中时说明还在引擎队列里、
+   * 下次唤醒仍会执行，绝不可按 expired 结清；只有「消息表与 inbox 双侧均无」才可在宽限后判未投递。
+   * 缺省（undefined）= inbox 状态未知：对未落库 promptId 保守不按未投递 expired。
+   */
+  inboxItemIds?: readonly string[]
 }
 
 export interface SteerCompletionResult {
@@ -127,24 +134,44 @@ export function steerCompletion(input: SteerCompletionInput): SteerCompletionRes
 
   const minBaseline = Math.min(...active.map((it) => it.baseline || it.at))
 
-  // 有明确 promptId 但消息列表里仍找不到 user 行（回合先结束、steer 未投递给 agent）：
-  // 不能在回合结束前用邻回合 idle 结清；仅当会话已报结束且过宽限期才判「未投递」结清。
+  // 有明确 promptId 但消息列表里仍找不到 user 行（尚未 promote 进消息表）：
+  // D3 防线：inbox 项持久存在（引擎 interrupt/回合结束均不清 inbox），只要仍在引擎 inbox 就迟早会执行，
+  // 因此「仍在 inbox」或「inbox 状态未知」都绝不按 expired 结清（否则用户被诱导重发造成双执行）。
+  // 仅当调用方成功查询 inbox 且确认「消息表与 inbox 双侧都无此 promptId」（如被外部 inbox.cancel 取消）并过宽限时才判未投递。
   if (missingPromptIds.length > 0) {
-    const maxAt = Math.max(...missingPromptIds.map((it) => it.at))
-    if (input.signalIdle && now - maxAt >= STEER_UNDELIVERED_GRACE_MS) {
-      return { expiredIds: [...expiredIds, ...missingPromptIds.map((it) => it.msgId)], done: false, answer: "" }
+    if (input.inboxItemIds !== undefined) {
+      const inboxSet = new Set(input.inboxItemIds)
+      const confirmedAbsent = missingPromptIds.filter((it) => typeof it.promptId === "string" && !inboxSet.has(it.promptId))
+      if (confirmedAbsent.length > 0) {
+        const maxBaseline = Math.max(...confirmedAbsent.map((it) => it.baseline || it.at))
+        if (now - maxBaseline >= STEER_UNDELIVERED_GRACE_MS) {
+          return { expiredIds: [...expiredIds, ...confirmedAbsent.map((it) => it.msgId)], done: false, answer: "" }
+        }
+      }
     }
     return { expiredIds, done: false, answer: "" }
   }
 
-  // 边界：全部已知 user 行之后，且无 promptId 项的基线时刻之后
+  // 边界（D7）：全部已知 user 行最大值之后、下一条 user 行之前封口（与 slicePromptWindow 同口径），
+  // 严禁越过下一条无关 user 回合把它的 assistant 正文或 idle 捞进本批 steer 的结果。
   const lastUserIdx = userIdxs.length > 0 ? Math.max(...userIdxs) : -1
-  const after = ordered.filter((m, i) => i > lastUserIdx && (m.time?.created ?? 0) >= minBaseline - 50)
-  const idleMsg = after.find((m) => m.type === "idle")
+  let nextUserIdx = ordered.length
+  for (let i = lastUserIdx + 1; i < ordered.length; i++) {
+    if (ordered[i].type === "user") {
+      nextUserIdx = i
+      break
+    }
+  }
+  const window = ordered
+    .slice(lastUserIdx + 1, nextUserIdx)
+    .filter((m) => (m.time?.created ?? 0) >= minBaseline - 50)
+  const idleMsg = window.find((m) => m.type === "idle")
 
   let answer = ""
-  for (const m of after) {
+  for (const m of window) {
     if (m.type !== "assistant" || hasToolPart(m)) continue
+    // 窗口已见 idle 时回合已终结（引擎在写 idle 前会完成当前 assistant）；无 idle 的 SSE 兜底只认 completed 正文
+    if (!m.time?.completed && !idleMsg) continue
     const t = textOf(m)
     if (t) answer = t
   }
@@ -152,10 +179,9 @@ export function steerCompletion(input: SteerCompletionInput): SteerCompletionRes
   if (idleMsg) {
     return { expiredIds, done: true, outcome: idleMsg.outcome ?? "succeeded", answer }
   }
-  if (input.signalIdle && !after.some((m) => m.type === "user")) {
-    const hasCompletedText = after.some((m) => m.type === "assistant" && m.time?.completed && textOf(m))
+  if (input.signalIdle) {
     // 无任何正文但收到非成功结局（如外部中止/失败）也按结局结清，不悬挂
-    if (hasCompletedText) return { expiredIds, done: true, outcome: input.signalOutcome ?? "succeeded", answer }
+    if (answer) return { expiredIds, done: true, outcome: input.signalOutcome ?? "succeeded", answer }
     if (input.signalOutcome && input.signalOutcome !== "succeeded") {
       return { expiredIds, done: true, outcome: input.signalOutcome, answer }
     }

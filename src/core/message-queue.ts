@@ -75,28 +75,30 @@ export function intentKeyOf(ctx: MessageContext): string {
 }
 
 /**
- * design §3.4 K2「稳定尾段随机段」：剥离文本尾部的随机段（nonce/时间戳/消息指纹类
- * 尾巴），使带随机尾巴的同内容消息仍归同一意图。口径保守，只剥两类尾 token——
- * ① 长度 ≥8 且字母数字混杂的连续 token（nonce/hex/base64 形态）；
- * ② 长度 ≥6 的纯数字 token（毫秒/微秒时间戳形态）。
- * 剥后留白即再剥（多层尾巴），剥到非随机 token 或空为止；不影响普通文本。
+ * design §3.4 K2「稳定尾段随机段」：剥离文本尾部确证为高熵随机段的尾巴（nonce/epoch 时间戳），
+ * 使带随机尾巴的同内容消息仍归同一意图。口径严格（防把正常版本号/型号/日期/订单号剥掉造成
+ * 不同指令撞 K2 指纹被拒发）：
+ * ① 长度 ≥10 位纯字母数字且字母与数字交替 ≥3 次的尾 token（真随机 nonce/base62 形态；
+ *    `nodejs22`/`python312` 只有 1 次交替且不足 10 位，`claude-sonnet-4` 含连字符，均不命中）；
+ * ② 长度 ≥13 位纯数字 token（毫秒 13 位 / 微秒 16 位时间戳；6 至 8 位日期与订单号不剥）。
+ * 剥后留白即再剥（多层尾巴）；剥离后前缀必须非空、token 不含汉字，永不清空整条输入。
  */
 export function stableIntentText(text: string): string {
   let out = text
-  const NOISE = /(?:^|\s)(\S{8,}|\d{6,})$/
-  const CJK = /[㐀-鿿]/
+  const NOISE = /(?:^|\s)(\S{8,})$/
   for (;;) {
     const m = NOISE.exec(out)
     if (!m || m[1] === undefined) break
-    // ① 混合形态：字母数字混杂（含大小写混合或数字插入）且不含汉字（无空格中文句含
-    // L3/B13 等编号时，整句会命中 ^ 起点匹配，不得把含 CJK 的句子当 nonce 尾段剥掉）；
-    // 纯字母词或纯数字走 ② 的长度门槛，避免误伤正常结尾词。
-    // ② 剥离后的剩余前缀必须非空：随机段剥离永不允许把整条非空输入清成空串（空串会导致
-    // K2 指纹归一，把同用户所有此类在途消息误判为同一意图）。
     const token = m[1]
-    const mixedAlnum = /[a-zA-Z]/.test(token) && /\d/.test(token) && !CJK.test(token)
-    const longDigit = /^\d{6,}$/.test(token)
-    if (!mixedAlnum && !longDigit) break
+    const transitions = (token.match(/[A-Za-z](?=\d)|\d(?=[A-Za-z])/g) ?? []).length
+    const highEntropyAlnum =
+      token.length >= 10 &&
+      /^[A-Za-z0-9]+$/.test(token) &&
+      /[a-zA-Z]/.test(token) &&
+      /\d/.test(token) &&
+      transitions >= 3
+    const epochDigits = /^\d{13,}$/.test(token)
+    if (!highEntropyAlnum && !epochDigits) break
     const prefix = out.slice(0, m.index).trimEnd()
     if (!prefix) break
     out = prefix

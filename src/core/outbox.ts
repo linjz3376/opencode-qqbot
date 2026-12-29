@@ -86,6 +86,8 @@ export interface OutboxQuarantineInfo {
   filePath: string
   quarantinePath: string
   reason: string
+  /** 本次隔离时从坏文件中捞出并保留进新干净台账的健康条目数（整份原坏字节仍完整保存在 quarantinePath）。 */
+  recoveredCount?: number
 }
 
 export interface OutboxRecoverResult {
@@ -133,8 +135,17 @@ interface OutboxDocument {
   entries: OutboxEntry[]
 }
 
-/** 确证的台账内容损坏（仅 JSON 解析失败或文档结构非 version:1 兼容形）。文件系统 I/O 错误绝不使用本类型。 */
-export class OutboxDocumentCorruptError extends Error {}
+/** 确证的台账内容损坏（JSON 解析失败、文档非 version:1 兼容形或 entries 内含畸形元素）。文件系统 I/O 错误绝不使用本类型。 */
+export class OutboxDocumentCorruptError extends Error {
+  constructor(
+    message: string,
+    /** 从含畸形元素的文档中筛出的结构合法条目（隔离原文件后可保留继续投递）；其余损坏类型无此字段。 */
+    readonly recoverableEntries?: OutboxEntry[],
+  ) {
+    super(message)
+    this.name = "OutboxDocumentCorruptError"
+  }
+}
 
 export const OUTBOX_SENT_RETENTION_MS = 24 * 60 * 60 * 1000
 export const OUTBOX_SENT_RETENTION_LIMIT = 20
@@ -225,6 +236,35 @@ function atomicWrite(filePath: string, document: OutboxDocument, fsyncImpl: (fd:
   }
 }
 
+const OUTBOX_STATES = new Set<OutboxState>(["pending", "sending", "sent", "failed"])
+
+/** 元素级结构守卫：合法 JSON 但数组里混入 null/残缺对象同样属于内容损坏，绝不能漏成 TypeError 卡死全队列。 */
+function isValidOutboxEntry(value: unknown): value is OutboxEntry {
+  if (!value || typeof value !== "object") return false
+  const e = value as Partial<OutboxEntry>
+  return (
+    typeof e.id === "string" && e.id.length > 0 &&
+    typeof e.kind === "string" && e.kind.length > 0 &&
+    typeof e.state === "string" && OUTBOX_STATES.has(e.state as OutboxState) &&
+    typeof e.attempts === "number" && Number.isFinite(e.attempts) &&
+    typeof e.createdAt === "number" && Number.isFinite(e.createdAt) &&
+    typeof e.updatedAt === "number" && Number.isFinite(e.updatedAt) &&
+    typeof e.nextAttemptAt === "number" && Number.isFinite(e.nextAttemptAt) &&
+    !!e.ctx && typeof e.ctx === "object" &&
+    e.payload !== undefined
+  )
+}
+
+function parseEntriesOrThrow(entries: unknown[], now: number, filePath: string): OutboxEntry[] {
+  if (entries.every((e) => isValidOutboxEntry(e))) return pruneOutboxEntries(entries as OutboxEntry[], now)
+  const valid = entries.filter(isValidOutboxEntry)
+  const invalidCount = entries.length - valid.length
+  throw new OutboxDocumentCorruptError(
+    `Outbox entries 含 ${invalidCount} 条畸形元素（文件=${filePath}，有效兄弟项=${valid.length} 条随隔离保留）`,
+    pruneOutboxEntries(valid, now),
+  )
+}
+
 function readDocument(filePath: string, now: number): OutboxDocument {
   if (!existsSync(filePath)) return { version: 1, entries: [] }
   // 先读原始字节：readFileSync 的文件系统 I/O 错误（EPERM/EBUSY/EACCES/EISDIR 等）原样抛出，
@@ -238,7 +278,7 @@ function readDocument(filePath: string, now: number): OutboxDocument {
   }
   // 只接受本模块明确的文档形状；内容损坏只隔离保留、不静默删除。
   if (Array.isArray(raw)) {
-    return { version: 1, entries: pruneOutboxEntries(raw as OutboxEntry[], now) }
+    return { version: 1, entries: parseEntriesOrThrow(raw, now, filePath) }
   }
   if (
     typeof raw !== "object" || raw === null ||
@@ -247,8 +287,8 @@ function readDocument(filePath: string, now: number): OutboxDocument {
   ) {
     throw new OutboxDocumentCorruptError(`Outbox 文件格式无效: ${filePath}`)
   }
-  const entries = (raw as { entries: OutboxEntry[] }).entries
-  return { version: 1, entries: pruneOutboxEntries(entries, now) }
+  const entries = (raw as { entries: unknown[] }).entries
+  return { version: 1, entries: parseEntriesOrThrow(entries, now, filePath) }
 }
 
 /**
@@ -256,7 +296,9 @@ function readDocument(filePath: string, now: number): OutboxDocument {
  * 输出按 createdAt 升序，createdAt 相同保持原相对顺序，避免活跃项被修剪或重排。
  */
 export function pruneOutboxEntries(entries: OutboxEntry[], now = Date.now()): OutboxEntry[] {
-  const indexed = entries.map((entry, index) => ({ entry, index }))
+  // 防御性过滤畸形元素：导出纯函数自身也不对 null/残缺项抛 TypeError
+  const safe = entries.filter(isValidOutboxEntry)
+  const indexed = safe.map((entry, index) => ({ entry, index }))
   const retainedSent = new Set(
     indexed
       .filter(({ entry }) => entry.state === "sent" && now - entry.updatedAt <= OUTBOX_SENT_RETENTION_MS)
@@ -338,16 +380,33 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
       const reason = errorText(error)
       const quarantinePath = `${filePath}.corrupt-${now}-${randomUUID().slice(0, 8)}`
       renameWithRetry(filePath, quarantinePath)
-      const fresh: OutboxDocument = { version: 1, entries: [] }
+      // 含畸形元素时保留筛出的健康兄弟项继续投递（原坏文件全字节已在 quarantinePath 留存，绝不丢失审计线索）；
+      // 其余整份损坏仍重建干净空台账。
+      const fresh: OutboxDocument = {
+        version: 1,
+        entries: error instanceof OutboxDocumentCorruptError && error.recoverableEntries ? error.recoverableEntries : [],
+      }
       atomicWrite(filePath, fresh, fsyncImpl)
-      quarantines.push({ filePath, quarantinePath, reason })
+      quarantines.push({ filePath, quarantinePath, reason, recoveredCount: fresh.entries.length })
       return fresh
     }
   }
 
-  /** 非持锁调用方的读取包装：一律走文件锁内的安全读，损坏在锁内一次性隔离，防双实例重复隔离。 */
+  /** 持锁读（用于隔离/写路径回退）：一律在文件锁内安全读，损坏在锁内一次性隔离，防双实例重复隔离。 */
   function readDocWithLock(now = Date.now()): OutboxDocument {
     return withLock((q) => readDocumentLocked(q, now))
+  }
+
+  /**
+   * 热路径非写读：文件写入均为「临时文件 fsync + 原子 rename」，直读必得完整 JSON，无需抢排他锁。
+   * 一旦读到内容损坏或异常，回落 readDocWithLock 在锁内执行隔离/报错，确保损坏仍被唯一隔离自愈。
+   */
+  function readDocumentFast(now = Date.now()): OutboxDocument {
+    try {
+      return readDocument(filePath, now)
+    } catch {
+      return readDocWithLock(now)
+    }
   }
 
   function mutate<T>(fn: (entries: OutboxEntry[]) => T): T {
@@ -384,15 +443,29 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
 
   async function recover(recoverOptions: { ignoreLeases?: boolean; maxAttempts?: number } = {}): Promise<OutboxRecoverResult> {
     const now = Date.now()
+    const isRecoverable = (entry: OutboxEntry): boolean => {
+      if (entry.state !== "sending") return false
+      // recover 用于进程重启；同进程调用时不得把仍在运行的 lease 抢走。
+      if (inFlight.has(entry.id) && entry.leaseOwner?.startsWith(`${owner}:`)) return false
+      const expired = entry.leaseUntil === undefined || entry.leaseUntil <= now
+      return recoverOptions.ignoreLeases ? true : expired
+    }
+    // P3-3 空变更不写盘：先直读预检，无可恢复 sending 项时不抢写锁、不写临时文件、不 fsync（消除每秒空写）。
+    // 预检读抛异常时回落 mutate 在锁内处理（含隔离/真实 I/O 报错）；锁内仍以最新文档再判一次 isRecoverable 兜底竞态。
+    let precheckEmpty = false
+    try {
+      const snapshot = readDocument(filePath, now)
+      precheckEmpty = !snapshot.entries.some(isRecoverable)
+    } catch {
+      precheckEmpty = false
+    }
+    if (precheckEmpty) return { recovered: [], exhausted: [] }
+
     return mutate((entries) => {
       const recovered: OutboxEntry[] = []
       const exhausted: OutboxEntry[] = []
       for (const entry of entries) {
-        if (entry.state !== "sending") continue
-        // recover 用于进程重启；同进程调用时不得把仍在运行的 lease 抢走。
-        if (inFlight.has(entry.id) && entry.leaseOwner?.startsWith(`${owner}:`)) continue
-        const expired = entry.leaseUntil === undefined || entry.leaseUntil <= now
-        if (!recoverOptions.ignoreLeases && !expired) continue
+        if (!isRecoverable(entry)) continue
         transitionRecovered(entry, now, recoverOptions.maxAttempts)
         const snapshot = clone(entry)
         if (snapshot.state === "failed") exhausted.push(snapshot)
@@ -403,7 +476,7 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
   }
 
   async function dispatchInternal(id: string, dispatchOptions: OutboxDispatchOptions): Promise<OutboxEntry | null> {
-    const handlerlessSnapshot = readDocWithLock().entries.find((entry) => entry.id === id)
+    const handlerlessSnapshot = readDocumentFast().entries.find((entry) => entry.id === id)
     if (!handlerlessSnapshot) return null
     const handler = handlers.get(handlerlessSnapshot.kind)
     if (!handler) return clone(handlerlessSnapshot)
@@ -500,7 +573,7 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
       for (;;) {
         // 启动时未过期的崩溃 lease 之后也会在这里被接管；活跃 lease 仍由 recover 尊重。
         await recover({ maxAttempts: flushOptions.maxAttempts })
-        const entries = readDocWithLock().entries
+        const entries = readDocumentFast().entries
         const candidates = entries.filter((entry) => {
           if (entry.state !== "pending" && entry.state !== "failed") return false
           if (!handlers.has(entry.kind)) return false
@@ -513,7 +586,7 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
           return result
         }))
         if (!flushOptions.wait) break
-        const after = readDocWithLock().entries
+        const after = readDocumentFast().entries
         const active = after.filter((entry) =>
           (entry.state === "pending" || entry.state === "failed") && handlers.has(entry.kind) &&
           (flushOptions.maxAttempts === undefined || entry.attempts < flushOptions.maxAttempts)
@@ -618,10 +691,10 @@ export function createOutbox(options: OutboxOptions = {}): Outbox {
     },
     drain,
     async list() {
-      return readDocWithLock().entries.map((entry) => clone(entry))
+      return readDocumentFast().entries.map((entry) => clone(entry))
     },
     async get(id) {
-      const entry = readDocWithLock().entries.find((candidate) => candidate.id === id)
+      const entry = readDocumentFast().entries.find((candidate) => candidate.id === id)
       return entry ? clone(entry) : undefined
     },
   }

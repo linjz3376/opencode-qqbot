@@ -61,8 +61,9 @@ export function createNotifySink(options: NotifySinkOptions): NotifySink {
     ...(options.filePath ? { filePath: options.filePath } : {}),
     onQuarantine: (info) => {
       if (quarantineAlertUsers.length === 0) return
+      const retainedNote = info.recoveredCount && info.recoveredCount > 0 ? `，其中 ${info.recoveredCount} 条结构健康的待发通知已保留继续投递` : ""
       const text =
-        `🛠️ 检测到通知队列 outbox 文件损坏，已自动隔离并自愈：原坏文件字节已完整保留为 ${basename(info.quarantinePath)}（未删除），` +
+        `🛠️ 检测到通知队列 outbox 文件损坏，已自动隔离并自愈：原坏文件字节已完整保留为 ${basename(info.quarantinePath)}（未删除）${retainedNote}，` +
         `干净队列已重建，通知通道已恢复可用。原因为：${info.reason.slice(0, 100)}`
       for (const userId of quarantineAlertUsers) {
         const ctx: MessageContext = { type: "c2c", userId, msgId: "", content: "(outbox quarantine)", timestamp: String(Date.now()) }

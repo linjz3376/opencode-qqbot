@@ -1,7 +1,7 @@
 // @input:  会话消息列表（结构最小约束 MessageLike；不依赖任何 opencode 类型，无反向跨层引用）
 // @output: 时序归一（chronologicalMessages / newestFirstMessages）、边界与锚点（locatePromptAnchorIndex /
 //          slicePromptWindow / lastTriggerBoundaryIndex）、回合状态与文本（TurnState / SupersededError / turnStateOf /
-//          collectReplyText / finalAnswerText / fallbackAnswerStolen）、锚点选择（lastUserMessageId）、
+//          collectReplyText / finalAnswerText / mergedTurnStateOf / MergedTurnState / fallbackAnswerStolen）、锚点选择（lastUserMessageId）、
 //          分页补抓判定纯函数（needOlderMessagesPage）
 // @pos:    core - 会话消息域纯函数唯一出口（零 IO、零网络）：时序、锚点、边界、回合状态/终稿全部单点定义
 //
@@ -20,6 +20,7 @@ export interface MessageLike {
   id?: string
   type?: string
   text?: string
+  outcome?: string
   time?: { created?: number; firstToken?: number; streamed?: number; completed?: number }
   content?: MessagePartLike[]
   parts?: Array<{ type?: string; tool?: string; state?: { status?: string } }>
@@ -233,20 +234,72 @@ export function turnStateOf(
   }
 }
 
-/** 终稿提取：只取锚点之后最后一条「纯文本（不含工具段）assistant 消息」，跳过工作稿；无则空串。 */
+/**
+ * 终稿提取：只取锚点回合窗口内最后一条「纯文本（不含工具段）assistant 消息」，跳过工作稿；无则空串。
+ * 锚定命中时严格按 slicePromptWindow 在下一 user 处封口，绝不越过边界把后续回合正文捞进本回合。
+ */
 export function finalAnswerText(msgs: readonly MessageLike[], promptId: string, baseline: number): string {
   const ordered = chronologicalMessages(msgs, { reverseWhenUntimed: false })
   const userIdx = locatePromptAnchorIndex(ordered, promptId, baseline)
+  const end = userIdx >= 0 ? slicePromptWindow(ordered, userIdx).end : ordered.length
   let text = ""
   for (let i = 0; i < ordered.length; i++) {
     const m = ordered[i]
     if (m.type !== "assistant") continue
-    const inScope = userIdx >= 0 ? i > userIdx : (m.time?.created ?? 0) >= baseline
+    const inScope = userIdx >= 0 ? i > userIdx && i < end : (m.time?.created ?? 0) >= baseline
     if (!inScope) continue
     const t = assistantTextOf(m)
     if (t && !hasToolPart(m)) text = t
   }
   return text
+}
+
+export interface MergedTurnState {
+  /** 是否按 promptId/baseline 精确定位到锚点 user 行 */
+  anchored: boolean
+  /** 锚点 user 之后（第一处 idle 之前）是否已出现 idle 终结标记 */
+  hasIdle: boolean
+  /** 该合并执行窗口内最后一条纯文本 assistant 正文（排除含 tool 段工作稿） */
+  text: string
+  /** 窗口内（含锚点自身）最后一个触发边界（user 或 synthetic）的 id，与镜像 digestAnchorUserId 同口径 */
+  anchorUserId?: string
+  /** idle 行的 outcome（无 idle 或引擎未标时为 undefined） */
+  outcome?: string
+}
+
+/**
+ * 合并执行窗口状态（D5 专用）：官方 steer / BetweenTurns 队列项并入时，runner 在同一执行内插入 user 行、
+ * 直到整段执行结束才落一个 idle。此函数以「锚点 user 之后第一处 idle」为执行终点（而非下一 user），
+ * 供确认「同一执行未被打断」的调用方等待合并终稿，不拿被切开的半路切片冒称或误报死亡。
+ */
+export function mergedTurnStateOf(
+  msgs: readonly MessageLike[],
+  promptId: string,
+  baseline: number,
+): MergedTurnState {
+  const ordered = chronologicalMessages(msgs, { reverseWhenUntimed: false })
+  const userIdx = locatePromptAnchorIndex(ordered, promptId, baseline)
+  if (userIdx < 0) return { anchored: false, hasIdle: false, text: "" }
+  let idleIdx = -1
+  for (let i = userIdx + 1; i < ordered.length; i++) {
+    if (ordered[i].type === "idle") {
+      idleIdx = i
+      break
+    }
+  }
+  const hasIdle = idleIdx >= 0
+  const end = hasIdle ? idleIdx : ordered.length
+  const window = ordered.slice(userIdx + 1, end)
+  let text = ""
+  for (const m of window) {
+    if (m.type !== "assistant" || hasToolPart(m)) continue
+    const t = assistantTextOf(m)
+    if (t && (m.time?.completed || hasIdle)) text = t
+  }
+  const triggerIdx = lastTriggerBoundaryIndex(ordered.slice(0, end))
+  const anchorUserId = triggerIdx >= 0 ? ordered[triggerIdx]?.id : undefined
+  const outcome = hasIdle ? ordered[idleIdx]?.outcome : undefined
+  return { anchored: true, hasIdle, text, anchorUserId, ...(outcome !== undefined ? { outcome } : {}) }
 }
 
 /** 回落答案归属守卫：命中正文位于「最新一条 user 行之前」= 属更早回合产物，判偷（与输入顺序无关）。 */

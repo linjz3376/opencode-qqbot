@@ -161,8 +161,8 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 | 功能域 | 机制 | 相关模块路径 |
 |---|---|---|
 | 调度与选择卡 | 每 lane 串行；`pendingSelections` 存 `/sessions`、`/models` 序号选择（60s TTL，新命令到达作废，选择模型列表时 `/models` 本身不清）；首条消息问候；队列完成回执开关制 | `core/message-queue.ts`、`core/busy-choice.ts` |
-| 回合边界 | prompt 受理返回 `promptId` 为主锚；`turnStateOf` 以锚点 user 行为起点、下一 user 行为终点（消息列表只追加，下一 user 出现后当前边界永久封闭，不会再有 idle 落入其中），判 `hasIdle`、`text`（排除含 tool 段工作稿）、`textCompleted` 与 `superseded`；无自身 idle 且未满足接替终稿（末条 `time.completed` 纯文本且 `allowNextTurnDone=true`）即判 `superseded` 退出等待，严禁死等超时 | `core/message-order.ts`、`opencode/client.ts` |
-| 后台等待 | 前台超时后转 `bgWait` 继续等结果：SSE `session.execution.succeeded` + 1min 轮询兜底，24h 上限；停滞提醒（30min 节奏，先取快照再重置时间）；15min 进度心跳；`missingIdleDone` 完成兜底；`finalAnswerText` 跳过含工具段的工作稿 | `core/notices.ts` |
+| 回合边界 | prompt 受理返回 `promptId` 为主锚；`turnStateOf` 以锚点 user 行为起点、下一 user 行为终点（消息列表只追加，下一 user 出现后当前边界永久封闭，不会再有 idle 落入其中），判 `hasIdle`、`text`（排除含 tool 段工作稿）、`textCompleted` 与 `superseded`；无自身 idle 且未满足接替终稿（末条 `time.completed` 纯文本且 `allowNextTurnDone=true`）即判 `superseded`；非 bot 自 steer 的封闭窗口由 bridge `isUnbrokenMergeContinuation`（本 prompt `inbox.enqueued` `durable.seq` 之后无第二次 `session.execution.started`、无 `shutdown` 中断且 `durable.seq` 无跳号 gap）核实「同一执行续跑」时，`promptAndWait` 与 `bgWait` 转 `mergedTurnStateOf` 跟随整段合并执行的首个 `idle` 直答合并终稿并登记 `mirror.markQqPrompt` 防摘要双发（证据不完整即回落原 `SupersededError`，不死等） | `core/message-order.ts`、`opencode/client.ts`、`bridge.ts` |
+| 后台等待 | 前台超时后转 `bgWait` 继续等结果：SSE `session.execution.succeeded` + 1min 轮询兜底，24h 上限；停滞提醒（30min 节奏，先取快照再重置时间）；15min 进度心跳；`missingIdleDone` 完成兜底；`finalAnswerText` 只取锚点窗口（下一 user 封口）内跳过工具段的纯文本终稿；`cancel()` 取消仅停监督清资源不碰账不补投，`cancel({ rescueCompleted: true })` 替换/重挂抢救要求窗口含自身 `idle` 且先 `inflight.settle("answered")` 原子成功才投递 | `core/notices.ts`、`bridge.ts` |
 | 流活性监督与续作 | 锚定 assistant 最后活动超过 `QQ_BG_STREAM_DEAD_MS`（默认 15min，running 工具在 `QQ_BG_TOOL_GRACE_MS` 默认 60min 豁免窗内保活）判死回合；判死先 abort（记录 `abortConfirmed`）再自动续作（上限 `QQ_BG_RESUME_MAX` 默认 3，落盘 `resumeCount` 重启不洗白），超限 `expired` 结清并放行队列；死在工具内续作附只读核查提示 | `core/error-rescue.ts` |
 | 引用上下文 | 引用解析 LRU 缓存（QQ 103 内嵌被引正文优先，本地缓存兜底）+ 出站回复登记；用户引用机器人自己消息时附 `[message_id: …]` 供撤回工具用 | `core/context-buffer.ts`、`core/quote-context.ts` |
 | 错误救援 | provider 错误分类（402 余额、401 鉴权、429 限额等）+ 恢复路径话术（`/models` 切换、桌面更新 key） | `core/error-rescue.ts` |
@@ -240,7 +240,7 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 |---|---|---|---|
 | 入站重放闸（`createReplayGuard`） | msgId | 防「已处理完毕后」的同 msgId 平台重放（RESUME 回补/重试）落在在途账空档：认领 → 处理 → 提交；处理失败释放认领允许再来；已提交默认保留 24h（`QQ_INBOUND_DEDUPE_HOURS` 可调，≤0 关闭）；未提交认领 10min 后视为认领方已死可重认 | `core/replay-guard.ts`、`core/throttled-store.ts` |
 | K1 msgId 原子认领 | msgId | 在途台账 `claimDetailed` 跨进程文件锁临界区内认领；同 msgId 仍 `inflight` → `duplicate-msgid` 静默跳过 | `core/inbound-dedupe.ts`、`core/inflight-journal.ts` |
-| K2 内容指纹 | 用户 + 归一化意图键的哈希（`stableIntentText` 去尾段随机后缀：只剥剥离后前缀非空且不含汉字的尾 token，整条无空格中文含 `L3` 等编号不被清空） | 同指纹仍有 `inflight` 记录（含排队、待选择、steered 未结清）→ `duplicate-intent`，回一句「正在处理中」并忽略；结清即释放指纹，重发按新消息放行（不加结清后冷却窗） | `core/inbound-dedupe.ts`、`core/message-queue.ts` |
+| K2 内容指纹 | 用户 + 归一化意图键的哈希（`stableIntentText` 仅剥高熵尾段：≥10 位纯字母数字且字母数字交替 ≥3 次的随机 nonce 尾，或 ≥13 位纯数字 epoch 时间戳，且剥离后前缀非空、token 不含汉字；普通型号 `nodejs22`、含连字符型号、6 至 8 位日期/订单号不剥，整条无空格中文含 `L3` 等编号不被清空） | 同指纹仍有 `inflight` 记录（含排队、待选择、steered 未结清）→ `duplicate-intent`，回一句「正在处理中」并忽略；结清即释放指纹，重发按新消息放行（不加结清后冷却窗） | `core/inbound-dedupe.ts`、`core/message-queue.ts` |
 
 **忙时语义（缺省 `ask`）**：
 
@@ -261,23 +261,28 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 - 官方 `delivery:"steer"` 的语义是「在下一次模型调用前投递进正在跑的回合」，HTTP 返回只表示消息已排队入 inbox，
   投递给 agent 后才移入 `message.list`。**因此 steer 成功不等于回合结束**。
 - `steerIntoSession` 受理成功后不 `settle`：调用 `markSteered` 原地保持 `state=inflight`，记 `steeredAt`、`stage=running`，
-  回填 `sessionId` 与 steer 自身 `promptId`；指纹保持 K2 在途覆盖；lane 由 `steeredLanes`（派生自台账未结 `steeredAt` 条目）保持算忙。
+  回填 `sessionId` 并以本次 steer 自身 `promptId` 覆盖锚点；指纹保持 K2 在途覆盖；lane 由 `steeredLanes`（派生自台账未结 `steeredAt` 条目）保持算忙。
+  凡引擎已受理的 steer 必有跟踪：若 `markSteered` 因并发 `/stop` 等已把原账结清而返回 false，立即补建以 `promptId` 为键的跟踪账并挂跟踪器，不制造无人回传的孤儿 steer。
 - 会话级 steer 跟踪器由 SSE（`session.idle` / `session.execution.succeeded|failed|interrupted`）触发并叠加周期轮询
-  （`QQ_STEER_POLL_MS` 默认 3s）：只有本批全部 steer 的 user 行都出现在消息列表、且最后一条并入 user 行之后出现 `idle` 标记
-  才算完成（无 `idle` 行引擎由 SSE 结束信号加宽限期兜底）。完成后按 `outcome` 结清（`succeeded` → `answered`；`interrupted` → `cancelled`；
-  `failed` → 有正文答 `answered`、无正文 `error`），按用户合并回传最终正文（跳过工具工作稿），并通知镜像按 QQ 回合同口径去重摘要、放行队列。
+  （`QQ_STEER_POLL_MS` 默认 3s）：只有本批全部 steer 的 user 行都出现在消息列表、且最后一条并入 user 行之后、下一条 user 行之前的封口窗口内出现 `idle` 标记
+  才算完成（无 `idle` 行引擎由消费后即复位的 SSE 结束信号兜底，且答案只取 completed 纯文本，绝不跨下一 user 偷后续回合正文）。完成后按 `outcome` 结清（`succeeded` → `answered`；`interrupted` → `cancelled`；
+  `failed` → 有正文答 `answered`、无正文 `error`），只对 `inflight.settle` 返回 true 的条目按用户合并回传一次正文（跳过工具工作稿），并通知镜像按 QQ 回合同口径去重摘要、放行队列。
 - steer 并入在途（`steerSessionActive`：`steerWatches` 未结或台账有未销 `steeredAt`）时，前台 `promptAndWait` 与后台 `bgWait` 传
   `allowNextTurnDone=false` 禁用 `nextTurnStarted`：被并入 user 行切开但未产生自身 `idle` 的前台回合按 `superseded` 退出，
   静默结清旧账（不补投旧窗口切片文本、不发外部接管提示），合并终稿由 `steerCompletion` 唯一回传；lane 忙仍由 `steeredAt` 保持至真完成。
-  若 steer 在轮询间隙已完成（`steerSessionActive` 回 false）或仍在 TTL 自 steer 标记内，`SupersededError` 分支凭 `steerMarks` 仍按自 steer 静默结清；
+  `SupersededError` 分支的自 steer 归属判据为「`steerSessionActive` 在途或切开本窗口的下一 user id 命中 `SteerMarks` 的 steer promptId 身份册」（替代 10min TTL 粗标记猜测，残留 TTL 标记不吞后续真外部接管）；
+  自 steer 早退且 `steerSessionActive` 仍在途时 `finally` 跳过 `releaseHeldAsQueued`，其他未点按钮的待选留给 steer 跟踪完成时统一放行；
   非自 steer 的外部接管抢救补投只认边界内确有自身 `idle` 的完成回合，不冒称半路纯文本进展为已完成。
 - **steer 单一回传与镜像互斥**：所有 steer 入口（忙时选择卡并入、`QQ_BUSY_DEFAULT=steer` 自动并入、`/amend`）统一经 `steerIntoSession` 挂跟踪器与 `steeredAt` 账
   （`/amend` 以 steer 自身 `promptId` 建跟踪账；steer 被拒时仍回落原 abort+revert 链）；受理成功即刻调用 `mirror.markQqPrompt` + `mirror.beginTurn`。
   镜像持有 `steerActiveOf`（= `steerSessionActive`）：steer 在途时镜像不解锁 `qqTurnActive`、不登记外部回合、不投摘要；`steerCompletion` 完成时给本批全部 steered `promptId` 补身份标记——
   合并回合对用户只由 steer 跟踪回传一次终稿，不再出现「一条桌面问答摘要 + 一条合并回复」双发。
-- 已被外部结清的 steered 条目（`/stop`、`/undo`、`/ledger settle`）跟踪器只摘跟踪不再投递。跟踪上限 24h；
-  steer 发出前已被并发 `/stop` 结清的不挂跟踪；明确 `promptId` 在回合结束后宽限内仍未落消息列表判「未投递」按 `expired` 结清并提示。
-- bot 重启后内存跟踪器不存在，落盘的 `steeredAt` 条目由启动对账 `recoverInflightRounds` 统一接管（含指纹恢复与忙 lane 判据）。
+- 跟踪器生命周期与引擎 inbox 一致性：每次 `checkSteerWatch` 拉取后重验 `steerWatches.get(sid)` 实例未变并按活账过滤（`/stop` 同步 `teardownSteerWatch`，在飞旧轮询不补投）；
+  引擎 `interrupt` 不清 `session_inbox`，故 `/stop`、`/undo` 与 `/amend` 回落链在 `abort` 前先经 `inboxList` 核对并用 `inboxCancel`（`DELETE /session/{id}/inbox/{inboxID}`）取消本 bot 仍滞留的未投递 steer；
+  明确 `promptId` 未落消息列表时，**仍在 inbox 或 inbox 查询未知均不按未投递 `expired`**（inbox 项后续还会执行，重发即双执行）；仅当消息表与 `inboxItemIds` 双侧确认均无且过 10s 宽限才判 `expired` 并提示。跟踪上限 24h。
+- bot 重启后内存跟踪器不存在，落盘的 `steeredAt` 条目由启动对账 `recoverInflightRounds` 的 **steer 专管分支**接管（不走普通 `classifyInflight`/`bgWait`）：
+  仍在引擎 inbox / 已在消息表 / inbox 状态未知的一律重挂 `trackSteeredEntry` 并登记镜像 QQ 身份（由跟踪器到真完成统一回传一次）；
+  消息表与 inbox 双侧确认均无（引擎 inbox 删除仅 deliver 同事务或显式 cancel 两途，故双侧无 = 被取消/撤销而非链路丢失）按 `cancelled` 结清并告知「未自动重发，需要请重发」，绝不自动重派造成双执行。
 
 **显式入队与 `/amend`**：
 
@@ -499,9 +504,10 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 **离线通知与工具侧通道**：`core/linkwatch.ts`（链接/文件监视）、`core/notify-sink.ts` 与 `core/outbox.ts` 提供离线通知出队与消费
 （TTL、日配额、幂等键，CLI 可离线入队，角色目录隔离：`roles/<appId>/outbox.json`，`--bot` 显式指定或按收件人唯一匹配角色）。
 - `outbox` 原子写耐久与自愈契约：临时文件必须先 `fsyncSync(fd)` 数据落盘再关闭并 `renameSync`（Windows 目标瞬时占用短退避，目录 fsync 尽力而为）；
-  读写与 mutation 统一在文件锁内读文档，仅对 `OutboxDocumentCorruptError`（JSON 解析失败/结构损坏）执行原子改名隔离为 `outbox.json.corrupt-<时间戳>`（`ENOENT` 读取竞态按无文件处理；
-  `EPERM`/`EBUSY`/`EISDIR` 等文件系统 I/O 错误原样抛出绝不搬动或清空文件），原字节 100% 保留，
-  同时 fsync 落盘干净空台账并在锁释放后触发 `onQuarantine`；并发多实例经同一文件锁只隔离一次。
+  写 mutation 在文件锁内读改，非写热读利用原子 rename 直读完整 JSON、异常时回落锁内安全读；仅对 `OutboxDocumentCorruptError`（JSON 解析失败、`version:1` 结构损坏或 `entries` 含 `null`/残缺畸形元素）执行原子改名隔离为 `outbox.json.corrupt-<时间戳>`（`ENOENT` 读取竞态按无文件处理；
+  `EPERM`/`EBUSY`/`EISDIR` 等文件系统 I/O 错误原样抛出绝不搬动或清空文件），原字节 100% 保留；
+  整份结构损坏时重建干净空台账，含畸形元素时把筛出的结构健康兄弟条目一并保留进新干净台账继续投递，并在锁释放后触发 `onQuarantine`（附 `recoveredCount`）；并发多实例经同一文件锁只隔离一次。
+  `recover()` 先直读预检，无可恢复 `sending` 项时不抢写锁也不重写落盘（消除空轮询每秒空写 fsync）。
 - `start()` 用 `try/catch` 兜住启动 `recover` 异常后无条件建立轮询定时器（`pollIntervalMs=0` 除外），瞬时锁/IO 失败在后续轮询中重试自愈，不再一次失败终身停摆；
   `notify-sink` 收到 `onQuarantine` 时经直连 `deliver`（不经 outbox 自身）向 `allowedUsers` 发送隔离与恢复告知。
 

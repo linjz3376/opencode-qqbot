@@ -2,8 +2,11 @@
 // @output: createMirrorAnchorStore、pruneMirrorAnchorEntries、MirrorAnchorEntry
 // @pos:    core - QQ 发送回执 ref_idx / 消息 id → (用户,会话) 的有界持久化索引（严格 userId + TTL）
 import {
+  closeSync,
   existsSync,
+  fsyncSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   unlinkSync,
@@ -80,10 +83,19 @@ export function createMirrorAnchorStore(filePath: string): MirrorAnchorStore {
     const document: AnchorDocument = { version: 1, entries: nextEntries }
     mkdirSync(dirname(filePath), { recursive: true })
     const temporary = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+    let fd: number | undefined
     try {
-      writeFileSync(temporary, JSON.stringify(document, null, 2), { mode: 0o600 })
+      // P3-2：先 fsync 临时文件数据再 rename，防硬断电「长度已提交、内容全零」后整册锚点清空
+      fd = openSync(temporary, "w", 0o600)
+      writeFileSync(fd, JSON.stringify(document, null, 2), "utf8")
+      fsyncSync(fd)
+      closeSync(fd)
+      fd = undefined
       renameSync(temporary, filePath)
     } catch (error) {
+      if (fd !== undefined) {
+        try { closeSync(fd) } catch { /* 已关闭 */ }
+      }
       try { unlinkSync(temporary) } catch { /* 已 rename 或清理失败 */ }
       throw error
     }
@@ -126,17 +138,19 @@ export function createMirrorAnchorStore(filePath: string): MirrorAnchorStore {
     },
     resolve(userId, refKey, now = Date.now()): MirrorAnchorEntry | undefined {
       if (!refKey) return undefined
-      const entry = entries.find((item) => item.userId === userId && (item.refIdx === refKey || item.messageId === refKey))
-      if (!entry) return undefined
-      if (entry.sentAt > now || now - entry.sentAt >= MIRROR_ANCHOR_TTL_MS) {
+      // 同一 refKey 可能同时命中多条（不同 refIdx 但同 messageId）：优先找未过期的，不因首条过期漏掉有效副本
+      const isFresh = (item: MirrorAnchorEntry) => item.sentAt <= now && now - item.sentAt < MIRROR_ANCHOR_TTL_MS
+      const matches = entries.filter((item) => item.userId === userId && (item.refIdx === refKey || item.messageId === refKey))
+      const fresh = matches.find(isFresh)
+      if (fresh) return { ...fresh }
+      if (matches.length > 0) {
         const before = entries.length
         entries = pruneMirrorAnchorEntries(entries, now)
         if (entries.length !== before) {
           try { save() } catch (error) { console.error("[mirror-anchor] 过期锚点清理失败:", error) }
         }
-        return undefined
       }
-      return { ...entry }
+      return undefined
     },
     list(): MirrorAnchorEntry[] {
       return entries.map((entry) => ({ ...entry }))

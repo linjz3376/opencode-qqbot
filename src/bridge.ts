@@ -113,7 +113,7 @@ import { startRecallRequestConsumer, tryRecallSentMessage } from "./core/recall-
 import { getSentIndex, recordSentReceipt, sentTargetOf } from "./core/sent-index.js"
 import { createExternalTurnLog, externalTurnLogFile } from "./core/external-turns.js"
 import { steerCompletion, resolveSteerPollMs } from "./core/steer-tracker.js"
-import { chronologicalMessages, locatePromptAnchorIndex } from "./core/message-order.js"
+import { chronologicalMessages, locatePromptAnchorIndex, slicePromptWindow, mergedTurnStateOf } from "./core/message-order.js"
 import { finalAnswerText } from "./core/message-order.js"
 import { fetchSessionWindow, fetchSessionHistory } from "./opencode/message-fetch.js"
 
@@ -532,6 +532,70 @@ export function createBridge(
   // 单条 SSE 连接按 sessionID 分流，多订阅者共享（同会话同 userId Set 去重不双发）。
   // 里程碑投递 = /watch 专属（2026-10-14 拍板）；sessionSubs 只管 SSE 活性与去重。
   const eventStream = createEventStream(client.baseUrl)
+
+  // D5：durable 事件序号追踪——区分「同一 runner 执行被外部 steer/队列并入续跑」（不发新 execution.started、
+  // 中途不落 idle）与「旧执行死亡/重启后另起新执行」（发新 execution.started，或 shutdown 中断不落 idle）。
+  // 安全不变量：凡 SSE durable.seq 跳号（丢帧/重连缺口）一律标 gap=true，followMergedBoundary 即保守拒绝跟随，
+  // 回落既有 SupersededError 路径，绝不因 SSE 不可信而悬挂或错拿新回合答案。
+  interface SessionExecTrack {
+    startedSeqs: number[]
+    shutdownSeqs: number[]
+    lastSeq?: number
+    gap: boolean
+  }
+  const execTracks = new Map<string, SessionExecTrack>()
+  const inboxEnqueuedSeq = new Map<string, number>() // inboxID（=promptId）→ inbox.enqueued 的 durable.seq（有界 2000）
+  eventStream.subscribeAll((rawEv) => {
+    const ev = rawEv as V2Event & { durable?: { seq?: number } }
+    const seq = ev.durable?.seq
+    const extraData = ev.data as ({ inboxID?: unknown; reason?: unknown } & Record<string, unknown>) | undefined
+    if (ev.type === "session.inbox.enqueued" && typeof seq === "number" && typeof extraData?.inboxID === "string" && extraData.inboxID) {
+      inboxEnqueuedSeq.delete(extraData.inboxID)
+      inboxEnqueuedSeq.set(extraData.inboxID, seq)
+      while (inboxEnqueuedSeq.size > 2000) {
+        const oldest = inboxEnqueuedSeq.keys().next().value
+        if (oldest === undefined) break
+        inboxEnqueuedSeq.delete(oldest)
+      }
+    }
+    const sid = ev.data?.sessionID
+    if (!sid) return
+    let st = execTracks.get(sid)
+    if (!st) st = { startedSeqs: [], shutdownSeqs: [], gap: false }
+    if (typeof seq === "number" && Number.isFinite(seq)) {
+      if (st.lastSeq !== undefined && seq > st.lastSeq + 1) st.gap = true
+      if (st.lastSeq === undefined || seq > st.lastSeq) st.lastSeq = seq
+    }
+    if (ev.type === "session.execution.started" && typeof seq === "number") {
+      st.startedSeqs.push(seq)
+      if (st.startedSeqs.length > 32) st.startedSeqs.shift()
+    }
+    if (ev.type === "session.execution.interrupted" && extraData?.reason === "shutdown" && typeof seq === "number") {
+      st.shutdownSeqs.push(seq)
+      if (st.shutdownSeqs.length > 8) st.shutdownSeqs.shift()
+    }
+    execTracks.delete(sid)
+    execTracks.set(sid, st)
+    while (execTracks.size > 500) {
+      const oldest = execTracks.keys().next().value
+      if (oldest === undefined) break
+      execTracks.delete(oldest)
+    }
+  })
+
+  /** 本 prompt 受理入队后，其所属 run 是否为当前仍在跑的同一执行（无第二次 execution.started、无 shutdown 中断、seq 无缺口）。 */
+  function isUnbrokenMergeContinuation(sessionId: string, promptId: string): boolean {
+    if (!sessionId || !promptId) return false
+    const st = execTracks.get(sessionId)
+    const baseSeq = inboxEnqueuedSeq.get(promptId)
+    if (!st || st.gap || baseSeq === undefined) return false
+    const laterStarts = st.startedSeqs.filter((s) => s > baseSeq).sort((a, b) => a - b)
+    const ownStartSeq = laterStarts[0]
+    if (ownStartSeq === undefined) return false // 本 prompt 的 run 尚未 started
+    if (laterStarts.length > 1) return false // 其后又起了新 run = 旧执行已终结，不是合并续跑
+    return !st.shutdownSeqs.some((s) => s > baseSeq)
+  }
+
 // 弹卡延迟窗（owner 2026-11-10 拍板，QQ_PERM_DEFER_MS 可调）：桌面端 autoApprove 实测
 // 20~500ms 内秒回 once——asked 后延迟判定，窗口内被处置的 ask 不推 QQ 卡（与桌面静默放行一致）。
 const PERM_DEFER_MS = resolvePermDeferMs(process.env.QQ_PERM_DEFER_MS)
@@ -540,7 +604,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   const sessionUnsubs = new Map<string, () => void>()  // sessionID -> SSE 退订
   const activeWatches = new Map<string, string>()      // userId -> sessionID（/watch 显式订阅）
   const lastCtx = new Map<string, MessageContext>()    // userId -> 最近消息 ctx（推送通道选择依据）
-  const bgWaits = new Map<string, { cancel: () => void }>() // 会话 -> 后台等待
+  const bgWaits = new Map<string, { cancel: (opts?: { rescueCompleted?: boolean }) => void }>() // 会话 -> 后台等待
   const callCache = new Map<string, string>()              // callID -> 命令摘要（⚠️ 上下文用）
   // Q2：会话工具统计（/progress 手动查询用，本地事件源，零模型成本）
   const turnStats = new Map<string, { tools: number; failed: number; lastTool: string; lastAt: number }>()
@@ -644,8 +708,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     /** 续作次数初值：启动对账重挂时从台账 resumeCount 续算（重启不洗白 owner 上限裁定） */
     resumeCountInitial = 0,
   ): void {
-    // 同会话只允许一个后台等待：恢复多条在途账/超时重挂不得留下多个完成回调重复投递。
-    bgWaits.get(sessionId)?.cancel()
+    // 同会话只允许一个后台等待：恢复多条在途账/超时重挂不得留下多个完成回调重复投递（替换前仅对窗口含自身 idle 真完成做抢救）。
+    bgWaits.get(sessionId)?.cancel({ rescueCompleted: true })
     // 流活性监督阈值（env 惰性读取：.env 运行时才注入；owner 2026-11-19 裁定层）
     const STREAM_DEAD_MS = resolveStreamDeadMs(process.env.QQ_BG_STREAM_DEAD_MS)
     const TOOL_GRACE_MS = resolveToolGraceMs(process.env.QQ_BG_TOOL_GRACE_MS)
@@ -654,6 +718,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     let resumeCount = resumeCountInitial
     let cancelled = false
     let finished = false
+    let mergedFollow = false // D5：外部 steer 并入属同一执行续跑时，bgWait 跟随整段合并执行的首个 idle 而非误判接管
     const startedAt = Date.now()
     // 2026-11-09 修正：执行时长按「回合真实起点」展示（跨重启用台账 at），
     // 重启不再把 69 分钟的任务显示成 30 分钟；停滞提醒的调度仍从本次挂起算起，
@@ -672,41 +737,47 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       clearInterval(pollTimer)
       clearTimeout(giveupTimer)
       bgWaits.delete(sessionId)
-      // 被新回合取代（cancel 路径）时结清旧账——否则后台空账永久残留：安全重启
-      // 永远等不到空闲、重启恢复会误重挂/补投旧答案（2026-11-05 实证两条僵尸账）。
-      // finish 路径会先置 finished=true 并按 answered/expired 结清，此处不再覆盖。
-      if (!finished && trackId) {
-        // P0-1（2026-11-09 69 分钟答案丢失事故根修）：接管前必须先核实旧回合是否
-        // 「已完成未投递」——旧实现直接 superseded 销账，完成于竞态窗口内的答案
-        //（如长报告）会被无声丢弃（用户侧=卡在在途后永远无回复）。
-        void rescueThenSettle(trackId)
-      } else {
-        mirror.scheduleUnlock(sessionId)
-      }
+      mirror.scheduleUnlock(sessionId)
     }
 
-    /** 接管前抢救：旧回合已有产出 → 先投递结果再按 answered 销账；否则 superseded。 */
-    async function rescueThenSettle(tid: string): Promise<void> {
+    /**
+     * 仅在「重挂/新回合替换」且旧窗口内确有自身 idle 终稿时做有归属抢救补投：
+     * - 必须 turn.hasIdle && turn.text（finalAnswerText 已封口在本 user 窗口内），严禁半路纯文本或跨回合文本冒名完成；
+     * - 先条件式 inflight.settle("answered") 且返回 true（原子赢得投递权）才发 QQ；若已被 /stop 等结清则 settle 返回 false 静默退出；
+     * - 未达到真完结则条件式 settle("superseded")（幂等，绝不覆盖已写入的 cancelled），只清账不发误导文案。
+     */
+    async function rescueCompletedOnReplace(tid: string): Promise<void> {
+      let rescuedText = ""
       try {
         const probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
-        if (finished) return // 探测期间 finish 已赢 race（已结算/已投递），不得双投
-        // 终稿提取（统一 message-order 纯函数）：只取纯文本终稿；工作稿不算结果
-        const rescuedText = finalAnswerText(probeMsgs, promptId, baseline)
-        if (rescuedText) {
-          finished = true
-          inflight.settle(tid, undefined, "answered")
-          mirror.scheduleUnlock(sessionId)
-          void drainQueue(ctx.userId, sessionId)
-          // 投递失败不得上抛：账已结清，补投失败由 deliver 层自己的重试/降级负责
-          await safeDeliver(ctx, `📤 你发来新消息前，上一回合已完成，结果如下：\n\n${rescuedText}`).catch(() => {})
-          console.log(`[bridge] 接管前抢救：后台回合已完成且未投递，结果已补投 session=${sessionId}`)
-          return
-        }
+        if (finished) return
+        const turn = turnStateOf(probeMsgs, promptId, baseline, { allowNextTurnDone: false })
+        if (turn.hasIdle && turn.text) rescuedText = turn.text
       } catch {
-        /* 探测失败落到 superseded 结算（原语义） */
+        rescuedText = ""
       }
-      inflight.settle(tid, undefined, "superseded")
-      mirror.scheduleUnlock(sessionId)
+      if (rescuedText) {
+        if (!inflight.settle(tid, undefined, "answered")) return // 账已被其他方结清（如 /stop）：不投递，防双发/后停误报
+        finished = true
+        mirror.scheduleUnlock(sessionId)
+        await safeDeliver(ctx, `📤 你发来新消息前，上一回合已完成，结果如下：\n\n${rescuedText}`).catch(() => {})
+        console.log(`[bridge] 替换前抢救：后台回合窗口含自身 idle 且已答，结果已补投 session=${sessionId}`)
+        return
+      }
+      if (inflight.settle(tid, undefined, "superseded")) finished = true
+    }
+
+    /**
+     * bgWait 取消入口：
+     * - 用户主动终止路径（/stop、/undo 经 abortOwnedTurns、/amend 回落）调无参 cancel()：只停监督/清定时器/放镜像锁，
+     *   绝不抢救补投也不碰台账（台账由调用方按 cancelled 结清）——根治 D1「/stop 后仍发已完成」。
+     * - 替换/重挂路径传 { rescueCompleted: true }：走 rescueCompletedOnReplace 的 hasIdle + settle 原子守卫抢救。
+     */
+    const cancelBgWait = (opts?: { rescueCompleted?: boolean }): void => {
+      cleanup()
+      if (opts?.rescueCompleted && trackId && !finished) {
+        void rescueCompletedOnReplace(trackId)
+      }
     }
 
     async function finish(kind: "done" | "giveup" | "superseded"): Promise<void> {
@@ -718,25 +789,36 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       if (kind === "done" && promptId) {
         try {
           const probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
-          const turn = turnStateOf(probeMsgs, promptId, baseline, { allowNextTurnDone: !steerSessionActive(sessionId) })
-          if (turn.anchored && turn.superseded) return finish("superseded")
-          // 2026-11-10 修正：无 idle 但有正文=被杀回合实质已完（重复派发→接管打断链不产生 idle），
-          // 不得再以「本回合尚未结束」为由忽略——正文在即交付（与防线 A 同口径）。
-          // DEF-qqbot-20261112-2 追加同口径守卫：正文所在消息必须已终结（time.completed）——
-          // 权限挂起中工具阻塞的消息已流式出正文但回合未完（引擎 step.ended/failed/
-          // interrupted 均落 completed，被杀回合不受影响），此类「无 idle 有未完成正文」
-          // 不得在 finish 时被 SSE 完成事件误结（2026-11-12 实证交付「无文本产出」假完成）。
-          if (turn.anchored && !turn.hasIdle && (!turn.text || !turn.textCompleted)) {
-            console.log(`[bridge] 忽略他回合完成事件（本后台回合尚未结束）session=${sessionId}`)
-            return
+          const steerActiveNow = steerSessionActive(sessionId)
+          const turn = turnStateOf(probeMsgs, promptId, baseline, { allowNextTurnDone: !steerActiveNow })
+          if (!mergedFollow && turn.anchored && turn.superseded && !steerActiveNow && isUnbrokenMergeContinuation(sessionId, promptId)) {
+            mergedFollow = true
+          }
+          if (mergedFollow) {
+            const mt = mergedTurnStateOf(probeMsgs, promptId, baseline)
+            if (!mt.hasIdle) {
+              console.log(`[bridge] 忽略他回合完成事件（外部合并执行尚未落 idle）session=${sessionId}`)
+              return
+            }
+          } else {
+            if (turn.anchored && turn.superseded) return finish("superseded")
+            // 2026-11-10 修正：无 idle 但有正文=被杀回合实质已完（重复派发→接管打断链不产生 idle），
+            // 不得再以「本回合尚未结束」为由忽略——正文在即交付（与防线 A 同口径）。
+            // DEF-qqbot-20261112-2 追加同口径守卫：正文所在消息必须已终结（time.completed）——
+            // 权限挂起中工具阻塞的消息已流式出正文但回合未完（引擎 step.ended/failed/
+            // interrupted 均落 completed，被杀回合不受影响），此类「无 idle 有未完成正文」
+            // 不得在 finish 时被 SSE 完成事件误结（2026-11-12 实证交付「无文本产出」假完成）。
+            if (turn.anchored && !turn.hasIdle && (!turn.text || !turn.textCompleted)) {
+              console.log(`[bridge] 忽略他回合完成事件（本后台回合尚未结束）session=${sessionId}`)
+              return
+            }
           }
         } catch {
           /* 探测失败落到既定逻辑，不当早交 */
         }
       }
       finished = true
-      // R 项：先销账再清理——cleanup 对未完成（被取代）路径按 superseded 结清，
-      // 顺序必须账清在前，否则原因会被 superseded 覆盖（settle 幂等，后写不生效）。
+      // 先销账再清理（settle 幂等，账清在前 cleanup 只清资源不覆盖原因）
       if (trackId) inflight.settle(trackId, undefined, kind === "done" ? "answered" : kind === "giveup" ? "expired" : "superseded")
       cleanup()
       // Q1：后台等待终态 → 放行该 lane 队列（此前为串行而挂起；会话隔离后只放本会话 lane）
@@ -761,8 +843,15 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       await new Promise((r) => setTimeout(r, 2000))
       try {
         const msgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
-        // 终稿提取：与 rescue 同口径——工作稿（含工具段）不作答案投递
-        const text = finalAnswerText(msgs, promptId, baseline)
+        // 终稿提取：finalAnswerText 已按下一 user 封口（不跨回合捞文）；外部合并跟随模式取整段合并执行终稿
+        let text = ""
+        if (mergedFollow) {
+          const mt = mergedTurnStateOf(msgs, promptId, baseline)
+          text = mt.text
+          if (mt.anchorUserId) mirror.markQqPrompt(sessionId, mt.anchorUserId)
+        } else {
+          text = finalAnswerText(msgs, promptId, baseline)
+        }
         await safeDeliver(
           ctx,
           text
@@ -927,7 +1016,19 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           return
         }
 
-        if (turn.superseded) {
+        // D5：非 bot 自 steer 的外部并入（桌面 TUI steer 等）若在 durable.seq 连续、无新 execution.started
+        // 前提下切开本窗口 = 同一执行合并续跑，不误判「被新输入打断未产出」，转入跟随合并终稿。
+        if (turn.superseded && !mergedFollow && !steerSessionActive(sessionId) && isUnbrokenMergeContinuation(sessionId, promptId)) {
+          mergedFollow = true
+          console.log(`[bridge] 后台回合外部并入属同一执行续跑，转为跟随合并终稿 session=${sessionId} prompt=${shortId(promptId)}`)
+        }
+        if (mergedFollow) {
+          const mt = mergedTurnStateOf(msgs, promptId, baseline)
+          if (mt.hasIdle) {
+            if (mt.anchorUserId) mirror.markQqPrompt(sessionId, mt.anchorUserId)
+            await finish("done")
+          }
+        } else if (turn.superseded) {
           // DEF-qqbot-20261107-P2：死回合立即按被打断终态结算（交付+销账在 finish）
           await finish("superseded")
         } else if (
@@ -958,7 +1059,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     })
     const pollTimer = setInterval(() => void tick(), BG_POLL_MS)
     const giveupTimer = setTimeout(() => void finish("giveup"), BG_WAIT_MAX_MS)
-    bgWaits.set(sessionId, { cancel: cleanup })
+    bgWaits.set(sessionId, { cancel: cancelBgWait })
     if (trackId) inflight.markStage(trackId, "background", { sessionId })
     console.log(`[bridge] 会话 ${sessionId} 转入后台等待（最长 ${BG_WAIT_MAX_MS / 3_600_000} 小时）`)
   }
@@ -1920,6 +2021,12 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     }
     // 1) 先杀后台监督（bgWait cancel=监督循环退出，resumeDead 不可能再触发）
     bgWaits.get(session.sessionId)?.cancel()
+    // 1.5) 回落链即将 abort+revert 原任务并合并重发：清理引擎 inbox 里本 bot 未投递的残留 steer 并结清对应账，
+    //      防止 revert 后被中止的旧 steer 留在 inbox 里下次复活执行（D3）。
+    const staleSteersForAmend = inflight.pending().filter((e) => e.sessionId === session.sessionId && e.steeredAt !== undefined)
+    await cancelInboxPrompts(session.sessionId, staleSteersForAmend.map((e) => e.promptId).filter((x): x is string => !!x))
+    for (const e of staleSteersForAmend) inflight.settle(e.msgId, e.attemptId, "cancelled")
+    teardownSteerWatch(session.sessionId)
     // 2) abort 当前回合（悬挂回合可能已自行终结，失败不阻断）
     try {
       await client.session.abort({ path: { id: session.sessionId } })
@@ -1981,9 +2088,13 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           (e.stage === "running" || e.stage === "dispatched" || e.stage === "background"),
       )
       .sort((a, b) => b.at - a.at)
+    // D3：先取本会话本 bot 未投递 steer 的 promptId（台账在下方即销为 cancelled，须在销账前采集），
+    // 在引擎 abort 前先从 session_inbox 删除，防止引擎 interrupt 不清 inbox 导致旧指令下次唤醒复活执行。
+    const steeredPromptsToCancel = pendingSteerPromptIdsOf(sid)
     abortMarks.mark(sid, turns.map((e) => e.msgId))
     bgWaits.get(sid)?.cancel()
     for (const e of turns) inflight.settle(e.msgId, e.attemptId, "cancelled")
+    await cancelInboxPrompts(sid, steeredPromptsToCancel)
     let interrupted: boolean | null = null
     try {
       const r = (await client.session.abort({ path: { id: sid } })) as unknown as {
@@ -2002,8 +2113,10 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     }
     busyUsers.delete(lane)
     draining.delete(lane)
-    // 被中止会话上的 steered 跟踪即刻清理（已在上方按 cancelled 销账，不再投递结果）
-    void checkSteerWatch(sid)
+    // 被中止会话上的 steered 跟踪即刻同步摘除（不再走 checkSteerWatch 因 w.checking 而空返的弯路；
+    // 在飞轮询由 checkSteerWatch 内 watch 实例一致性 + settle 返回值双重核验兜底，绝不补投）。
+    teardownSteerWatch(sid)
+    steerMarks.clearMarks(sid)
     return { turns, interrupted }
   }
 
@@ -2511,6 +2624,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       let turnStart = 0
       let trackId = "" // R 项：在途台账跟踪键（try/catch 跨块可见）
       let promptId = "" // 修复⑧：本回合 user 消息 id（直答归属锚点）
+      let selfSteerTakeoverExit = false // D10：前台因自 steer 并入提前退出（finally 不在 steer 未结时提前放行其他待选）
       let anchorDirectory: string | undefined = undefined // 权限链目录（catch 转后台续作也要用，随 try 内赋值）
       try {
         // 会话隔离：派发跟锚定不跟漂移——锚定会话直发（哪怕绑定已切走）；
@@ -2547,8 +2661,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         const selfSent = ctx.referencedMsgId ? getSentIndex().find(sentTargetOf(ctx), ctx.referencedMsgId) : undefined
         if (selfSent) ctx.quotedSelfMessageId = selfSent.id
         recordMessage(scopeKeyOf(ctx), ctx.msgId, ctx.content, ctx.attachments)
-        // 新回合取代旧的后台等待（steer 合并运行时只投递一次合并结果）
-        bgWaits.get(sessionId)?.cancel()
+        // 新回合取代旧的后台等待：仅对「窗口含自身 idle 且 settle 原子成功」的真完成补投，否则幂等 superseded 清账
+        bgWaits.get(sessionId)?.cancel({ rescueCompleted: true })
         // 会话订阅通道（SSE 活性 + 同会话同用户 Set 去重不双发）；里程碑投递
         // 已改 /watch 专属（2026-10-14），此订阅只保通道不再隐式携带推送
         subscribeSession(sessionId, ctx.userId)
@@ -2584,6 +2698,13 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           // 会话隔离：目录=锚定会话自身目录（锚定≠绑定时已从服务端回读）。
           directory: anchorDirectory,
           isSteerActive: () => steerSessionActive(sessionId),
+          // D5：非自 steer 窗口封闭时由 durable.seq 连续性 + 无新 execution.started 证实「同一执行续跑」才跟随，
+          // 避免把桌面端 steer 合并误判成「被新输入打断未产出」而提示用户重发。
+          followMergedBoundary: () => isUnbrokenMergeContinuation(sessionId, promptId),
+          onMergedTurnAnchor: (anchorUserId) => {
+            if (anchorUserId) mirror.markQqPrompt(sessionId, anchorUserId)
+            console.log(`[bridge] 外部并入合并回合直答完成（已登记镜像身份防摘要双发）session=${shortId(sessionId)} anchor=${shortId(anchorUserId ?? "")}`)
+          },
           // 修复⑧：受领即落台账锚点 + 本地闭合变量（前台超时转后台等待要带上）
           onAccepted: (info) => {
             promptId = info.promptId
@@ -2701,12 +2822,31 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           return
         }
         if (error instanceof SupersededError) {
-          // 自 steer 并入接管（steerSessionActive 为真）：引擎把 steered user 行并入在途回合继续合并执行，
-          // 本回合并未死亡，合并终稿由 steerCompletion（steerWatches）统一回传。此处静默按 superseded 结清
-          // 前台旧账并释放 busyUsers（lane 忙仍由台账 steeredAt 条目保持，队列不会提前 drain），
-          // 不做旧窗口抢救补投、不发「被打断请重发」提示，保证整个合并回合对用户只回传一次完整终稿。
-          const ownSteerMarked = steerMarks.consume(sessionId)
-          if (steerSessionActive(sessionId) || ownSteerMarked) {
+          // D6 防线：自 steer 归属只认「切窗的下一 user id 是不是本 bot 发出的 steer promptId」（或跟踪器仍在途），
+          // 不再用 10 分钟 TTL 粗标记猜——正常完成/被 stop 清掉的 steer 残留标记绝不吞后续真正的外部接管。
+          let probeMsgs: SessionMessage[] = []
+          let probeOk = false
+          try {
+            probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId })
+            probeOk = true
+          } catch {
+            /* 探测失败按无 rescue 正文处理 */
+          }
+          let cuttingUserId: string | undefined
+          if (probeOk) {
+            const ordered = chronologicalMessages(probeMsgs, { reverseWhenUntimed: false })
+            const uIdx = locatePromptAnchorIndex(ordered, promptId, 0)
+            if (uIdx >= 0) {
+              const { end } = slicePromptWindow(ordered, uIdx)
+              cuttingUserId = end < ordered.length ? ordered[end]?.id : undefined
+            }
+          }
+          const ownSteerTakeover =
+            steerSessionActive(sessionId) ||
+            (cuttingUserId !== undefined && steerMarks.hasSteerPrompt(sessionId, cuttingUserId))
+          steerMarks.consume(sessionId) // 清理旧 TTL 标记，绝不留给下一次无关 SupersededError
+          if (ownSteerTakeover) {
+            selfSteerTakeoverExit = true
             console.log(`[bridge] 回合被自 steer 并入接管（合并终稿由 steer 跟踪统一回传）msg=${shortId(trackId)} sid=${shortId(sessionId)}`)
             inflight.settle(trackId, undefined, "superseded")
             return
@@ -2715,17 +2855,12 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           // runner 接管语义下本回合已被打断且不会有正文。给用户可见交代并按
           // superseded 销账：不转后台（任务已死，「继续执行」是谎言）、不占位符、
           // 不挂 30 分钟超时。账本结清后 finally 正常 drain 队列。
-          // P0-1 补修（与 bgWait rescueThenSettle 同族）：前台被接管同样先核实
-          // 「已完成未投递」——完成于竞态窗口的答案先补投，不得谎称未产出。
           // 自检加固（封闭边界判 superseded 后）：抢救补投只认 boundary 内有自身 idle 终结标记的真完成回合，
           // 严禁把被新 user 切开的半路纯文本进展冒称「上一回合已完成」。
           let rescuedText = ""
-          try {
-            const probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId })
+          if (probeOk) {
             const turn = turnStateOf(probeMsgs, promptId, 0)
             if (turn.hasIdle && turn.text) rescuedText = turn.text
-          } catch {
-            /* 探测失败落到原 superseded 交代 */
           }
           if (rescuedText) {
             console.log(`[bridge] 前台接管前抢救：回合已完成未投递，先补投 msg=${shortId(trackId)}`)
@@ -2770,8 +2905,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         // 会话隔离：释放本消息 lane；派发解析出的会话与锚定不同（null lane 新建会话）时一并释放
         busyUsers.delete(lane)
         if (sessionId && laneOf(ctx.userId, sessionId) !== lane) busyUsers.delete(laneOf(ctx.userId, sessionId))
-        // 忙时选择：回合已结束而用户还没点按钮——待选消息按排队放行（先到先执行），那张卡随之失效
-        await releaseHeldAsQueued(lane)
+        // 忙时选择：回合真结束而用户还没点按钮才按排队放行；
+        // D10：若本次退出是自 steer 并入接管且合并回合仍在途，任务并未结束——保留待选槽与按钮卡给 steer 跟踪器收口放行。
+        if (!(selfSteerTakeoverExit && steerSessionActive(sessionId))) await releaseHeldAsQueued(lane)
         if (activeIntents.get(lane) === intentKey) activeIntents.delete(lane)
         // 队列完成回执（默认关闭）：只对 drain 重入的条目发，普通消息不刷屏。
         const finishedQueueId = queueIdOfCtx.get(ctx)
@@ -2887,8 +3023,81 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       }
     }
 
+    // D2 防线：steer 并入未结项（steeredAt）由 steer 跟踪器专管恢复，绝不走通用 classifyInflight 模糊对账。
+    // 引擎 inbox 删除仅两条路径：projectDelivered（与 cH 消息插入同事务）与 projectCancelled（显式取消）。
+    // 故某 steer promptId 在「消息表与 inbox 双侧均无」= 已被取消或撤销，绝非链路丢失——绝不自动重派（防双执行、
+    // 尊重取消），按 cancelled 结清并如实告知；仍在 inbox / 已在消息表 / inbox 状态未知的，一律重挂 steer 跟踪器。
+    const steeredHandled = new Set<string>()
+    const steeredBySession = new Map<string, InflightEntry[]>()
+    for (const e of pending) {
+      if (e.steeredAt === undefined || !e.sessionId || restorable.has(e.msgId)) continue
+      steeredHandled.add(e.msgId)
+      const list = steeredBySession.get(e.sessionId) ?? []
+      list.push(e)
+      steeredBySession.set(e.sessionId, list)
+    }
+    for (const [sid, entries] of steeredBySession) {
+      const freshEntries: InflightEntry[] = []
+      for (const e of entries) {
+        if (Date.now() - e.at > INFLIGHT_MAX_AGE_MS) {
+          inflight.settle(e.msgId, e.attemptId, "expired")
+        } else {
+          freshEntries.push(e)
+        }
+      }
+      if (freshEntries.length === 0) {
+        await cancelInboxPrompts(sid, entries.map((e) => e.promptId).filter((x): x is string => !!x))
+        continue
+      }
+      let msgs: SessionMessage[]
+      try {
+        msgs = await fetchSessionWindow(client.session, sid)
+      } catch (error) {
+        // 探针失败不动账不重派（保守保留在途账，防误杀/误补）
+        console.error(`[bridge] 启动对账：steer 会话历史读取失败，保留原账不动 sid=${shortId(sid)}:`, toErrorMessage(error))
+        continue
+      }
+      const inboxIds = await fetchInboxIdsSafe(sid)
+      const messageUserIds = new Set(msgs.filter((m) => m.type === "user" && m.id).map((m) => m.id as string))
+      const keepTrack: InflightEntry[] = []
+      const confirmedGone: InflightEntry[] = []
+      for (const e of freshEntries) {
+        const pid = e.promptId ?? ""
+        const inMessages = pid ? messageUserIds.has(pid) : false
+        const inInbox = inboxIds !== undefined && pid ? inboxIds.includes(pid) : false
+        if (pid && !inMessages && inboxIds !== undefined && !inInbox) confirmedGone.push(e)
+        else keepTrack.push(e)
+      }
+      for (const e of confirmedGone) {
+        inflight.settle(e.msgId, e.attemptId, "cancelled")
+        const ctx: MessageContext = { type: "c2c", userId: e.userId, msgId: "", content: e.text }
+        await deliver(
+          ctx,
+          `⚠️ 重启核对：你并入的一条指令已不在会话消息与引擎待投递队列中（可能已被取消或撤销），为避免重复执行未自动重发；如仍需处理请重发：「${e.text.length > 50 ? `${e.text.slice(0, 50)}…` : e.text}」`,
+        )
+        console.log(`[bridge] 启动对账：steer 双侧确认不在册（取消/撤销），按 cancelled 结清不重派 msgId=${e.msgId}`)
+      }
+      if (keepTrack.length > 0) {
+        mirror.beginTurn(sid)
+        for (const e of keepTrack) {
+          if (e.promptId) mirror.markQqPrompt(sid, e.promptId)
+          const trackCtx: MessageContext = {
+            type: "c2c",
+            userId: e.userId,
+            msgId: e.msgId,
+            content: e.text,
+            timestamp: String(e.at),
+            anchorSessionId: sid,
+          }
+          trackSteeredEntry(trackCtx, sid, e.promptId ?? "", e.steeredAt ?? e.at)
+        }
+        console.log(`[bridge] 启动对账：steer 在途项已重挂 steer 跟踪 session=${shortId(sid)} count=${keepTrack.length}`)
+        void checkSteerWatch(sid)
+      }
+    }
+
     for (const entry of pending) {
-      if (restorable.has(entry.msgId)) continue
+      if (restorable.has(entry.msgId) || steeredHandled.has(entry.msgId)) continue
       const ageMs = Date.now() - entry.at
       if (ageMs > INFLIGHT_MAX_AGE_MS) {
         inflight.settle(entry.msgId, undefined, "expired") // 超 24h：清账不追溯
@@ -2943,7 +3152,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         } else if (ageMs <= redispatchMaxAgeMs()) {
           inflight.settle(entry.msgId, undefined, "redispatch") // 旧账结清，重派回合走新账（合成 trackId）
           await deliver(ctx, `🔄 重启恢复：重新处理你之前的消息「${entry.text.length > 50 ? `${entry.text.slice(0, 50)}…` : entry.text}」`)
-          void handleMessage(ctx)
+          // 会话隔离：非 steered 丢失重派也跟随台账原 sessionId（用户重启期间切了绑定也不漂到新会话）
+          void handleMessage({ ...ctx, ...(entry.sessionId ? { anchorSessionId: entry.sessionId } : {}) })
           console.log(`[bridge] 启动对账：丢失消息已重派 msgId=${entry.msgId}`)
         } else {
           await deliver(ctx, `⚠️ 此前重启期间丢失一条你的消息「${entry.text.length > 50 ? `${entry.text.slice(0, 50)}…` : entry.text}」（超过自动重派窗口未重发），需要的话请重发一次`)
@@ -3006,6 +3216,61 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     }
   }
 
+  const inboxReadWarnAt = new Map<string, number>()
+
+  /** 读取引擎 inbox 未投递项 id：成功返回数组（含空数组）；接口不可用/瞬时失败返回 undefined（=未知，调用方保守不误判）。 */
+  async function fetchInboxIdsSafe(sessionId: string): Promise<string[] | undefined> {
+    const fn = client.session.inboxList
+    if (typeof fn !== "function") return undefined
+    try {
+      const res = await fn({ path: { id: sessionId } })
+      const list = Array.isArray(res?.data) ? res.data : []
+      return list.map((it) => it?.id).filter((x): x is string => typeof x === "string" && x.length > 0)
+    } catch (error) {
+      const now = Date.now()
+      if (now - (inboxReadWarnAt.get(sessionId) ?? 0) > 10 * 60_000) {
+        inboxReadWarnAt.set(sessionId, now)
+        console.log(`[bridge] 读取引擎 inbox 失败（按状态未知保守处理，不误判未投递）session=${shortId(sessionId)}: ${toErrorMessage(error)}`)
+      }
+      return undefined
+    }
+  }
+
+  /** 取消仍滞留在引擎 inbox 的指定未投递项（先核对 inbox 名单只删仍滞留的，不动已投递回合；尽力而为不抛错）。 */
+  async function cancelInboxPrompts(sessionId: string, promptIds: readonly string[]): Promise<number> {
+    const cancelFn = client.session.inboxCancel
+    if (typeof cancelFn !== "function") return 0
+    const uniq = [...new Set(promptIds.filter((x): x is string => typeof x === "string" && x.length > 0))]
+    if (uniq.length === 0) return 0
+    const inboxIds = await fetchInboxIdsSafe(sessionId)
+    if (inboxIds === undefined) return 0 // inbox 名单不可知时不盲删，避免误动他端项
+    const targets = uniq.filter((id) => inboxIds.includes(id))
+    let cancelled = 0
+    for (const id of targets) {
+      try {
+        await cancelFn({ path: { id: sessionId, inboxID: id } })
+        cancelled++
+      } catch {
+        // 并发已投递或已取消则忽略（引擎 projectCancelled 自带幂等保护）
+      }
+    }
+    if (targets.length > 0) {
+      console.log(`[bridge] 引擎 inbox 未投递 steer 清理 session=${shortId(sessionId)} targets=${targets.length} cancelled=${cancelled}`)
+    }
+    return cancelled
+  }
+
+  /** 收集本会话当前在册/在跟踪的本 bot steered promptId（供 /stop 等清理引擎 inbox 残留用）。 */
+  function pendingSteerPromptIdsOf(sessionId: string): string[] {
+    const ids = new Set<string>()
+    for (const e of inflight.pending()) {
+      if (e.sessionId === sessionId && e.steeredAt !== undefined && e.promptId) ids.add(e.promptId)
+    }
+    const w = steerWatches.get(sessionId)
+    if (w) for (const item of w.items.values()) if (item.promptId) ids.add(item.promptId)
+    return [...ids]
+  }
+
   function releaseSteeredSessionQueues(sessionId: string): void {
     const watchers = new Set([...usersOfSession(sessionId), ...(laneWatchers.get(sessionId) ?? [])])
     for (const uid of watchers) {
@@ -3028,6 +3293,10 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     const existing = steerWatches.get(sessionId)
     if (existing) {
       existing.items.set(ctx.msgId, { promptId, baseline, ctx: trackedCtx })
+      // D3：新并入项加入时清掉旧 SSE 信号残留，防把上一次 idle 的 signalIdle 套到新的未投递项上
+      existing.sseIdleAt = 0
+      existing.sseOutcome = ""
+      void checkSteerWatch(sessionId)
       return
     }
     const pollMs = resolveSteerPollMs(process.env.QQ_STEER_POLL_MS)
@@ -3060,6 +3329,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     })
     w.timer.unref?.()
     steerWatches.set(sessionId, w)
+    void checkSteerWatch(sessionId)
   }
 
   /**
@@ -3071,6 +3341,20 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     if (!w || w.checking) return
     w.checking = true
     try {
+      const initialPending = inflight.pending().filter((e) => e.sessionId === sessionId && e.steeredAt !== undefined)
+      if (initialPending.length === 0) {
+        teardownSteerWatch(sessionId)
+        releaseSteeredSessionQueues(sessionId)
+        return
+      }
+      // 并行拉取消息窗口与引擎 inbox 名单；inbox 失败返回 undefined（按未知保守处理，不阻断消息核对）
+      const [msgs, inboxIds] = await Promise.all([
+        fetchSessionWindow(client.session, sessionId),
+        fetchInboxIdsSafe(sessionId),
+      ])
+      // 自此处到全部 settle/teardown 去留决策完成为止严格无 await：在同一同步段内基于最新活账一次算完状态，
+      // 杜绝「expired 投递 await 期间新加入的 steer 被旧快照长度误判为空而误拆跟踪」的异步重入窗口。
+      if (steerWatches.get(sessionId) !== w) return
       let pendingSteered = inflight.pending().filter((e) => e.sessionId === sessionId && e.steeredAt !== undefined)
       const stillIds = new Set(pendingSteered.map((e) => e.msgId))
       for (const id of [...w.items.keys()]) if (!stillIds.has(id)) w.items.delete(id)
@@ -3079,63 +3363,61 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         releaseSteeredSessionQueues(sessionId)
         return
       }
-      const msgs = await fetchSessionWindow(client.session, sessionId)
       const trackItems = pendingSteered.map((e) => {
         const t = w.items.get(e.msgId)
         const promptId = t?.promptId || e.promptId || ""
-        return { msgId: e.msgId, ...(promptId ? { promptId } : {}), baseline: t?.baseline ?? e.at, at: e.at }
+        return { msgId: e.msgId, ...(promptId ? { promptId } : {}), baseline: t?.baseline ?? e.steeredAt ?? e.at, at: e.at }
       })
+      const signalIdle = w.sseIdleAt > 0 && Date.now() - w.sseIdleAt >= 800
+      const signalOutcome = w.sseOutcome
+      // D3：每次消费后立即复位 SSE 信号，杜绝一次历史 idle 导致 signalIdle 永久恒真
+      w.sseIdleAt = 0
+      w.sseOutcome = ""
       const r = steerCompletion({
         messages: msgs,
         items: trackItems,
-        signalIdle: w.sseIdleAt > 0 && Date.now() - w.sseIdleAt >= 800,
-        ...(w.sseOutcome ? { signalOutcome: w.sseOutcome } : {}),
+        signalIdle,
+        ...(signalOutcome ? { signalOutcome } : {}),
+        ...(inboxIds !== undefined ? { inboxItemIds: inboxIds } : {}),
       })
 
+      // 同步状态提交段：收集待投递消息，只有 inflight.settle 返回 true（本次真正结清）才进入投递队列
+      const deliveries: Array<{ ctx: MessageContext; text: string }> = []
+      const expiredSet = new Set(r.expiredIds)
       for (const id of r.expiredIds) {
         const e = pendingSteered.find((x) => x.msgId === id)
         if (!e) continue
         const ctx = w.items.get(e.msgId)?.ctx ?? { ...ctxForUser(e.userId), anchorSessionId: sessionId }
         w.items.delete(e.msgId)
         if (inflight.settle(e.msgId, e.attemptId, "expired")) {
-          await safeDeliver(
+          deliveries.push({
             ctx,
-            "⚠️ 并入任务的消息未确认完成（超时，或回合在并入投递前先结束），本条未自动重发；如需执行请重发，进展可用 /history 查看",
-          ).catch(() => {})
+            text: "⚠️ 并入任务的消息未确认完成（超时，或回合在并入投递前先结束），本条未自动重发；如需执行请重发，进展可用 /history 查看",
+          })
         }
       }
-      if (r.expiredIds.length > 0) {
-        pendingSteered = pendingSteered.filter((e) => !r.expiredIds.includes(e.msgId))
-        if (pendingSteered.length === 0) {
-          teardownSteerWatch(sessionId)
-          releaseSteeredSessionQueues(sessionId)
-          return
-        }
+      pendingSteered = pendingSteered.filter((e) => !expiredSet.has(e.msgId))
+
+      if (pendingSteered.length === 0) {
+        teardownSteerWatch(sessionId)
+        for (const d of deliveries) await safeDeliver(d.ctx, d.text).catch(() => {})
+        releaseSteeredSessionQueues(sessionId)
+        return
       }
-      if (!r.done) return
+      if (!r.done) {
+        for (const d of deliveries) await safeDeliver(d.ctx, d.text).catch(() => {})
+        return
+      }
 
       const reason: SettleReason =
         r.outcome === "interrupted" ? "cancelled" : r.outcome === "failed" && !r.answer ? "error" : "answered"
-      for (const e of pendingSteered) inflight.settle(e.msgId, e.attemptId, reason)
+      const doneEntries = pendingSteered.filter((e) => inflight.settle(e.msgId, e.attemptId, reason))
       console.log(
-        `[bridge] steer 并入回合已终结 session=${shortId(sessionId)} count=${pendingSteered.length} outcome=${r.outcome ?? "?"} reason=${reason}`,
+        `[bridge] steer 并入回合已终结 session=${shortId(sessionId)} count=${doneEntries.length}/${pendingSteered.length} outcome=${r.outcome ?? "?"} reason=${reason}`,
       )
-
-      // 本回合结果由 QQ steer 跟踪回传：通知镜像按 QQ 回合同口径去重摘要
-      mirror.beginTurn(sessionId)
-      for (const e of pendingSteered) {
-        if (e.promptId) mirror.markQqPrompt(sessionId, e.promptId)
-      }
-      mirror.scheduleUnlock(sessionId)
-
-      const byUser = new Map<string, MessageContext>()
-      for (const e of pendingSteered) {
-        if (byUser.has(e.userId)) continue
-        const t = w.items.get(e.msgId)
-        byUser.set(e.userId, t?.ctx ?? { ...ctxForUser(e.userId), anchorSessionId: sessionId })
-      }
-      teardownSteerWatch(sessionId)
-      for (const ctx of byUser.values()) {
+      if (doneEntries.length > 0) {
+        mirror.beginTurn(sessionId)
+        for (const e of doneEntries) if (e.promptId) mirror.markQqPrompt(sessionId, e.promptId)
         const body =
           reason === "answered"
             ? r.answer
@@ -3144,8 +3426,17 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             : reason === "cancelled"
               ? "⏹️ 你并入的消息所在回合已被中止，本条未继续执行；如需处理请重新发送"
               : "⚠️ 你并入的消息所在回合执行失败，详情可用 /history 查看"
-        await safeDeliver(ctx, redactSecrets(body)).catch(() => {})
+        const byUser = new Map<string, MessageContext>()
+        for (const e of doneEntries) {
+          if (byUser.has(e.userId)) continue
+          const t = w.items.get(e.msgId)
+          byUser.set(e.userId, t?.ctx ?? { ...ctxForUser(e.userId), anchorSessionId: sessionId })
+        }
+        for (const ctx of byUser.values()) deliveries.push({ ctx, text: redactSecrets(body) })
       }
+      mirror.scheduleUnlock(sessionId)
+      teardownSteerWatch(sessionId)
+      for (const d of deliveries) await safeDeliver(d.ctx, d.text).catch(() => {})
       releaseSteeredSessionQueues(sessionId)
     } catch (error) {
       console.error(`[bridge] steer 跟踪轮询失败 session=${shortId(sessionId)}:`, toErrorMessage(error))
@@ -3172,21 +3463,33 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       if (opts?.newLedgerEntry) {
         // /amend 等命令侧入口本身无持久在途条目可标 steered：以 steer 自身 promptId 建跟踪账并挂跟踪器，
         // 保证合并终稿有唯一回传方（与忙时选择卡并入共用同一 steerCompletion 出口）。
-        if (!promptId) return false
-        const trackMsgId = promptId
+        const trackMsgId = promptId || `amend-steer-${Date.now().toString(36)}`
         inflight.record({ msgId: trackMsgId, userId: ctx.userId, sessionId, text: bodyText.slice(0, 300), at: baseline })
-        if (!inflight.markSteered(trackMsgId, sessionId, promptId)) return false
+        inflight.markSteered(trackMsgId, sessionId, promptId)
         trackSteeredEntry({ ...ctx, msgId: trackMsgId }, sessionId, promptId, baseline)
-      } else if (ctx.msgId && inflight.markSteered(ctx.msgId, sessionId, promptId)) {
-        // markSteered 原子确认仍在途（并发 /stop 已结清则不挂跟踪）
-        trackSteeredEntry(ctx, sessionId, promptId, baseline)
+      } else {
+        let attached = false
+        if (ctx.msgId && inflight.markSteered(ctx.msgId, sessionId, promptId)) {
+          // markSteered 原子确认仍在途
+          trackSteeredEntry(ctx, sessionId, promptId, baseline)
+          attached = true
+        }
+        if (!attached) {
+          // D11 兜底：引擎已受理 steer，但原账在 steer POST 在飞期间被并发 /stop 结清（或缺 ctx.msgId）时，
+          // 补建独立跟踪账并挂跟踪器——保证「凡引擎已受理的 bot steer 必有唯一跟踪回传方」，不制造无人跟踪孤儿。
+          const trackMsgId = promptId || `steer-track-${Date.now().toString(36)}`
+          inflight.record({ msgId: trackMsgId, userId: ctx.userId, sessionId, text: bodyText.slice(0, 300), at: baseline })
+          inflight.markSteered(trackMsgId, sessionId, promptId)
+          trackSteeredEntry({ ...ctx, msgId: trackMsgId }, sessionId, promptId, baseline)
+          console.log(`[bridge] steer 原账已不在途，已补建跟踪账接管回传 track=${shortId(trackMsgId)}`)
+        }
       }
       // steer 一经引擎受理立即入镜像 QQ 身份册并保持 QQ 回合镜像锁：身份去重与镜像互斥从回合中途生效，不等回合结束才补
       if (promptId) {
         mirror.markQqPrompt(sessionId, promptId)
         mirror.beginTurn(sessionId)
       }
-      steerMarks.mark(sessionId)
+      steerMarks.mark(sessionId, promptId)
       console.log(`[bridge] 忙时 steer 并入 lane=${shortId(sessionId)} msg=${shortId(ctx.msgId)}（回合结束再结清）`)
       return true
     } catch (error) {

@@ -395,8 +395,9 @@ export function markInflightPromptId(msgId: string, promptId: string, file?: str
 }
 
 /**
- * steer 并入落账：不销账，原地标记 steeredAt 并把 stage 推进到 running（回填 sessionId/promptId）。
- * 返回是否仍在途并实际标记（并发 /stop 已结清时返回 false，调用方不再挂跟踪）。
+ * steer 并入落账：不销账，原地标记 steeredAt 并把 stage 推进到 running（回填 sessionId，promptId 以本次
+ * steer 自身 promptId 覆盖——旧 promptId 属于已被并接的原回合，重启对账/跟踪必须以 steer promptId 为锚）。
+ * 返回是否仍在途并实际标记（并发 /stop 已结清时返回 false，调用方改走兜底补账）。
  */
 export function markInflightSteered(
   msgId: string,
@@ -412,7 +413,7 @@ export function markInflightSteered(
     entry.steeredAt = now
     entry.stage = "running"
     entry.sessionId = sessionId
-    if (promptId && !entry.promptId) entry.promptId = promptId
+    if (promptId) entry.promptId = promptId
     entry.updatedAt = now
     return true
   })
@@ -442,6 +443,7 @@ export function resetInflightJournal(file?: string): void {
 // —— 对账分类（纯函数）——
 // 与 opencode/mirror.ts buildDigest 同源的消息形状（最小依赖，避免跨层 import）。
 interface HistoryMessage {
+  id?: string
   type?: string
   text?: string
   time?: { created?: number }
@@ -474,13 +476,19 @@ export type InflightClass =
  * 再跑一遍。两个锚都找不到才敢说 lost。
  */
 export function classifyInflight(
-  entry: Pick<InflightEntry, "text"> & Partial<Pick<InflightEntry, "at">>,
+  entry: Pick<InflightEntry, "text"> & Partial<Pick<InflightEntry, "at" | "promptId">>,
   messages: HistoryMessage[],
 ): InflightClass {
   const ordered = chronologicalMessages(messages)
   const probe = entry.text.trim().slice(0, PROBE_LENGTH)
   let userIdx = -1
-  if (probe === "") {
+  // 精确锚点优先：台账持有 promptId 时先按 id 精确命中 user 行，避免文本前缀/±2min 时间锚绑到邻回合。
+  if (entry.promptId) {
+    userIdx = ordered.findIndex((m) => m.type === "user" && m.id === entry.promptId)
+  }
+  if (userIdx >= 0) {
+    // 已由 promptId 精确定位，跳过下方文本/时间模糊锚（下方共用 completed/answer 切片逻辑）
+  } else if (probe === "") {
     // 纯附件没有文本锚，只能沿用最新用户消息，由 idle/答案状态兜底。
     for (let i = ordered.length - 1; i >= 0; i--) {
       if (ordered[i].type === "user") {
@@ -539,10 +547,11 @@ export function classifyInflight(
   const completed = ordered.slice(userIdx + 1, turnEnd).some((m) => m.type === "idle")
   if (!completed) return { kind: "running" }
 
-  // 与直答一致：只补投该回合最终 assistant 正文，不拼接阶段前导语。
+  // 与直答一致：只补投该回合最终 assistant 纯文本正文（跳过含工具段工作稿），不拼接阶段前导语。
   for (let i = turnEnd - 1; i > userIdx; i--) {
     const m = ordered[i]
     if (m.type !== "assistant") continue
+    if ((m.content ?? []).some((p) => p.type === "tool")) continue
     const answer = (m.content ?? [])
       .filter((p) => p.type === "text" && p.text?.trim())
       .map((p) => p.text!.trim())

@@ -17,7 +17,7 @@
 //   POST   /session/{id}/permission/{requestID}/reply {decision} -> 204
 //   GET    /agent                       -> { data: [...] }
 //   GET    /model                       -> { data: [ { providerID, modelID } ] } (flat)
-import { turnStateOf, fallbackAnswerStolen, SupersededError } from "../core/message-order.js"
+import { turnStateOf, mergedTurnStateOf, fallbackAnswerStolen, SupersededError } from "../core/message-order.js"
 import { fetchSessionWindow } from "./message-fetch.js"
 
 // 消息域纯函数统一由 core/message-order.ts 实现；此处原路径再导出保持既有调用与测试导入兼容。
@@ -28,7 +28,7 @@ export {
   needOlderMessagesPage,
   SupersededError,
 } from "../core/message-order.js"
-export type { TurnState } from "../core/message-order.js"
+export type { TurnState, MergedTurnState } from "../core/message-order.js"
 
 export type PermissionDecision = "once" | "always" | "reject"
 
@@ -98,6 +98,15 @@ export interface PromptAndWaitOptions extends PromptOptions {
   // 会话正有本 bot 发出的 steer 并入在途：返回 true 时禁用 nextTurnStarted 接替判 done，
   // 防止把 steer 注入的 user 行当成串行接替而提前交付半截工作稿（回合合并结果由 steer 跟踪统一回传）。
   isSteerActive?: () => boolean
+  /**
+   * 非 bot 自 steer 的窗口封闭（出现下一 user 但本窗口无 idle）时，由 bridge 依据 durable.seq 连续性 +
+   * 无新 session.execution.started / shutdown 中断核实「是否同一执行续跑合并」。
+   * 返回 true 时 promptAndWait 不按死亡接管抛 SupersededError，改为跟随到该次合并执行的首个 idle 返回合并终稿；
+   * 返回 false 或不传（缺省）保持原行为抛 SupersededError（绝不因 SSE 缺口而死等）。
+   */
+  followMergedBoundary?: () => boolean
+  /** 进入外部合并跟随并成功取到合并终稿时回调窗口最后一个触发边界 id（bridge 用于登记镜像身份去重，防迟到摘要双发） */
+  onMergedTurnAnchor?: (anchorUserId: string | undefined) => void
 }
 
 export interface MessagePart {
@@ -162,6 +171,10 @@ export interface OpencodeClient {
       query?: { limit?: number; cursor?: string }
     }): Promise<{ data?: SessionMessage[]; cursor?: { next?: string } }>
     prompt(opts: { path: { id: string }; body: { text: string } & PromptOptions }): Promise<{ data?: { id?: string; time?: { created?: number } } }>
+    /** 引擎 inbox 未投递队列（GET /session/{id}/inbox）：核实 steer 是否仍在引擎排队，防把未投递当已执行/已丢失 */
+    inboxList?(opts: { path: { id: string } }): Promise<{ data?: Array<{ id: string; type?: string; payload?: { text?: string } }> }>
+    /** 取消引擎 inbox 指定未投递项（DELETE /session/{id}/inbox/{inboxID}）：/stop 等场景清理本 bot 未投递 steer 防复活执行 */
+    inboxCancel?(opts: { path: { id: string; inboxID: string } }): Promise<unknown>
     setModel(opts: { path: { id: string }; body: { model: { providerID: string; id: string; variant?: string } } }): Promise<unknown>
     setAgent(opts: { path: { id: string }; body: { agent: string } }): Promise<unknown>
   }
@@ -339,6 +352,12 @@ export function createClient(baseUrl: string): OpencodeClient {
       async prompt(opts) {
         return json(await req(`/session/${opts.path.id}/prompt`, { method: "POST", body: JSON.stringify(opts.body) }))
       },
+      async inboxList(opts) {
+        return json(await req(`/session/${opts.path.id}/inbox`))
+      },
+      async inboxCancel(opts) {
+        return json(await req(`/session/${opts.path.id}/inbox/${encodeURIComponent(opts.path.inboxID)}`, { method: "DELETE" }))
+      },
       async setModel(opts) {
         return json(await req(`/session/${opts.path.id}/model`, { method: "POST", body: JSON.stringify(opts.body) }))
       },
@@ -487,6 +506,8 @@ export function createClient(baseUrl: string): OpencodeClient {
       // 已取得用户裁决、但 reply POST 尚未成功的请求：下轮只重发 reply，绝不重复 onPermission 推卡
       const pendingReplies = new Map<string, { request: PermissionRequest; decision: PermissionDecision }>()
       let consecutivePollFails = 0 // P11：引擎瞬时挂起按次容错，连续 N 次才按超时终态抛
+      let followingMerged = false // D5：确认外部并入属同一执行续跑后粘滞跟随至该次执行的 idle
+      let mergedAnchorNotified = false
 
       while (Date.now() - permissionWaitMs < deadline) {
         await sleep(1000)
@@ -576,7 +597,23 @@ export function createClient(baseUrl: string): OpencodeClient {
           // Tool-using turns emit several assistant messages (reasoning+tool) before
           // the final text one, so "first completed assistant" would return an empty
           // tool message. 共享会话下别回合的 idle/assistant 都不再计入本回合判定。
-          const turn = turnStateOf(msgs, promptId, baseline, { allowNextTurnDone: !(options?.isSteerActive?.() ?? false) })
+          const steerNow = options?.isSteerActive?.() ?? false
+          const turn = turnStateOf(msgs, promptId, baseline, { allowNextTurnDone: !steerNow })
+          if (followingMerged || (!steerNow && turn.superseded && (options?.followMergedBoundary?.() ?? false))) {
+            if (!followingMerged) {
+              followingMerged = true
+              console.log(`[opencode] 外部 user 并入属同一执行续跑（无新 execution.started），继续跟随合并终稿 session=${sessionId} prompt=${promptId}`)
+            }
+            const mt = mergedTurnStateOf(msgs, promptId, baseline)
+            if (mt.hasIdle) {
+              if (!mergedAnchorNotified) {
+                mergedAnchorNotified = true
+                try { options?.onMergedTurnAnchor?.(mt.anchorUserId) } catch { /* 回调异常不阻断直答 */ }
+              }
+              return mt.text || "(AI 未返回内容)"
+            }
+            continue
+          }
           if (turn.hasIdle) {
             // DEF-qqbot-20261110-9（2026-11-10 回归实证）：anchored=false 回落命中时
             // 必须校验答案归属——若命中正文属于「最后一条 user 行之前」的更早回合
