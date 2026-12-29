@@ -4,7 +4,7 @@
 //          被动→主动降级、日配额记账与落盘、观察推送节流队列、主动/被动通道发送）
 import { storageFile, storageRoot } from "./storage.js"
 import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, openSync, closeSync, unlinkSync, statSync } from "fs"
-import { join } from "path"
+import { join, basename } from "path"
 import { createHash } from "node:crypto"
 import type { Config } from "../config.js"
 import type { MessageContext } from "../qq/types.js"
@@ -14,6 +14,7 @@ import { PartialReplyError, replyToQQ } from "../qq/sender.js"
 import { matchFence, normalizeOutboundMarkdown } from "./markdown.js"
 import { ReplyLimiter } from "./reply-limiter.js"
 import { recordMessage, scopeKeyOf } from "./context-buffer.js"
+import { extractSendFileMarkers, sendLocalFileAiOnce, QQ_SEND_FILE_GUIDANCE_TEXT } from "./send-media.js"
 
 // 用户级推送队列：节流合并（主动消息配额记账已移至 activeQuota 共享）。
 // 每行带可选锚定会话（owner 2026-11-14 出站推送门）：flush 时按锚定分组、逐组校验当前绑定。
@@ -80,10 +81,8 @@ export const PARTIAL_DELIVERY_NOTICE =
 export const QQ_LIST_FORMAT_HINT =
   "\n\n（输出格式约定：本对话经 QQ 渲染，请用「1、2、3、」顿号或「-」无序列表代替 markdown 有序列表，避免表格；代码块不受影响可正常使用。）"
 
-/** AI 出站发文件指引（2026-11-23 工具化批）：一等工具优先，魔法标记降级——语法必须随 prompt 注入，
- *  此前标记从未告知模型，新会话只能猜（「发文件总要试好几次」根因）。 */
-export const QQ_SEND_FILE_HINT =
-  "\n\n如需把本机文件/图片发给 QQ 用户：优先调用 qq_send_file 工具（若工具清单提供，失败会返回精确原因可据以修正）；无该工具时，在回复末尾独立一行写 `QQ_SEND_FILE: <绝对路径>`（路径须在发送白名单内，默认 QQ 图片缓存目录、bot 工作目录与数据目录 ~/.openqq）。"
+/** AI 出站发文件指引（与 qq-instructions.ts 共用 send-media.ts 单一常量源，杜绝两份硬编码漂移）。 */
+export const QQ_SEND_FILE_HINT = "\n\n" + QQ_SEND_FILE_GUIDANCE_TEXT
 
 /** prompt 注入与系统级注入的切换闸（owner 2026-11-24 批准）：
  *  插件已成功走系统层（entry/hook 模式，状态文件 15min 内新鲜）时，prompt 正文不再携带
@@ -461,10 +460,31 @@ export function createDelivery(
       return false
     }
     const hadNotice = undelivered.delete(ctx.userId)
+    // 统一文件标记兜底（修「QQ_SEND_FILE 只在前台剥离」漏发）：任何经 deliver/safeDeliver 出站的文本
+    // （镜像摘要、后台完成、steer 回传、重启/收割补投、notify 等）都在这里统一剥离并尝试发文件；
+    // 无标记文本 cleanedText 恒等于原 text（不做额外 trim），保证原路径字节级行为不变。
+    const extracted = extractSendFileMarkers(text)
+    const cleanedText = extracted.paths.length > 0 ? extracted.text : text
     // QQ 渲染适配：有序列表改写，防 QQ 端跨段落续编（桌面所见=QQ 所见）
-    const body = qqListNormalize(hadNotice ? UNDELIVERED_NOTICE + text : text)
+    const body = qqListNormalize(hadNotice ? UNDELIVERED_NOTICE + cleanedText : cleanedText)
+    const fileFailureNotes: string[] = []
     try {
-      await deliverCore(ctx, body, onSent, content)
+      // 顺序与前台原分支一致：先发图片/文件，再发剩余正文（补图说明文字不会先于图片到达）
+      for (const p of extracted.paths) {
+        try {
+          await sendLocalFileAiOnce(ctx, p, {
+            getToken: () => getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret),
+          })
+        } catch (error) {
+          // 失败只给干净原因提示（不含路径全串里的意外换行、更绝不带 QQ_SEND_FILE: 脚手架前缀）
+          const reason = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 200)
+          fileFailureNotes.push(`⚠️ 文件发送失败（${basename(p) || "附件"}）：${reason}`)
+        }
+      }
+      if (body.trim()) await deliverCore(ctx, body, onSent, content)
+      for (const note of fileFailureNotes) {
+        await deliverCore(ctx, note).catch((e) => console.error("[delivery] 发文件失败提示投递异常:", e instanceof Error ? e.message : e))
+      }
       return true
     } catch (error) {
       if (error instanceof PartialReplyError) {

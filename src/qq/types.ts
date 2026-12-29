@@ -150,7 +150,7 @@ export interface MessageContext {
   quoteText?: string
   /** 被引用消息的附件（2026-12-20）：与本条消息的附件同一通道交给模型；签名 URL 过期时留失败备注 */
   quoteAttachments?: MessageAttachment[]
-  /** 被引用的是机器人自己发的消息时的消息 id（撤回工具 qq.recall_message 的入参） */
+  /** 被引用的是机器人自己发的消息时的消息 id（撤回工具 qq_recall_message 的入参） */
   quotedSelfMessageId?: string
   /** 图片等富媒体附件（原生附件接入 2026-10-14；此前在网关被静默丢弃） */
   attachments?: MessageAttachment[]

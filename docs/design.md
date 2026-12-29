@@ -22,7 +22,7 @@
 ```
 ┌────────────────────────── OpenCode 宿主 (serve) ──────────────────────────────────┐
 │  插件引导器 plugin-entry.ts（dist/opencode-qqbot-plugin.js）                       │
-│    ├─ 注册命名空间 qq 工具：qq.send_file、qq.recall_message                       │
+│    ├─ 直调工具（codemode:false）：qq_send_file、qq_recall_message               │
 │    └─ 每 5min 巡检：经租约选主后调 superviseOnce（只随 location 存活）             │
 └───────────────────────────────────────────────────────────────────────────────────┘
         ▲ 拉起（detached, windowsHide）                │ HTTP/SSE 127.0.0.1:<动态端口>/api
@@ -169,7 +169,7 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 | 审批 | 见 §3.6；SSE `permission.asked` + 会话级轮询兜底共用同一延迟闸 | `core/permission.ts` |
 | 表单/提问 | 见 §3.6；多题表单状态机与纯函数题库 | `core/form-bridge.ts`、`core/question-form.ts` |
 | 观察/镜像 | 开关唯一入口为 `/status` 驾驶舱（`/status watch on\|off`、`/status mirror on\|off`）；`/watch`、`/mirror` 独立命令已退役（只留迁移提示）；里程碑观察 ≥2s 节流合并 | `core/mirror.ts` |
-| 媒体出站 | 主通道 = 插件在 `qq` 命名空间注册的一等工具 `qq.send_file`（引擎宿主进程）→ 写 `send-requests/` 文件请求 → bot 消费器复用 `sendLocalFile` 全量安全链（白名单、20MB 上限、拒识规则）发送并回执；`QQ_SEND_FILE:` 文本标记行作降级通道；`/send <路径>` 命令直接调用 | `core/send-requests.ts`、`core/send-media.ts` |
+| 媒体出站 | 主通道 = 插件经 `tool.transform` 注册的一等**直调工具** `qq_send_file`（`options:{namespace:"qq", codemode:false}`，宿主有效 id = `namespace_name` 且必须 `codemode:false` 才进模型直调 `definitions` 而非 CodeMode 目录；引擎宿主进程执行）→ 写 `send-requests/` 文件请求 → bot 消费器经 `sendLocalFileAiOnce` 调 `sendLocalFile` 全量安全链（白名单、20MB 上限、拒识规则）发送并回执；降级通道 `QQ_SEND_FILE:` 由 `delivery.deliver` 统一兜底（见 §3.7），与工具队列共享 10 分钟跨通道去重账；`/send <路径>` 命令直接调 `sendLocalFile`（不受 AI 去重限制） | `core/send-requests.ts`、`core/send-media.ts`、`core/delivery.ts` |
 | 撤回出站 | 插件注册的 `recall_message`（`qq.recall_message`）工具 → 写 `recall-requests/` 文件请求 → bot 校验所有权（仅限本 bot 发给该用户的消息、仅单聊、平台 2min 时限）与计划后撤回并回执；用户引用机器人消息时附其消息 id | `core/recall-requests.ts` |
 | 服务健康 | SSE 断线退避重连 + `/status` 服务探活；`discovery` 自动发现端口漂移（`OPENCODE_BASE_URL` 未固定时自动纠正） | `core/discovery.ts` |
 | 引擎命令路由 | `/compact` → `POST /session/:id/compact`；`/btw` → `POST /session/:id/generate`（不写入历史）；`/redo` → `DELETE /session/:id/revert`；`/goal`、`/review`、`/init`、`/automation` 先查 `GET /command` 注册表再 `POST /session/:id/command`（注册表外直接拒绝） | `core/engine-command.ts`、`core/model-ref.ts` |
@@ -434,6 +434,7 @@ join 键优先级 `msgId` → `queueId` → `fingerprint`；每次视图计算�
 | 限速与主动配额（`core/reply-limiter.ts`） | 主动消息分钟滑动窗等待式节流（默认 `QQ_ACTIVE_MINUTE_LIMIT=20`，超限睡到窗口滑动再发）+ 单关系日配额（`QQ_ACTIVE_DAILY_LIMIT` 默认 1000，耗尽拒发并告警一次；落盘持久化重启不归零）；被动窗骑乘（`QQ_PASSIVE_RIDE_WINDOW_MS`）与发送错峰（`QQ_STREAM_STAGGER_MS` 默认 300ms）。 |
 | 排版三层对策（`core/qq-instructions.ts`、`core/markdown.ts`、`core/delivery.ts`） | ① 系统级通道指令 `session.instructions.entry`（key=qq）注入 `<context key=qq>`（不入用户消息历史；旧引擎回落 context hook，再回落 prompt 尾注 `QQ_LIST_FORMAT_HINT`）；② 出站 Markdown 围栏归一；③ 行首有序列表 `N.␣` → `N、` 平面化（代码围栏内不改、幂等）与纯文本降级剥离交互标签（`notices.ts`）。 |
 | 脱敏与共用工具 | 出站文本统一 `redactSecrets`（掩 token/密钥）；`core/outbound-sanitize.ts` 清洗出站文本残留标记；`core/util.ts` 提供 `truncate` 等纯函数。 |
+| 文件标记统一兜底（`core/delivery.ts`、`core/send-media.ts`） | `deliver`/`safeDeliver` 出站统一调用 `extractSendFileMarkers` 剥离并发送 `QQ_SEND_FILE:` 标记行（覆盖镜像摘要、后台完成、steer 回传、重启/收割补投等非前台路径；前台直答在 bridge 先剥离）。围栏内与含反引号的说明行不识别；支持列表项前缀。文件失败只发干净原因提示，绝不把原始标记行发给用户；文件经 `sendLocalFileAiOnce` 与工具队列共享去重，发送成功后才占去重位（正文重试不重复发图）。提示词文案单源 `QQ_SEND_FILE_GUIDANCE_TEXT`（`qq-instructions` 与 `QQ_SEND_FILE_HINT` 共用，系统指令文本变更经 `entry.put` 覆盖存量会话） |
 | 受理回执 | 「✅ 已收到」短回执开关制：`QQ_ACK_RECEIPT` 开启才发（默认关）；队列回执「已排队」与 drain「开始执行队列」为功能性提示，drain 重入不重复发受理回执。 |
 
 ### 3.8 镜像与通知
@@ -586,7 +587,7 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 |---|---|
 | `index.ts` | bot 进程入口：抢实例锁 → 写心跳 → 连接检查（OpenCode 未就绪自动发现端口并重试）→ 装配角色 bridge 与网关 → 优雅关闭清理定时器；启动异常经 `formatStartupError` 写完整诊断 |
 | `config.ts` | 首启配置与凭据加载：先 `applyConfigOverlay`（`config.json`）再读 `.env`（`~/.openqq/.env`，或 cwd `.env` 兜底），仍无凭据时交互式扫码/问答引导写入；POSIX 目录权限 0700 |
-| `plugin-entry.ts` | OpenCode 插件入口（构建为 `dist/opencode-qqbot-plugin.js`）：经 `tool.transform` 在 `qq` 命名空间注册一等工具 `qq.send_file`（入参 `path`、`caption`）与 `qq.recall_message`（入参 `message_id` 或 `last` 1 至 5，二选一）；启动时触发看门狗任务自愈（只修不装）并拉起/接管插件巡检；按周期续租（`service` 优先让贤）；unload 绝不杀 bot；`QQ_EVENT_PROBE` 事件探针按需落事件诊断 |
+| `plugin-entry.ts` | OpenCode 插件入口（构建为 `dist/opencode-qqbot-plugin.js`）：经 `tool.transform` 在 `qq` 命名空间注册直调工具 `qq_send_file`（`options:{namespace:"qq", codemode:false}`，入参 `path`（含 description）与 `caption`）与 `qq_recall_message`（入参 `message_id` 或 `last` 1 至 5，二选一，同为 `codemode:false`）；启动时触发看门狗任务自愈（只修不装）并拉起/接管插件巡检；按周期续租（`service` 优先让贤）；unload 绝不杀 bot；`QQ_EVENT_PROBE` 事件探针按需落事件诊断 |
 | `cli/openqq-main.ts` | 统一运维 CLI（产物 `dist/openqq-cli.js`，命令 `openqq`）：`restart [--force] [--timeout-min]`、`stop [--timeout-min]`、`gateway-drop [--wait-sec]`（经文件请求队列演练断线并在统一日志核对重连就绪，两次至少间隔 10s）、`service install\|uninstall [--stop-bot]\|status [--interval-min N]`、`watchdog --once\|--loop` |
 | `cli/watchdog-main.ts` | 独立看门狗进程入口（产物 `dist/openqq-watchdog.js`）：`--once` 单次巡检或 `--loop` 常驻循环（按 `--interval-min` 周期），经选主租约后调 `superviseOnce` |
 | `cli/service-main.ts` | 自启注册器：win32 生成 schtasks XML（Task XML 注册），linux 生成 systemd user service+timer，darwin 生成 launchd plist；三平台生成器纯函数可测；提供任务自愈（只修不装）与状态检查（注册项指向失效即 FAIL） |

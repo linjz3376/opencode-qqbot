@@ -175,26 +175,37 @@ export default Plugin.define({
         editor.add({
           name: "send_file",
           description:
-            "把本机文件/图片发送到当前会话绑定的 QQ 用户。path=本机绝对路径（须在发送白名单内，默认 QQ 图片缓存目录、bot 工作目录与数据目录 ~/.openqq，QQ_SEND_EXTRA_ROOTS 可扩）。失败返回精确原因（含白名单根目录/拒识类型），修正后可重试；相同文件重复调用自动去重。",
+            "把本机图片/文件发送到当前会话绑定的 QQ 用户（模型直接函数调用本工具，入参 JSON 对象）。path 必须为本机已存在的绝对路径（Windows 形如 C:\\Users\\...），默认白名单根：QQ 图片缓存、bot 工作目录、数据目录 ~/.openqq（QQ_SEND_EXTRA_ROOTS 可扩），单文件 ≤20MB。文件检查与发送由 bot 在本机执行并返回精确原因（含白名单根/拒识类型），修正后可重试；相同文件近期重复调用自动去重。请勿在 execute/CodeMode 脚本里自行 import fs/statSync 预检文件（CodeMode 不提供 Node fs 会误判不可读），调用本工具后也不要再用 QQ_SEND_FILE 文本标记重复发送同一文件。",
           input: {
             type: "object",
-            properties: { path: { type: "string" }, caption: { type: "string" } },
+            properties: {
+              path: {
+                type: "string",
+                description: "本机绝对路径（Windows 盘符路径，形如 C:\\Users\\linjz\\.openqq\\report.png；不要传相对路径、外层引号或 /c/ Unix 挂载路径）。jpg/jpeg/png/gif/webp/bmp 按图片发送，mp4/mov 等按视频，其余按文件发送",
+              },
+              caption: {
+                type: "string",
+                description: "可选备注（仅记录入队元数据，不随媒体气泡发送；图片说明文字请写在正常文字回复里）",
+              },
+            },
             required: ["path"],
             additionalProperties: false,
           },
-          options: { namespace: "qq", codemode: true },
+          // 必须显式 codemode:false：宿主 deH=(codemode!==false)，否则进 CodeMode 目录、不进模型直调工具清单
+          // （options.namespace="qq" + name="send_file" 时宿主有效直调 id = "qq_send_file"，与提示词一致）。
+          options: { namespace: "qq", codemode: false },
           execute: async (input, context) => ({ content: await executeQQSendFile(input as { path: string; caption?: string }, context) }),
         })
         editor.add({
           name: "recall_message",
           description:
-            "撤回机器人自己发到当前会话 QQ 用户的消息（平台时限：发出超过 2 分钟的不可撤回）。二选一：message_id=被撤回消息的 id（用户长按引用机器人消息时，提示里有一行 [message_id: …]）；last=撤回最近 N 条（1 至 5）。只能撤回本机器人发给该用户的消息。",
+            "撤回机器人自己发到当前会话 QQ 用户的消息（模型直接函数调用本工具；平台时限：发出超过 2 分钟的不可撤回）。二选一：message_id=被撤回消息的 id（用户长按引用机器人消息时，提示里有一行 [message_id: …]）；last=撤回最近 N 条（1 至 5）。只能撤回本机器人发给该用户的消息。",
           input: {
             type: "object",
             properties: { message_id: { type: "string" }, last: { type: "integer", minimum: 1, maximum: 5 } },
             additionalProperties: false,
           },
-          options: { namespace: "qq", codemode: true },
+          options: { namespace: "qq", codemode: false },
           execute: async (input, context) => ({ content: await executeQQRecall({ message_id: input.message_id, last: input.last }, context) }),
         })
       }).catch((error) => {

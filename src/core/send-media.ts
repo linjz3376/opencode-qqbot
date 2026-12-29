@@ -1,5 +1,5 @@
 // @input:  ../qq/transport (uploadQQMedia/sendQQMediaMessage) + ../qq/api (MediaFileType), ../qq/types, node:fs/path
-// @output: isAllowedSendPath, fileTypeForPath, extractSendFileMarkers, sendLocalFile, MAX_SEND_BYTES
+// @output: isAllowedSendPath, fileTypeForPath, extractSendFileMarkers, sendLocalFile, sendLocalFileAiOnce, clearAiSendDedupeCache, QQ_SEND_FILE_GUIDANCE_TEXT, MAX_SEND_BYTES
 // @pos:    core - 本地文件/图片发送到 QQ（生态观察缺口 4：bot→QQ 发图，用户拍板双通道）
 //
 // 双通道：①AI 回复里的 `QQ_SEND_FILE: <路径>` 标记（bridge 拦截）② /send <路径> 指令。
@@ -72,18 +72,36 @@ export function fileTypeForPath(filePath: string): number {
   return MediaFileType.FILE
 }
 
-/** 从 AI 回复中提取 QQ_SEND_FILE 标记（整行，路径可带引号），返回剩余文本与路径列表 */
+/** AI 出站发文件指引单一文案源（供 qq-instructions 系统指令与 delivery prompt 兜底共用，杜绝两份硬编码漂移）。
+ *  与 plugin-entry 注册的 options:{namespace:"qq", codemode:false} 精确对齐：直调工具名恒为 qq_send_file。 */
+export const QQ_SEND_FILE_GUIDANCE_TEXT =
+  "发送本机文件/图片给 QQ 用户：直接调用工具 `qq_send_file`（入参 path=本机绝对路径，须在白名单内，默认 QQ 图片缓存目录、bot 工作目录与数据目录 `~/.openqq`，失败会返回精确原因可据以修正；文件检查与发送由 bot 在本机执行，不要在 execute/CodeMode 脚本里自行 import fs/statSync 预检）。该工具正常都在你的工具清单里；只有工具清单里确实没有 `qq_send_file` 时，才在回复最末尾独占一行顶格写 `QQ_SEND_FILE: <绝对路径>` 兜底（不要在正文、计划、总结里书写或讨论该标记格式）。"
+
+/**
+ * 从 AI 回复中提取 QQ_SEND_FILE 标记行（支持整行顶格或列表项前缀、路径可带引号），返回剩余文本与路径列表。
+ * 边界防误吃：代码围栏内与含反引号的行一律视为说明/示例，不识别为发送指令。
+ */
 export function extractSendFileMarkers(text: string): { text: string; paths: string[] } {
   const paths: string[] = []
   const lines = text.split("\n")
   const keep: string[] = []
+  let inFence = false
   for (const line of lines) {
-    const m = /^\s*QQ_SEND_FILE:\s*(.+?)\s*$/.exec(line)
-    if (m) {
-      paths.push(m[1].replace(/^"|"$/g, ""))
-    } else {
+    const t = line.trim()
+    if (t.startsWith("```") || t.startsWith("~~~")) {
+      inFence = !inFence
       keep.push(line)
+      continue
     }
+    if (!inFence) {
+      const m = /^\s*(?:[-*]\s+)?QQ_SEND_FILE:\s*(.+?)\s*$/.exec(line)
+      if (m && m[1] !== undefined && !m[1].includes("`")) {
+        const p = m[1].replace(/^"|"$/g, "").trim()
+        if (p) paths.push(p)
+        continue
+      }
+    }
+    keep.push(line)
   }
   return { text: keep.join("\n").replace(/\n{3,}/g, "\n\n").trim(), paths }
 }
@@ -153,4 +171,57 @@ export async function sendLocalFile(
   // 回执由传输层的发送成功监听登记进已发消息索引（与文字消息同一出口）：发出后 2 分钟内可按 id 撤回。
   await getTransport().sendQQMediaMessage(token, ctx, uploaded.file_info, name)
   return `已发送：${name}`
+}
+
+export interface SendLocalFileOnceResult {
+  detail: string
+  /** true=本次真实上传发送了媒体消息；false=命中近期去重未重复发送 */
+  sent: boolean
+  deduped: boolean
+}
+
+// AI 主动发文件的跨通道去重账（bot 进程内单例）：工具队列消费器与 QQ_SEND_FILE 标记兜底都在 bot 进程执行，
+// 共享同一 Map 可根治「模型既调了 qq_send_file 工具又在正文写标记导致同一张图发两遍」。
+// 窗口默认 10min（键含目标+mtime+size，文件内容更新即换键）；只在真实发送成功后记账，失败不占位允许立即重试。
+const AI_DEDUPE_WINDOW_MS = 10 * 60_000
+const aiRecentSends = new Map<string, number>()
+
+/** 测试/隔离用：清空 AI 跨通道去重内存账。 */
+export function clearAiSendDedupeCache(): void {
+  aiRecentSends.clear()
+}
+
+/** AI 发文件去重包装（仅供 AI 通道：工具队列与 QQ_SEND_FILE 标记使用；用户手动 /send 仍用 sendLocalFile 保证显式重发）。 */
+export async function sendLocalFileAiOnce(
+  ctx: MessageContext,
+  filePath: string,
+  deps: SendLocalFileDeps,
+  opts?: { windowMs?: number; now?: number },
+): Promise<SendLocalFileOnceResult> {
+  const windowMs = opts?.windowMs ?? AI_DEDUPE_WINDOW_MS
+  const now = opts?.now ?? Date.now()
+  for (const [k, at] of aiRecentSends) if (now - at >= windowMs || now < at) aiRecentSends.delete(k)
+  while (aiRecentSends.size > 1000) {
+    const oldest = aiRecentSends.keys().next().value
+    if (oldest === undefined) break
+    aiRecentSends.delete(oldest)
+  }
+  const normalized = normalizeLocalPath(filePath)
+  let key = ""
+  try {
+    const st = statSync(normalized)
+    const target = ctx.type === "group" && ctx.groupId ? `g:${ctx.groupId}` : `c:${ctx.userId}`
+    key = `${target}|${resolve(normalized)}|${st.mtimeMs}|${st.size}`
+  } catch {
+    key = "" // 文件暂不可读则交给 sendLocalFile 给出精确错误，不写去重账
+  }
+  if (key) {
+    const prev = aiRecentSends.get(key)
+    if (prev !== undefined && now >= prev && now - prev < windowMs) {
+      return { detail: `相同文件 ${basename(normalized)} 近期已发送，本次去重未重复发送`, sent: false, deduped: true }
+    }
+  }
+  const detail = await sendLocalFile(ctx, filePath, deps)
+  if (key) aiRecentSends.set(key, now)
+  return { detail, sent: true, deduped: false }
 }

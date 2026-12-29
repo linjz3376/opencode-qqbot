@@ -13,14 +13,15 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { dirname, join } from "node:path"
 import { storageRoot } from "./storage.js"
 import { findQQBinding } from "./send-requests.js"
+import { QQ_SEND_FILE_GUIDANCE_TEXT } from "./send-media.js"
 
 export const QQ_INSTRUCTION_KEY = "qq"
 
-/** 系统层指令正文（与 delivery.ts 两个 HINT 同语义，迁出 user 消息体）。 */
+/** 系统层指令正文（发文件指引与 delivery.ts QQ_SEND_FILE_HINT 共用 send-media.ts 同一常量源，迁出 user 消息体）。 */
 export const QQ_INSTRUCTION_TEXT = [
   "本对话经 QQ 渲染：",
   "- 输出格式：用「1、2、3、」顿号或「-」无序列表代替 markdown 有序列表，避免表格；代码块不受影响可正常使用。",
-  "- 发送本机文件/图片给 QQ 用户：优先调用 qq_send_file 工具（若工具清单提供，失败会返回精确原因可据以修正）；无该工具时，在回复末尾独立一行写 `QQ_SEND_FILE: <绝对路径>`（路径须在发送白名单内，默认 QQ 图片缓存目录、bot 工作目录与数据目录 ~/.openqq）。",
+  `- ${QQ_SEND_FILE_GUIDANCE_TEXT}`,
 ].join("\n")
 
 export interface QQBinding {

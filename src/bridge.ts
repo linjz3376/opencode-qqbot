@@ -107,7 +107,7 @@ import {
 } from "./core/queue-view.js"
 import { messageFingerprint } from "./core/inbound-dedupe.js"
 import { isPidAlive } from "./core/watchdog.js"
-import { extractSendFileMarkers, sendLocalFile } from "./core/send-media.js"
+import { extractSendFileMarkers, sendLocalFileAiOnce } from "./core/send-media.js"
 import { startSendRequestConsumer } from "./core/send-requests.js"
 import { startRecallRequestConsumer, tryRecallSentMessage } from "./core/recall-requests.js"
 import { getSentIndex, recordSentReceipt, sentTargetOf } from "./core/sent-index.js"
@@ -1117,7 +1117,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   }
 
   const mirrorQuoteCache = new WeakMap<MessageContext, { embedded: string | null; quoted: string | null }>()
-  /** 被引用的是机器人自己发的消息时附一行消息 id——撤回工具 qq.recall_message 的入参。 */
+  /** 被引用的是机器人自己发的消息时附一行消息 id——撤回工具 qq_recall_message（注册 namespace=qq, name=recall_message, codemode:false）的入参。 */
  function selfQuoteNote(ctx: MessageContext): string {
    return ctx.quotedSelfMessageId ? `[message_id: ${ctx.quotedSelfMessageId}]\n` : ""
  }
@@ -2772,10 +2772,11 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           const extracted = extractSendFileMarkers(replyText)
           for (const p of extracted.paths) {
             try {
-              const done = await sendLocalFile(ctx, p, {
+              const r = await sendLocalFileAiOnce(ctx, p, {
                 getToken: () => getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret),
               })
-              await safeDeliver(ctx, `📎 ${done}`)
+              // 跨通道去重命中（如模型已用 qq_send_file 工具发过同一文件）不再多发图片也不刷重复回执条
+              if (!r.deduped) await safeDeliver(ctx, `📎 ${r.detail}`)
             } catch (error) {
               await safeDeliver(ctx, `⚠️ 发送文件失败（${p}）：${error instanceof Error ? error.message : error}`)
             }

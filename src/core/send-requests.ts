@@ -14,7 +14,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
 import { storageRoot } from "./storage.js"
-import { normalizeLocalPath, sendLocalFile } from "./send-media.js"
+import { normalizeLocalPath, sendLocalFileAiOnce } from "./send-media.js"
 import { awaitResult, startRequestQueue, writeRequest } from "./request-queue.js"
 import type { MessageContext } from "../qq/types.js"
 
@@ -115,7 +115,7 @@ export function startSendRequestConsumer(opts: SendRequestConsumerOptions): () =
     }
   }
   const sendFile =
-    opts.sendFile ?? ((ctx: MessageContext, path: string) => sendLocalFile(ctx, path, { getToken: opts.getToken }))
+    opts.sendFile ?? (async (ctx: MessageContext, path: string) => (await sendLocalFileAiOnce(ctx, path, { getToken: opts.getToken })).detail)
 
   const stop = startRequestQueue<SendFileRequest>({
     dir,
