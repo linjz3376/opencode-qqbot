@@ -189,7 +189,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `/agents` | View or switch the agent |
 | `/rename <name>` | Rename the current session (local title only) |
 | `/progress` | Manual progress query: tool/failure stats and in-flight status (local event source, zero model calls) |
-| `/notify` | Background notification preference: view current mode, or set `quiet` (results & approvals only) / `normal` (default) / `verbose` / `reset` to global default |
+| `/notify` | Background notification preference (default pushes messages with no quiet hours): view current mode, or set `quiet` (manual mute: results & approvals only) / `normal` / `verbose` / `reset` to global default |
 | `/queue` | Busy queue: view / `clear` / `drop <n>` / `<text>` explicit enqueue (busy text messages pop a choice card first: merge into the running task or queue) |
 | `/ledger` | Ledger view: snapshot / `check` reconcile / `settle <suffix> confirm` manual settle (orphans and in-flight traceable) |
 | `/send <path>` | Send a file/image from an allowlisted directory to QQ |

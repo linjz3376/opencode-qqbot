@@ -190,7 +190,7 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 - `/history` 查看当前会话最近 N 轮历史（默认 3，最多 10）
 - `/send` 把白名单目录内的本地文件/图片发到 QQ
 - `/progress` 查询进度（工具调用/失败统计、忙闲状态，零模型调用）
-- `/notify` 后台通知偏好：查看当前模式，或设置 quiet 静默（只发结果与审批）/ normal 标准 / verbose 详细 / reset 恢复全局默认
+- `/notify` 后台通知偏好（默认推送、默认无免打扰）：查看当前模式，或设置 quiet 手动静音（只发结果与审批）/ normal 标准定时心跳 / verbose 详细 / reset 恢复全局默认
 - `/queue` 队列与台账派生视图；子命令 `all` / `clear` / `drop <编号>`；`/queue <文本>` 显式入队
 - `/ledger` 台账快照；子命令 `orphan` / `rejected` / `inflight` / `settled` / `<尾号>` 详情 / `check` / `settle <尾号> confirm`
 - `/goal` 引擎目标模式直通（设定/查状态/pause/resume/clear）

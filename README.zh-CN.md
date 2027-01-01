@@ -187,7 +187,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `/agents` | 查看或切换 Agent |
 | `/rename <名>` | 重命名当前会话（仅本地会话标题，不改服务端标题） |
 | `/progress` | 手动进度查询：工具调用/失败统计、当前在途状态（本地事件源，零模型调用） |
-| `/notify` | 后台通知偏好：查看当前模式，或设置 `quiet` 静默（只发结果与审批）/ `normal` 标准（默认）/ `verbose` 详细 / `reset` 恢复全局默认 |
+| `/notify` | 后台通知偏好（默认推送、默认无免打扰）：查看当前模式，或设置 `quiet` 手动静音（只发结果与审批）/ `normal` 标准（默认）/ `verbose` 详细 / `reset` 恢复全局默认 |
 | `/queue` | 忙碌队列：查看 / `clear` 清空 / `drop <编号>` 定点删除 / `<文本>` 显性入队（忙碌时文字消息默认先弹选择卡问并入还是排队） |
 | `/ledger` | 台账视图：快照 / `check` 对账会话历史 / `settle <尾号> confirm` 人工结清（孤儿与在途可追溯） |
 | `/send <路径>` | 把白名单目录内的文件/图片发到 QQ |

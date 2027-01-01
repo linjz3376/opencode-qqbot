@@ -847,7 +847,7 @@ export function buildHelpText(): string {
     "/history [N] - 查看当前会话最近 N 轮历史（默认 3，最多 10）",
     "/send <路径> - 把白名单目录内的文件/图片发到 QQ",
     "/progress - 手动进度查询（工具调用/失败统计、在途状态，本地事件源零模型调用）",
-    "/notify [quiet|normal|verbose|reset] - 后台通知偏好：查看当前模式 / 静默（只发结果与审批）/ 标准 / 详细 / 恢复全局默认",
+    "/notify [quiet|normal|verbose|reset] - 后台通知偏好（默认推送、默认无免打扰）：查看当前模式｜quiet 手动静音（只发结果与审批）｜normal 标准定时心跳｜verbose 详细｜reset 恢复默认",
     "/queue - 队列与台账对账视图；/queue all [页码] 全量；/queue clear 清空；/queue drop <编号> 定点删除；/queue <文本> 显式入队 FIFO（空闲即执行，忙时排队）",
     "/goal <目标> - 官方目标模式（引擎内置 v2.2.1+）；/goal 查状态；pause/resume/clear 控制",
     "/compact /redo /btw - 官方引擎端点直通（压缩会话 / 恢复撤销 / 侧问不写入历史）",
