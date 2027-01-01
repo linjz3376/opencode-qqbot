@@ -302,7 +302,17 @@ export function selectRideMsgId(
 
 export type OnSentMessage = (receipt: SentMessageReceipt) => void | Promise<void>
 
+/** 投递中止信号：调用方传入（如 /stop、回合被替换、会话已终态）；置真时投递立即放弃剩余通道尝试且不贴「未送达」条。 */
+class DeliveryCancelledError extends Error {
+  constructor() {
+    super("delivery cancelled by caller")
+    this.name = "DeliveryCancelledError"
+  }
+}
+
 export interface DeliveryContentOptions {
+  /** 可选投递取消闸：每次通道尝试前与取 token 后复查（过程通知用于 /stop、回合已结束或已换回合时放弃投递） */
+  cancelled?: () => boolean
   /** 仅加到第 2 片及后续分片；切分后添加，保证身份标记不会留在上一片。 */
   continuationPrefix?: string
   /** 可选 QQ 内联键盘：单条发送（走被动优先与主动降级）；带键盘的 markdown 被拒时自动回退不带键盘的纯文本 */
@@ -448,6 +458,7 @@ export function createDelivery(
   ): Promise<boolean> {
     // 出站推送门（design §3.4，owner 2026-11-14 会话隔离裁定）：QQ 窗只呈现当前绑定
     // 会话——锚定会话≠当前绑定即不推（结果已入锚定会话历史，可经历史/桌面端回读）。
+    if (content?.cancelled?.()) return false
     if (ctx.anchorSessionId && pushGate && !pushGate(ctx.userId, ctx.anchorSessionId)) {
       console.log(
         `[push-gate] 出站拦截：绑定已切走 anchor=${ctx.anchorSessionId.slice(0, 12)}… user=${ctx.userId.slice(0, 8)}… chars=${text.length}`,
@@ -489,6 +500,11 @@ export function createDelivery(
       }
       return true
     } catch (error) {
+      if (error instanceof DeliveryCancelledError) {
+        releaseDeliveryAttempt(ctx.userId, text, now)
+        if (hadNotice) undelivered.add(ctx.userId)
+        return false
+      }
       if (error instanceof PartialReplyError) {
         partialFailures.add(ctx)
         console.error(
@@ -524,6 +540,7 @@ export function createDelivery(
       )
     } else if (ctx.msgId) {
       try {
+        if (content?.cancelled?.()) throw new DeliveryCancelledError()
         await sendReply(ctx, text, onSent, content)
         return
       } catch (error) {
@@ -543,7 +560,7 @@ export function createDelivery(
     const rideMsgId = selectRideMsgId(lastCtx.get(ctx.userId), ctx, Date.now(), resolveRideWindowMs(ctx))
     if (rideMsgId) {
       try {
-        const rideReceipts = await sendActive(ctx, text, rideMsgId, content?.keyboard)
+        const rideReceipts = await sendActive(ctx, text, rideMsgId, content?.keyboard, content?.cancelled)
         passiveLimiter.record(rideMsgId)
         for (const receipt of rideReceipts) {
           recordSent(scopeKeyOf(ctx), text, receipt)
@@ -551,7 +568,8 @@ export function createDelivery(
         }
         console.log(`[bridge] 主动降级已骑被动窗口 msgId=${rideMsgId}，省一次主动配额`)
         return
-      } catch {
+      } catch (err) {
+        if (err instanceof DeliveryCancelledError) throw err
         console.log("[bridge] 骑被动窗口失败（窗口可能已过），回落真主动消息")
       }
     }
@@ -575,7 +593,8 @@ export function createDelivery(
       }
       throw new Error("主动消息已达 QQ 官方日上限，本条无法送达")
     }
-    const activeReceipts = await sendActive(ctx, text, undefined, content?.keyboard)
+    if (content?.cancelled?.()) throw new DeliveryCancelledError()
+    const activeReceipts = await sendActive(ctx, text, undefined, content?.keyboard, content?.cancelled)
     for (const receipt of activeReceipts) {
       recordSent(scopeKeyOf(ctx), text, receipt)
       await emitSent(onSent, receipt)
@@ -607,6 +626,7 @@ export function createDelivery(
     text: string,
     passiveMsgId?: string,
     keyboard?: InlineKeyboard,
+    cancelled?: () => boolean,
   ): Promise<SentMessageReceipt[]> {
     // 分钟维节流（官方 20 条/分钟，2026-11-18 严格官方化）：滚动窗满 → 睡到窗口滑动再发。
     // 骑被动窗口的投递（passiveMsgId 非空）平台按被动计，不占主动分钟窗。
@@ -618,6 +638,7 @@ export function createDelivery(
       }
     }
     const token = await getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret)
+    if (cancelled?.()) throw new DeliveryCancelledError()
     const seq = getTransport().getNextMsgSeq(passiveMsgId ?? "")
     const isGroup = ctx.type === "group" && ctx.groupId
     // 主动 markdown 同样走围栏归一（与被动回复同口径，防未闭合/空围栏对渲染成空卡片）
@@ -639,8 +660,10 @@ export function createDelivery(
       const r = await getTransport().sendC2CMessage(token, ctx.userId, mdText, passiveMsgId, seq, true, keyboard)
       return record(r)
     } catch (error) {
+      if (error instanceof DeliveryCancelledError) throw error
       console.error("[bridge] 主动 markdown 发送失败，回退纯文本:", error)
     }
+    if (cancelled?.()) throw new DeliveryCancelledError()
     if (isGroup) {
       const r = await getTransport().sendGroupMessage(token, ctx.groupId!, text, passiveMsgId, seq, false)
       return record(r)
@@ -661,6 +684,7 @@ export function createDelivery(
     if (content?.keyboard) {
       const mdText = normalizeOutboundMarkdown(text)
       const seq = getTransport().getNextMsgSeq(ctx.msgId ?? "")
+      if (content?.cancelled?.()) throw new DeliveryCancelledError()
       const r =
         ctx.type === "group" && ctx.groupId
           ? await getTransport().sendGroupMessage(accessToken, ctx.groupId, mdText, ctx.msgId, seq, true, content.keyboard)
@@ -673,6 +697,7 @@ export function createDelivery(
       if (ctx.msgId) passiveLimiter.record(ctx.msgId)
       return
     }
+    if (content?.cancelled?.()) throw new DeliveryCancelledError()
     // J-轻：伪流式错峰（多片时隔 300ms 逐段到达）。每片成功立即登记，后续片失败
     // 也不丢已发片的引用缓存/摘要锚点；严禁等整批成功后才补记。
     const result = await replyToQQ(accessToken, ctx, text, {

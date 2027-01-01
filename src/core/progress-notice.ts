@@ -21,6 +21,12 @@ export interface ProgressNoticeClock {
   anchor: string
   /** 当前车道：决定卡片标题与完成去向文案 */
   lane: ProgressLane
+  /** 回合代次：beginProgressTurn 自增；在飞投递的 finish 只有代次未变才写回计数（防跨回合污染） */
+  gen: number
+  /** 是否正处于 question 工具挂起（纳入 waiting，避免每轮 waiting 翻转） */
+  questionWaiting: boolean
+  /** 连续投递失败次数：退避 1m → 5m → 15m（瞬时抖动快恢复，持久故障/配额耗尽不空耗） */
+  failStreak: number
   /** 回合真实起点（仅用于运行时间展示） */
   turnStartAt: number
   /** 用户上一条真实收到的过程消息完成投递时刻（只在 finish(sent=true) 更新，单调不减） */
@@ -60,6 +66,9 @@ export function createProgressNoticeClock(
     turnKey,
     anchor,
     lane,
+    gen: 0,
+    questionWaiting: false,
+    failStreak: 0,
     turnStartAt,
     lastNoticeAt: clockStartAt,
     lastAttemptAt: clockStartAt,
@@ -96,6 +105,8 @@ export function beginProgressTurn(
   clock.turnKey = turnKey
   clock.anchor = anchor
   clock.lane = lane
+  clock.gen += 1
+  clock.questionWaiting = false
   clock.turnStartAt = turnStartAt
   clock.lastProgressAt = stallStartAt
   clock.stallBaseAt = stallStartAt
@@ -143,9 +154,10 @@ export function setProgressWaiting(clock: ProgressNoticeClock, waiting: boolean,
 export function tryBeginProgressNotice(clock: ProgressNoticeClock, nowMs: number, heartbeatMs: number, retryMs = 60_000): boolean {
   if (clock.inFlight || clock.waiting) return false
   if (nowMs - clock.lastNoticeAt < heartbeatMs) return false
-  if (nowMs - clock.lastAttemptAt < retryMs) return false
+  const backoffMs = clock.failStreak >= 3 ? heartbeatMs : clock.failStreak === 2 ? 5 * 60_000 : retryMs
+  if (nowMs - clock.lastAttemptAt < backoffMs) return false
   clock.inFlight = true
-  clock.lastAttemptAt = nowMs
+  clock.lastAttemptAt = Math.max(clock.lastAttemptAt, nowMs)
   return true
 }
 
@@ -159,10 +171,22 @@ export function finishProgressNotice(
   toolCalls: number,
   sent: boolean,
   nowMs: number,
+  forGen?: number,
+  aborted = false,
 ): void {
   clock.inFlight = false
-  if (!sent) return
-  clock.lastNoticeAt = nowMs
+  // 投递被取消（/stop、回合结束、已换回合）不算网关失败：不推 lastNoticeAt、不加退避、不动计数
+  if (aborted) return
+  const sameTurn = forGen === undefined || clock.gen === forGen
+  if (!sent) {
+    if (sameTurn) clock.failStreak += 1
+    return
+  }
+  // 旧回合在飞简报即便晚到，用户确实收到了：lastNoticeAt 仍单调推进守住「距上一条已收消息 ≥15m」
+  clock.lastNoticeAt = Math.max(clock.lastNoticeAt, nowMs)
+  // 但回合内计数/停滞额度/零进展段只属原代次：跨代次的迟到 finish 绝不写回新回合
+  if (!sameTurn) return
+  clock.failStreak = 0
   clock.prevToolCalls = toolCalls
   if (kind === "stall") {
     clock.stallCount += 1

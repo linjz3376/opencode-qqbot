@@ -173,7 +173,14 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
   // interrupted）清除。登记处的文件格式与读写都在 core/external-turns.ts，空闲判据从那里读。
   // 已知边界：QQ 回合结束后有 5 秒解锁宽限，宽限内起跑的外部回合不记（与 QQ 回合分不开）。
   const externalTurns = deps.externalTurnLog ?? (deps.externalTurnsFile ? createExternalTurnLog(deps.externalTurnsFile) : undefined)
-  const EXTERNAL_ENDED = new Set(["session.execution.failed", "session.execution.interrupted"])
+    // 结束信号全集：含 session.idle（引擎回合空闲即终态信号，bgWait/steer 跟踪同口径）与 execution.succeeded——
+    // 必须立即清除外部在途（绝不让 idle/succeeded 落入下方「非开始事件刷新 lastActiveAt」分支白续 30 分钟 TTL）。
+    const EXTERNAL_ENDED = new Set([
+      "session.execution.succeeded",
+      "session.execution.failed",
+      "session.execution.interrupted",
+      "session.idle",
+    ])
   const EXTERNAL_ACTIVE = new Set(["session.execution.started", "session.step.started", "session.tool.called"])
   function markExternal(sessionId: string): void {
     if (externalTurns?.mark(sessionId)) {
@@ -230,7 +237,7 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
           // 外部回合在途登记与镜像开关无关：忙时判定与空闲判据都读它
           trackExternalTurn(sessionId, ev.type)
           if (ev.type === "session.execution.succeeded" && !mirrorState.enabled) {
-            clearExternal(sessionId)
+            // trackExternalTurn 已在上方同步清外部在途记录，此处只结束分发
             return
           }
           if (!mirrorState.enabled) return
@@ -242,7 +249,9 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
             console.log(`[mirror] 跳过：QQ/steer 回合在途（由直答或 steer 跟踪回传）session=${sessionId}`)
             return
           }
-          void mirrorTurn(sessionId).finally(() => clearExternal(sessionId))
+          // 外部标记已在上方 trackExternalTurn 同步清除（不等镜像摘要重试与投递完成），
+          // 此处也不再 finally clear：防止镜像慢投递期间用户开始了新外部回合，被迟到的 finally 误清新回合标记。
+          void mirrorTurn(sessionId)
         }),
       )
       added++

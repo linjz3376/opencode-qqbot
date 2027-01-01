@@ -662,6 +662,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   // 三车道过程通知「每回合一钟」（core/progress-notice）：QQ 前台 / QQ 后台 / 外部 / 并入共用同一份节拍状态，
   // 归属回合而非车道——前台转后台、外部被并入时随会话迁移不归零，保证同会话任意两条过程消息间隔不小于心跳周期。
   const progressClocks = new Map<string, ProgressNoticeClock>()
+  // 精确的前台在管回合句柄（sessionId -> 当前前台回合）：只供统一过程通知选目标，不混入 busyUsers（避免污染队列 lane 桶与 reaper）
+  const activeFgBySession = new Map<string, { sessionId: string; msgId: string; userId: string; promptId: string; at: number }>()
   // 统一调度车道的指纹采样间隔：与后台逐分钟轮询同粒度（每会话每分钟至多一次窗口拉取）
   const PROGRESS_SAMPLE_MS = 60_000
   const callCache = new Map<string, string>()              // callID -> 命令摘要（⚠️ 上下文用）
@@ -1127,7 +1129,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           lastNoticeKind = kind
         }
         // 过程通知的等待判据按会话过滤（同会话所有绑定用户的审批/表单槽 + question 由 classifyBgTurn 的 kind 已覆盖），不改动判死用的 kind
-        const noticeWaitUser = probe.runningTools.includes("question") || usersOfSession(sessionId).some((uid) => {
+        const runningDetailsForNotice = collectRunningToolDetails(msgs, promptId, baseline)
+        const noticeWaitUser = runningDetailsForNotice.some((d) => d.tool === "question") || usersOfSession(sessionId).some((uid) => {
           const p = perm.getPending(uid)
           if (p && (!p.request.sessionID || p.request.sessionID === sessionId)) return true
           const f = formBridge.getPending(uid)
@@ -1165,7 +1168,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
                 lastProgressNoticeAt: noticeClock.lastNoticeAt,
                 stallBaseAt: noticeClock.stallBaseAt,
                 stallCount: noticeClock.stallCount,
-                hasRunningTool: probe.runningTools.length > 0,
+                hasRunningTool: runningDetailsForNotice.length > 0,
                 heartbeatMs: BG_HEARTBEAT_MS,
                 stallFirstMs: STALL_FIRST_NUDGE_MS,
                 stallIntervalMs: STALL_NUDGE_INTERVAL_MS,
@@ -1173,9 +1176,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
               })
           if (decision !== "none") {
             // 参数在 tryBegin 之前备好：tryBegin 只置 inFlight/lastAttemptAt 不动这些字段；tryBegin 后下一行立即进 try
-            const runningDetails = collectRunningToolDetails(msgs, promptId, baseline)
+            const runningDetails = runningDetailsForNotice
             const metrics = progressMetricsOf(msgs, promptId, baseline, progressPattern)
-            const box = { guide: false, sent: false }
+            const box = { guide: false, sent: false, gen: noticeClock.gen, aborted: false }
             if (tryBeginProgressNotice(noticeClock, now, BG_HEARTBEAT_MS, PROGRESS_RETRY_MS)) {
               try {
                 box.guide = beginGuideIfNeeded(ctx.userId)
@@ -1196,10 +1199,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
                 })
                 const noticeText = formatLongTaskProgressNotice(plan.params) + (plan.guideLine ? `\n${plan.guideLine}` : "")
                 console.log(`[bridge] 后台过程简报 kind=${decision} session=${sessionId} stallCount=${noticeClock.stallCount} tools=${probe.runningTools.join(",")} toolsCount=${metrics.toolCalls} guide=${plan.includedGuide}`)
-                box.sent = await deliverBgNotice(ctx, sessionId, noticeText, { muteButton: true })
+                box.sent = await deliverBgNotice(ctx, sessionId, noticeText, {
+                  muteButton: true,
+                  shouldCancel: () => cancelled || finished || noticeClock.gen !== box.gen,
+                })
               } finally {
                 guideInFlight.delete(ctx.userId)
-                finishProgressNotice(noticeClock, decision, metrics.toolCalls, box.sent, Date.now())
+                box.aborted = cancelled || finished || noticeClock.gen !== box.gen
+                finishProgressNotice(noticeClock, decision, metrics.toolCalls, box.sent, Date.now(), box.gen, box.aborted)
                 if (box.guide && box.sent) noticeOnboarding.markGuideShown(ctx.userId)
               }
             }
@@ -1628,6 +1635,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   // 每会话每轮至多一个目标（前台 > 并入 > 外部，后台会话一律归 bgWait）。最后一环防双发由 tryBeginProgressNotice
   // 在同步段内原子完成（检查 inFlight/等待/15 分钟间隔 → 占位 → 推进 lastNoticeAt），网络 await 后不再重读旧钟写入。
   type ProgressLaneTarget = {
+    /** 被动回复锚用本条消息 id（前台/并入取本条账 id；外部为 "" 不借用无关消息） */
+    msgId: string
     /** 回合身份：区分「同回合换车道」与「新回合」，只有同 turnKey 才沿用零进展段与计数 */
     turnKey: string
     lane: ProgressLane
@@ -1651,19 +1660,15 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
 
   function progressLaneTargets(): ProgressLaneTarget[] {
     // 零 IO 快筛：内存无任何在途迹象（空闲常态）时不读台账磁盘
-    if (busyUsers.size === 0 && steerWatches.size === 0 && externalTurns.list().length === 0) return []
+    if (activeFgBySession.size === 0 && steerWatches.size === 0 && externalTurns.list().length === 0) return []
     const pending = inflight.pending().filter((e) => e.state === "inflight" && e.sessionId)
     const bySid = new Map<string, ProgressLaneTarget>()
-    // 1) 前台：lane 在忙 + 已落 promptId + 非并入条目 + 归属本进程；同会话多条账只取最新一条（防双目标换钟风暴）
-    for (const e of pending) {
-      const sid = e.sessionId!
-      if (!e.promptId || e.steeredAt !== undefined || bgWaits.has(sid) || progressHandoffSessions.has(sid)) continue
-      if (!busyUsers.has(laneOf(e.userId, sid))) continue
-      if (e.ownerPid !== undefined && e.ownerPid !== process.pid) continue
-      const cur = bySid.get(sid)
-      if (!cur || e.at > cur.turnStartAt) {
-        bySid.set(sid, { turnKey: e.promptId, lane: "fg", sessionId: sid, userId: e.userId, promptId: e.promptId, baseline: e.at, anchor: e.promptId, turnStartAt: e.at })
-      }
+    // 1) 前台：精确的前台句柄表（handleMessage onAccepted 注册、finally 按身份摘除），与 busyUsers/队列桶零耦合
+    for (const f of activeFgBySession.values()) {
+      const sid = f.sessionId
+      if (!f.promptId || bgWaits.has(sid) || progressHandoffSessions.has(sid)) continue
+      const ownMsgId = f.msgId && !f.msgId.startsWith("redispatch-") ? f.msgId : ""
+      bySid.set(sid, { turnKey: f.promptId, msgId: ownMsgId, lane: "fg", sessionId: sid, userId: f.userId, promptId: f.promptId, baseline: f.at, anchor: f.promptId, turnStartAt: f.at })
     }
     // 2) 并入回合（steer 并入外部/他端在途回合，无前台车道时）：取本批最后一条 steered 条目作窗口锚（与 steerCompletion 的 lastUser 口径一致）
     const steerBest = new Map<string, (typeof pending)[number]>()
@@ -1675,7 +1680,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       if (!prev || (e.steeredAt ?? 0) > (prev.steeredAt ?? 0)) steerBest.set(sid, e)
     }
     for (const [sid, e] of steerBest) {
-      bySid.set(sid, { turnKey: `steer@${e.promptId}`, lane: "steered", sessionId: sid, userId: e.userId, promptId: e.promptId!, baseline: e.steeredAt ?? e.at, anchor: `steer@${e.promptId}`, turnStartAt: e.steeredAt ?? e.at })
+      bySid.set(sid, { turnKey: `steer@${e.promptId}`, msgId: e.msgId && !String(e.msgId).startsWith("redispatch-") ? e.msgId : "", lane: "steered", sessionId: sid, userId: e.userId, promptId: e.promptId!, baseline: e.steeredAt ?? e.at, anchor: `steer@${e.promptId}`, turnStartAt: e.steeredAt ?? e.at })
     }
     // 3) 外部回合：只补尚无任何 QQ 车道接管的会话
     for (const r of externalTurns.list()) {
@@ -1683,7 +1688,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       if (bySid.has(sid) || bgWaits.has(sid) || progressHandoffSessions.has(sid)) continue
       const binding = sessions.all().find((s) => s.sessionId === sid)
       if (!binding) continue
-      bySid.set(sid, { turnKey: `ext@${r.since}`, lane: "external", sessionId: sid, userId: binding.userId, promptId: "", baseline: 0, anchor: `ext@${r.since}`, turnStartAt: r.since })
+      bySid.set(sid, { turnKey: `ext@${r.since}`, msgId: "", lane: "external", sessionId: sid, userId: binding.userId, promptId: "", baseline: 0, anchor: `ext@${r.since}`, turnStartAt: r.since })
     }
     return [...bySid.values()]
   }
@@ -1694,7 +1699,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     if (t.lane === "external") return externalTurns.list().some((r) => r.sessionId === t.sessionId)
     const entries = inflight.pending().filter((e) => e.sessionId === t.sessionId && e.state === "inflight" && e.promptId)
     if (!entries.some((e) => e.promptId === t.promptId)) return false
-    if (t.lane === "fg") return entries.some((e) => !e.steeredAt && busyUsers.has(laneOf(e.userId, t.sessionId)))
+    if (t.lane === "fg") return activeFgBySession.get(t.sessionId)?.promptId === t.promptId
     return true
   }
 
@@ -1720,15 +1725,15 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       const fsid = f ? (f as { form?: { sessionID?: string } }).form?.sessionID : undefined
       return Boolean(f && (!fsid || fsid === t.sessionId))
     })
-    setProgressWaiting(clock, permWaiting || formWaiting, Date.now())
+    setProgressWaiting(clock, permWaiting || formWaiting || clock.questionWaiting, Date.now())
     if (clock.waiting) return
     const profile = notifyPrefs.profileOf(t.userId)
     if (profile === "quiet" || routineNoticeSuppressed(profile, quietHoursSpec, Date.now())) return
-    // 2) 拉取窗口门：距上次采样满 60 秒（指纹粒度与后台一致）或已到发送点；其余直接返回（零网络 IO）
+    // 推送门预检：当前绑定已不是本会话时推送门必然拦截——直接跳过，不拉窗也不发起注定失败的投递（切回自动恢复）
+    if (!isBoundSession(t.userId, t.sessionId)) return
+    // 2) 拉取窗口门：只按采样周期（60s）拉窗口，不随失败后的 noticeDue 退化为 12s 高频拉窗
     const preNow = Date.now()
-    const sampleDue = isProgressSampleDue(clock, preNow, PROGRESS_SAMPLE_MS)
-    const noticeDue = preNow - clock.lastNoticeAt >= BG_HEARTBEAT_MS
-    if (!sampleDue && !noticeDue) return
+    if (!isProgressSampleDue(clock, preNow, PROGRESS_SAMPLE_MS)) return
     if (clock.inFlight) return
     const fetched = t.promptId
       ? fetchSessionWindow(client.session, t.sessionId, { promptId: t.promptId, baseline: t.baseline })
@@ -1745,12 +1750,21 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       if (ts.superseded && !steerActive) return
     }
     const runningDetails = runningToolDetailsIn(scope)
-    if (runningDetails.some((d) => d.tool === "question")) {
-      setProgressWaiting(clock, true, Date.now())
-      return
-    }
     const now = Date.now()
-    sampleProgressWindow(clock, progressFingerprintIn(scope), now)
+    const qNow = runningDetails.some((d) => d.tool === "question")
+    clock.questionWaiting = qNow
+    setProgressWaiting(clock, permWaiting || formWaiting || qNow, now)
+    if (clock.waiting) return
+    const fp = progressFingerprintIn(scope)
+    // 外部回合活跃续期：窗口观测到 running 工具（60 分钟豁免窗内）或指纹有进展即刷新 lastActiveAt，
+    // 防「静默长工具 >30m 无 SSE」被 TTL 误过期（连带 countInflight/laneBusy 假空闲）；耗尽豁免窗的疑似卡死工具不无限续。
+    if (t.lane === "external") {
+      const graceMs = resolveToolGraceMs(process.env.QQ_BG_TOOL_GRACE_MS)
+      const toolAliveInGrace = runningDetails.some((d) => d.startMs <= 0 || now - d.startMs <= graceMs)
+      const advanced = clock.lastFingerprint !== null && fp !== clock.lastFingerprint
+      if (toolAliveInGrace || advanced) externalTurns.mark(t.sessionId)
+    }
+    sampleProgressWindow(clock, fp, now)
     const decision = decideRoutineNotice({
       nowMs: now,
       lastProgressNoticeAt: clock.lastNoticeAt,
@@ -1765,7 +1779,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     if (decision === "none") return
     const commitNow = Date.now()
     const metrics = progressMetricsIn(scope, progressPattern)
-    const box = { guide: false, sent: false }
+    const box = { guide: false, sent: false, gen: clock.gen, turnKey: clock.turnKey, aborted: false }
+    const shouldStop = () => !progressTargetStillValid(t) || progressClocks.get(t.sessionId) !== clock || clock.gen !== box.gen || clock.turnKey !== box.turnKey
     if (tryBeginProgressNotice(clock, commitNow, BG_HEARTBEAT_MS, PROGRESS_RETRY_MS)) {
       try {
         box.guide = beginGuideIfNeeded(t.userId)
@@ -1789,10 +1804,11 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         console.log(
           `[bridge] 过程通知 lane=${t.lane} kind=${decision} session=${shortId(t.sessionId)} elapsedMin=${Math.round((commitNow - clock.turnStartAt) / 60_000)} running=${runningDetails.length}`,
         )
-        box.sent = await deliverBgNotice({ ...ctxForUser(t.userId), anchorSessionId: t.sessionId }, t.sessionId, text, { muteButton: true })
+        box.sent = await deliverBgNotice({ ...ctxForUser(t.userId), msgId: t.msgId, anchorSessionId: t.sessionId }, t.sessionId, text, { muteButton: true, shouldCancel: shouldStop })
       } finally {
         guideInFlight.delete(t.userId)
-        finishProgressNotice(clock, decision, metrics.toolCalls, box.sent, Date.now())
+        box.aborted = shouldStop()
+        finishProgressNotice(clock, decision, metrics.toolCalls, box.sent, Date.now(), box.gen, box.aborted)
         if (box.guide && box.sent) noticeOnboarding.markGuideShown(t.userId)
       }
     }
@@ -2464,7 +2480,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     //（复用既有 FIFO/单飞/在途账全链；msgId 空=主动通道投递，同 reaper 合成 ctx 先例）
     const actx: MessageContext = { ...ctxForUser(userId), msgId: "", content: buildAmendPrompt(entry.text, add) }
     watchLane(session.sessionId, userId)
-    msgQueue.push(activeLane, userId, session.sessionId, actx)
+    // 入队桶与 drainQueue 出队 lane 对齐（drainQueue 按 laneOf(userId, session.sessionId) 出队；null-lane 的 activeLane 为 "u|" 桶会永远取不到）
+    busyUsers.delete(laneOf(userId, session.sessionId))
+    msgQueue.push(laneOf(userId, session.sessionId), userId, session.sessionId, actx)
     console.log(`[bridge] amend 并入 user=${userId.slice(0, 8)}… lane=${shortId(session.sessionId)} msg=${shortId(entry.msgId)}`)
     // 5) 手动释放 lane + drain（bgWait 已 cancel，监督不会复活抢 lane）
     busyUsers.delete(activeLane)
@@ -2745,15 +2763,16 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     ctx: MessageContext,
     sessionId: string,
     text: string,
-    opts?: { muteButton?: boolean },
+    opts?: { muteButton?: boolean; shouldCancel?: () => boolean },
   ): Promise<boolean> => {
     try {
+      if (opts?.shouldCancel?.()) return false
       if (!resolveNotifyButtonsEnabled(process.env.QQ_NOTIFY_CARD_BUTTONS)) {
-        return await safeDeliver(ctx, text)
+        return await safeDeliver(ctx, text, undefined, opts?.shouldCancel ? { cancelled: opts.shouldCancel } : undefined)
       }
       const cardId = notifyCards.register({ userId: ctx.userId, sessionId, ctx })
       const keyboard = buildNotifyKeyboard(cardId, { muteButton: opts?.muteButton !== false })
-      return await safeDeliver(ctx, text, undefined, { keyboard })
+      return await safeDeliver(ctx, text, undefined, { keyboard, ...(opts?.shouldCancel ? { cancelled: opts.shouldCancel } : {}) })
     } catch (error) {
       console.warn("[notify-card] 后台通知投递异常（不影响监督）:", toErrorMessage(error))
       return false
@@ -3249,9 +3268,6 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         trackId = ctx.msgId || `redispatch-${sessionId}-${turnStart}`
         inflight.record({ msgId: trackId, userId: ctx.userId, sessionId, text: content.slice(0, 300), at: Date.now() })
         inflight.markStage(trackId, "dispatched", { sessionId })
-        // 与台账 sessionId 落账同一同步段补「用户|会话」busy 键（null-lane 首次解析场景，与 finally 双键删除对称；
-        // 放这里而非 getOrCreate 后立即加，避免附件下载 await 期间被 reaper 判「有键无账」清掉）
-        busyUsers.add(laneOf(ctx.userId, sessionId))
         console.log(`[journal] dispatch user=${ctx.userId.slice(0, 8)}… msg=${shortId(trackId)} sid=${shortId(sessionId)}`)
         let replyText: string
         {
@@ -3271,8 +3287,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           },
           // 修复⑧：受领即落台账锚点 + 本地闭合变量（前台超时转后台等待要带上）
           onAccepted: (info) => {
-            promptId = info.promptId
-            inflight.markPromptId(trackId, info.promptId)
+          promptId = info.promptId
+          inflight.markPromptId(trackId, info.promptId)
+          activeFgBySession.set(sessionId, { sessionId, msgId: trackId, userId: ctx.userId, promptId: info.promptId, at: turnStart })
             // DEF-20261118-P6 来源身份守卫：promptId=用户消息 id，入镜像 QQ 派发册——
             // 网关 RESUME 迟到重放的完成事件穿透时序锁后，仍被身份核对拦下（不重复摘要）。
             mirror.markQqPrompt(sessionId, info.promptId)
@@ -3508,6 +3525,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         // 会话隔离：释放本消息 lane；派发解析出的会话与锚定不同（null lane 新建会话）时一并释放
         busyUsers.delete(lane)
         if (sessionId && laneOf(ctx.userId, sessionId) !== lane) busyUsers.delete(laneOf(ctx.userId, sessionId))
+        // 只删自己注册的句柄：避免旧回合迟到的 finally 误删新回合注册项
+        if (sessionId && activeFgBySession.get(sessionId)?.msgId === trackId) activeFgBySession.delete(sessionId)
         // 忙时选择：回合真结束而用户还没点按钮才按排队放行；
         // D10：若本次退出是自 steer 并入接管且合并回合仍在途，任务并未结束——保留待选槽与按钮卡给 steer 跟踪器收口放行。
         if (!(selfSteerTakeoverExit && steerSessionActive(sessionId))) await releaseHeldAsQueued(lane)
