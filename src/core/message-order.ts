@@ -150,14 +150,14 @@ function nonEmptyStr(v: unknown): string | undefined {
 }
 
 function finiteStatus(v: unknown): number | undefined {
-  if (typeof v === "number" && Number.isFinite(v) && v > 0) return v
-  if (typeof v === "string" && /^\d{3}$/.test(v.trim())) return Number(v.trim())
+  if (typeof v === "number" && Number.isInteger(v) && v >= 100 && v <= 599) return v
+  if (typeof v === "string" && /^[1-5]\d{2}$/.test(v.trim())) return Number(v.trim())
   return undefined
 }
 
 /**
- * 从引擎 StructuredError（扁平 {type,message,status}、{data:{...}} 嵌套或字符串）提取可展示摘要。
- * 只取结构化字段与 response.body JSON 内层 error.message，绝不外抛 response.body 原文（防工作区元数据外泄）。
+ * 从引擎 StructuredError（扁平 {type,message,status}、{data:{...}} 嵌套、字符串 error 或字符串本身）提取可展示摘要。
+ * 只取结构化字段与 response.body JSON 内层 message，绝不外抛 response.body 原文（防工作区元数据外泄）。
  */
 export function structuredErrorInfo(err: unknown): StructuredErrorInfo {
   if (typeof err === "string") return err.trim() ? { message: err.trim() } : {}
@@ -168,7 +168,13 @@ export function structuredErrorInfo(err: unknown): StructuredErrorInfo {
   const topErr = recOf(r.error)
   const status = finiteStatus(r.status) ?? finiteStatus(data?.status) ?? finiteStatus(data?.statusCode) ?? finiteStatus(r.statusCode)
   const type = nonEmptyStr(r.type) ?? nonEmptyStr(r.name) ?? nonEmptyStr(data?.type)
-  let message = nonEmptyStr(r.message) ?? nonEmptyStr(data?.message) ?? nonEmptyStr(dataErr?.message) ?? nonEmptyStr(topErr?.message)
+  let message =
+    nonEmptyStr(r.message) ??
+    nonEmptyStr(data?.message) ??
+    nonEmptyStr(dataErr?.message) ??
+    nonEmptyStr(topErr?.message) ??
+    nonEmptyStr(r.error) ??
+    (data ? nonEmptyStr(data.error) : undefined)
   if (!message) {
     const resp = recOf(r.response)
     const body = resp ? resp.body : undefined
@@ -176,7 +182,7 @@ export function structuredErrorInfo(err: unknown): StructuredErrorInfo {
       try {
         const parsed = recOf(JSON.parse(body))
         const pErr = parsed ? recOf(parsed.error) : undefined
-        message = nonEmptyStr(pErr?.message) ?? (parsed ? nonEmptyStr(parsed.message) : undefined)
+        message = nonEmptyStr(pErr?.message) ?? (parsed ? nonEmptyStr(parsed.message) ?? nonEmptyStr(parsed.error) : undefined)
       } catch {
         /* 非 JSON 响应体忽略，绝不原文外抛 */
       }
@@ -209,7 +215,31 @@ function extractIdleTerminalFields(items: readonly MessageLike[]): TerminalOutco
       break
     }
   }
-  if (idleIdx < 0) return {}
+  if (idleIdx < 0) {
+    // 无 idle 行时仅认「末条 assistant 已被引擎标 finish=error（或末条即带 error 的 assistant）」的硬失败证据；
+    // 若其后已有更新的 assistant 推进（重试/换工具），不把早期瞬时错误误判为失败。
+    let lastAsstIdx = -1
+    for (let i = items.length - 1; i >= 0; i--) {
+      const m = items[i]!
+      if (m.type === "user") break
+      if (m.type === "idle") break
+      if (m.type === "assistant") {
+        lastAsstIdx = i
+        break
+      }
+    }
+    if (lastAsstIdx < 0) return {}
+    const lastAsst = items[lastAsstIdx]!
+    const isHardErr = lastAsst.finish === "error" || (lastAsst.error != null && lastAsstIdx === items.length - 1)
+    if (!isHardErr) return {}
+    const e = structuredErrorInfo(lastAsst.error)
+    const msg = e.message ?? (lastAsst.finish === "error" ? "模型本轮返回 finish=error（未附错误详情）" : undefined)
+    return {
+      ...(msg ? { errorMessage: msg } : {}),
+      ...(e.status !== undefined ? { errorStatus: e.status } : {}),
+      ...(e.type ? { errorType: e.type } : {}),
+    }
+  }
   const idleMsg = items[idleIdx]!
   const outcome = typeof idleMsg.outcome === "string" && idleMsg.outcome ? idleMsg.outcome : undefined
   if (outcome === "succeeded") return { outcome: "succeeded" }
@@ -248,14 +278,22 @@ function extractIdleTerminalFields(items: readonly MessageLike[]): TerminalOutco
  *    未终结窗口不回退，守住「调工具前导语工作稿不误投」边界。
  */
 function selectWindowText(items: readonly MessageLike[], hasIdle: boolean): { text: string; textCompleted: boolean } {
+  let lastIdleIdx = -1
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i]!.type === "idle") {
+      lastIdleIdx = i
+      break
+    }
+  }
   for (let i = items.length - 1; i >= 0; i--) {
     const m = items[i]!
     if (m.type !== "assistant" || hasToolPart(m)) continue
     const joined = assistantTextOf(m)
     if (joined) return { text: joined, textCompleted: Boolean(m.time?.completed) }
   }
-  if (hasIdle) {
-    for (let i = items.length - 1; i >= 0; i--) {
+  // 回退只扫最后一条 idle 之前的消息：绝不跨到该 idle 之后 synthetic 续跑段的进行中工具前导语。
+  if (hasIdle && lastIdleIdx > 0) {
+    for (let i = lastIdleIdx - 1; i >= 0; i--) {
       const m = items[i]!
       if (m.type !== "assistant") continue
       const joined = assistantTextOf(m)

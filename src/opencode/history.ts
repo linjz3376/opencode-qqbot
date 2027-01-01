@@ -127,9 +127,11 @@ export function renderHistory(messages: SessionMessage[], turns: number): string
 // 推送/渲染前调用，防止密码、token 随里程碑或历史外泄（2026-10-13 实测截图教训）。
 const SECRET_RE =
   /((?:password|passwd|secret|token|api[_-]?key|authorization|credential)["']?\s*[=:]\s*["']?(?:bearer\s+|basic\s+|token\s+)?)([^\s"']+)/gi
+// 独立 sk- 令牌（覆盖错误消息回显 "Incorrect API key provided: sk-..." 等未紧跟 =/: 的形态）
+const SK_TOKEN_RE = /\bsk-[A-Za-z0-9_-]{12,}/g
 
 export function redactSecrets(text: string): string {
-  return text.replace(SECRET_RE, "$1***")
+  return text.replace(SECRET_RE, "$1***").replace(SK_TOKEN_RE, "sk-***")
 }
 
 // 工具输入摘要：不同工具 input 字段不同，逐个降级猜测（与 bridge 里程碑共用思路）

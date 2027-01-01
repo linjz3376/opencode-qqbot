@@ -10,10 +10,12 @@ export type ProviderErrorKind = "billing" | "quota" | "auth" | null
 /** 分类：402/余额不足 → billing；429/usage limit/rate limit 限额频率 → quota；401/key 失效 → auth；其余 → null */
 export function classifyProviderError(message: string): ProviderErrorKind {
   const m = message.toLowerCase()
+  // 优先级：明确状态码/强鉴权特征 > 限额频率 > 弱余额词 > 弱 api key 词（防 401 文案含 rate limit 被误判限额、429 含 api key 被误判鉴权）
   if (/\b402\b|payment required|insufficient balance|余额不足|额度不足/i.test(m)) return "billing"
-  if (/\b429\b|too many requests|rate.?limit|usage.?limit|freelimit|free usage|gousagelimit|限流|频率限制|请求过于频繁/i.test(m)) return "quota"
+  if (/\b401\b|unauthorized|invalid.{0,20}(key|token)|鉴权|密钥错误/i.test(m)) return "auth"
+  if (/\b429\b|too many requests|\brate.?limit|\busage.?limit|freelimit|free usage|gousagelimit|insufficient_quota|exceeded.{0,30}\bquota\b|限流|频率限制|请求过于频繁/i.test(m)) return "quota"
   if (/insufficient|balance|余额|quota exceeded|credit/i.test(m)) return "billing"
-  if (/\b401\b|unauthorized|invalid.{0,20}(key|token)|鉴权|密钥错误|api.?key/i.test(m)) return "auth"
+  if (/api.?key/i.test(m)) return "auth"
   return null
 }
 

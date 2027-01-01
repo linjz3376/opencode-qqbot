@@ -749,8 +749,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     const MAX_RESUME = resolveResumeMax(process.env.QQ_BG_RESUME_MAX)
     let resumeCount = resumeCountInitial
     let cancelled = false
-    let cancelledByCaller = false // cancel() 主动取消/替换标记：与 cleanup() 内部 cancelled=true 区分，防 2s 宽限后补发
     let finished = false
+    let finishing = false // finish 同步重入闸（含 probe await 期间，并发 SSE/tick 不再同时进入）
+    let resuming = false // resumeDead 构造期防重入闸（发起续作后立即释放，不影响后续轮次监督新回合）
     let mergedFollow = false // D5：外部 steer 并入属同一执行续跑时，bgWait 跟随整段合并执行的首个 idle 而非误判接管
     const startedAt = Date.now()
     // 2026-11-09 修正：执行时长按「回合真实起点」展示（跨重启用台账 at），
@@ -771,149 +772,179 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     let probeFails = 0 // 服务不可达计数（≥5 一次性告警）
     let unreachableAlerted = false
 
+    const selfHandle: { cancel: (opts?: { rescueCompleted?: boolean }) => void } = { cancel: () => {} }
+
+    // 只注销「自己」：旧实例迟到的 cleanup 绝不删掉同会话新注册的 bgWait map 项（防新实例脱离 /stop/替换/收割豁免管理）
     const cleanup = (): void => {
       cancelled = true
       unsub()
       clearInterval(pollTimer)
       clearTimeout(giveupTimer)
-      bgWaits.delete(sessionId)
+      if (bgWaits.get(sessionId) === selfHandle) bgWaits.delete(sessionId)
       mirror.scheduleUnlock(sessionId)
     }
 
     /**
-     * 仅在「重挂/新回合替换」且旧窗口内确有自身 idle 终稿时做有归属抢救补投：
-     * - 必须 turn.hasIdle && turn.text（finalAnswerText 已封口在本 user 窗口内），严禁半路纯文本或跨回合文本冒名完成；
-     * - 先条件式 inflight.settle("answered") 且返回 true（原子赢得投递权）才发 QQ；若已被 /stop 等结清则 settle 返回 false 静默退出；
-     * - 未达到真完结则条件式 settle("superseded")（幂等，绝不覆盖已写入的 cancelled），只清账不发误导文案。
+     * 替换/重挂前对旧后台账的必达结算（绝不留下孤儿 in-flight）：
+     * - 不用本地 finished 提前退出（finished 可能与 finish 交错产生孤儿账），唯一投递仲裁是 inflight.settle 原子返回值；
+     * - 所有分支都必然执行一次 inflight.settle：ok 且有自身 idle 纯文本终稿 → settle("answered") 成功才抢救补投；
+     *   已落 idle 的失败/中止按 error/cancelled 真实原因销账（新消息已接管会话不另发文案）；其余 settle("superseded") 清账。
      */
     async function rescueCompletedOnReplace(tid: string): Promise<void> {
-      let rescuedText = ""
+      let probeMsgs: SessionMessage[] | undefined
       try {
-        const probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
-        if (finished) return
-        const turn = turnStateOf(probeMsgs, promptId, baseline, { allowNextTurnDone: false })
-        if (turn.hasIdle && turn.text && resolveTurnEndKind(turn) === "ok") rescuedText = turn.text
+        probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
       } catch {
-        rescuedText = ""
+        probeMsgs = undefined
       }
-      if (rescuedText) {
-        if (!inflight.settle(tid, undefined, "answered")) return // 账已被其他方结清（如 /stop）：不投递，防双发/后停误报
-        finished = true
-        mirror.scheduleUnlock(sessionId)
-        await safeDeliver(ctx, `📤 你发来新消息前，上一回合已完成，结果如下：\n\n${rescuedText}`).catch(() => {})
+      let reason: "answered" | "error" | "cancelled" | "superseded" = "superseded"
+      let rescuedText = ""
+      if (probeMsgs) {
+        const turn = turnStateOf(probeMsgs, promptId, baseline, { allowNextTurnDone: false })
+        const endKind = resolveTurnEndKind(turn)
+        if (turn.hasIdle && turn.text && endKind === "ok") {
+          reason = "answered"
+          rescuedText = turn.text
+        } else if (turn.hasIdle && endKind === "failed") {
+          reason = "error"
+        } else if (turn.hasIdle && endKind === "interrupted") {
+          reason = "cancelled"
+        }
+      }
+      if (!inflight.settle(tid, undefined, reason)) return // 账已被他方（/stop/finish）结清：不重复投递
+      finished = true
+      mirror.scheduleUnlock(sessionId)
+      if (reason === "answered" && rescuedText) {
+        await safeDeliver(ctx, redactSecrets(`📤 你发来新消息前，上一回合已完成，结果如下：\n\n${rescuedText}`)).catch(() => {})
         console.log(`[bridge] 替换前抢救：后台回合窗口含自身 idle 且已答，结果已补投 session=${sessionId}`)
-        return
       }
-      if (inflight.settle(tid, undefined, "superseded")) finished = true
     }
 
     /**
      * bgWait 取消入口：
-     * - 用户主动终止路径（/stop、/undo 经 abortOwnedTurns、/amend 回落）调无参 cancel()：只停监督/清定时器/放镜像锁，
-     *   绝不抢救补投也不碰台账（台账由调用方按 cancelled 结清）——根治 D1「/stop 后仍发已完成」。
-     * - 替换/重挂路径传 { rescueCompleted: true }：走 rescueCompletedOnReplace 的 hasIdle + settle 原子守卫抢救。
+     * - 无参 cancel()（/stop、/undo 经 abortOwnedTurns、/amend 回落）：停监督清定时器并放镜像锁，台账由调用方按 cancelled 结清；
+     * - 传 { rescueCompleted: true }（新消息替换/重挂）：cleanup 后由 rescueCompletedOnReplace 必达原子销账并仲裁是否补投。
      */
     const cancelBgWait = (opts?: { rescueCompleted?: boolean }): void => {
-      cancelledByCaller = true
       cleanup()
-      if (opts?.rescueCompleted && trackId && !finished) {
+      if (opts?.rescueCompleted && trackId) {
         void rescueCompletedOnReplace(trackId)
       }
     }
 
-    async function finish(kind: "done" | "giveup" | "superseded"): Promise<void> {
-      if (cancelled || finished) return
-      let doneProbeMsgs: SessionMessage[] | undefined
-      // 修复⑧防早交：SSE 完成/失败/中止事件可能早于 idle 落库或落在别回合——
-      // 先核实本回合窗口确已终结；非 done 终态先行结清，done 终态在落库宽限后以同一份窗口同时算销账原因与文案。
-      if (kind === "done") {
-        try {
-          const probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
-          doneProbeMsgs = probeMsgs
-          const steerActiveNow = steerSessionActive(sessionId)
-          const turn = turnStateOf(probeMsgs, promptId, baseline, { allowNextTurnDone: !steerActiveNow })
-          if (!mergedFollow && turn.anchored && turn.superseded && !steerActiveNow && isUnbrokenMergeContinuation(sessionId, promptId)) {
-            mergedFollow = true
-          }
-          if (mergedFollow) {
-            const mt = mergedTurnStateOf(probeMsgs, promptId, baseline)
-            if (!mt.hasIdle) {
-              console.log(`[bridge] 忽略他回合完成事件（外部合并执行尚未落 idle）session=${sessionId}`)
-              return
+    async function finish(kind: "done" | "giveup" | "superseded", signalType?: string): Promise<void> {
+      if (cancelled || finished || finishing) return
+      finishing = true
+      const signalKind: "failed" | "interrupted" | undefined =
+        signalType === "session.execution.failed" ? "failed" : signalType === "session.execution.interrupted" ? "interrupted" : undefined
+      try {
+        let effectiveKind = kind
+        let doneProbeMsgs: SessionMessage[] | undefined
+        // 修复⑧防早交：SSE 完成/失败/中止事件可能早于 idle 落库或落在别回合——先核实本回合窗口确已终结。
+        if (effectiveKind === "done") {
+          try {
+            const probeMsgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
+            doneProbeMsgs = probeMsgs
+            // probe await 后复查取消/并发完成态：已被取消则直接退出交取消方结算，不置 finished、不误跑 cleanup
+            if (cancelled || finished) return
+            const steerActiveNow = steerSessionActive(sessionId)
+            const turn = turnStateOf(probeMsgs, promptId, baseline, { allowNextTurnDone: !steerActiveNow })
+            if (!mergedFollow && turn.anchored && turn.superseded && !steerActiveNow && isUnbrokenMergeContinuation(sessionId, promptId)) {
+              mergedFollow = true
             }
-          } else {
-            if (turn.anchored && turn.superseded) return finish("superseded")
-            // 无 idle 有已完成纯文本=被杀回合实质已完（同防线 A）；未完成正文/纯工具导语不早交
-            if (turn.anchored && !turn.hasIdle && (!turn.text || !turn.textCompleted)) {
-              console.log(`[bridge] 忽略他回合完成事件（本后台回合尚未结束）session=${sessionId}`)
-              return
+            if (mergedFollow) {
+              const mt = mergedTurnStateOf(probeMsgs, promptId, baseline)
+              if (!mt.hasIdle) {
+                console.log(`[bridge] 忽略他回合完成事件（外部合并执行尚未落 idle）session=${sessionId}`)
+                return
+              }
+            } else {
+              if (turn.anchored && turn.superseded) {
+                effectiveKind = "superseded"
+              } else if (turn.anchored && !turn.hasIdle) {
+                // 无 idle 窗口：非失败信号时，只有「已完成纯文本 + 非尾部硬失败」才按被杀实质完成；SSE failed/interrupted 信号放行进终态按信号下限结算
+                const tailFailed = resolveTurnEndKind(turn) === "failed"
+                if (!signalKind && (!turn.text || !turn.textCompleted || tailFailed)) {
+                  console.log(`[bridge] 忽略他回合完成事件（本后台回合尚未结束）session=${sessionId}`)
+                  return
+                }
+              }
             }
+          } catch {
+            /* 探测失败落到既定收尾逻辑，终态以宽限后的窗口抓取为准；两次都失败时绝不销 answered */
           }
-        } catch {
-          /* 探测失败落到既定收尾逻辑，终态以宽限后的窗口抓取为准 */
         }
-      }
-      finished = true
-      if (kind !== "done") {
-        if (trackId) inflight.settle(trackId, undefined, kind === "giveup" ? "expired" : "superseded")
-      }
-      cleanup()
-      if (kind === "superseded") {
-        void drainQueue(ctx.userId, sessionId)
-        // 自 steer 并入仍在途：任务未死，是合并执行中，终稿由 steer 跟踪统一回传，不发误导性「打断请重发」。
-        if (steerSessionActive(sessionId)) {
-          console.log(`[bridge] 后台回合被自 steer 并入接管（合并终稿由 steer 跟踪统一回传）session=${sessionId}`)
+        finished = true
+        if (effectiveKind !== "done") {
+          const won = trackId ? inflight.settle(trackId, undefined, effectiveKind === "giveup" ? "expired" : "superseded") : true
+          cleanup()
+          if (!won) {
+            console.log(`[bridge] 后台 ${effectiveKind} 结清权已被他方取得，不投递 session=${sessionId}`)
+            return
+          }
+          void drainQueue(ctx.userId, sessionId)
+          if (effectiveKind === "superseded") {
+            if (steerSessionActive(sessionId)) {
+              console.log(`[bridge] 后台回合被自 steer 并入接管（合并终稿由 steer 跟踪统一回传）session=${sessionId}`)
+              return
+            }
+            console.log(`[bridge] 后台回合被同会话新输入接管（superseded）session=${sessionId}`)
+            await safeDeliver(ctx, "⚠️ 后台任务被同会话的新输入打断，未产出结果；如需结果请重新发送")
+            return
+          }
+          await safeDeliver(ctx, "⚠️ 后台任务 24 小时仍未完成，停止自动跟进；结果可随时用 /history 查询")
           return
         }
-        // DEF-qqbot-20261107-P2：后台等到的回合已被同会话新输入接管——任务已死，
-        // 明确交代而非沉默到 24 小时 giveup。
-        console.log(`[bridge] 后台回合被同会话新输入接管（superseded）session=${sessionId}`)
-        await safeDeliver(ctx, "⚠️ 后台任务被同会话的新输入打断，未产出结果；如需结果请重新发送")
-        return
-      }
-      if (kind === "giveup") {
-        void drainQueue(ctx.userId, sessionId)
-        await safeDeliver(ctx, "⚠️ 后台任务 24 小时仍未完成，停止自动跟进；结果可随时用 /history 查询")
-        return
-      }
-      // kind === "done"：SSE 完成事件后给最终消息落库留 2 秒余量，避免读到半截
-      await new Promise((r) => setTimeout(r, 2000))
-      if (cancelledByCaller) {
-        console.log(`[bridge] 后台完成投递宽限内已取消（不投递、不覆盖他方销账）session=${sessionId}`)
-        return
-      }
-      let msgs = doneProbeMsgs
-      try {
-        msgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
-      } catch (error) {
-        console.error("[bridge] 后台完成结果二次获取失败，使用完成前探测窗口兜底:", error)
-      }
-      try {
+        // kind === "done"：2 秒落库宽限内保留 bgWaits 注册（使 /stop、新消息替换能经 cancel 拿到本实例），宽限后再 cleanup
+        await new Promise((r) => setTimeout(r, 2000))
+        if (cancelled) {
+          console.log(`[bridge] 后台完成宽限内已取消（账由取消方结清，不投递）session=${sessionId}`)
+          return
+        }
+        let msgs = doneProbeMsgs
+        try {
+          msgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
+        } catch (error) {
+          console.error("[bridge] 后台完成结果二次获取失败，使用完成前探测窗口兜底:", error)
+        }
+        if (cancelled) return
         let text = ""
-        let endKind: "ok" | "failed" | "interrupted" = "ok"
+        let endKind: "ok" | "failed" | "interrupted"
         let errInfo: TurnOutcomeLike = {}
-        if (mergedFollow && msgs) {
+        let unreadable = false
+        if (!msgs) {
+          // 两次窗口抓取全失败且无探测快照：绝不销 answered 假绿，按 error 结清并提示先 /history 核实再决定是否重发
+          unreadable = true
+          endKind = signalKind ?? "failed"
+          errInfo = { errorMessage: "引擎暂时不可达，未能读取会话终稿明细" }
+        } else if (mergedFollow) {
           const mt = mergedTurnStateOf(msgs, promptId, baseline)
           text = mt.text
           endKind = resolveTurnEndKind(mt)
+          if (endKind === "ok" && signalKind) endKind = signalKind
           errInfo = { ...(mt.outcome !== undefined ? { outcome: mt.outcome } : {}), ...(mt.errorMessage ? { errorMessage: mt.errorMessage } : {}), ...(mt.errorStatus !== undefined ? { errorStatus: mt.errorStatus } : {}), ...(mt.errorType ? { errorType: mt.errorType } : {}) }
           if (mt.anchorUserId) mirror.markQqPrompt(sessionId, mt.anchorUserId)
-        } else if (msgs) {
+        } else {
           const t = turnStateOf(msgs, promptId, baseline, { allowNextTurnDone: !steerSessionActive(sessionId) })
-          // finalAnswerText 与 turnStateOf 锚定分支共用同一选取函数（结果恒等）；非锚定回落沿用 finalAnswerText 口径
           text = finalAnswerText(msgs, promptId, baseline)
           endKind = resolveTurnEndKind(t)
+          // SSE failed/interrupted 信号作为结局下限：窗口未显式落 idle outcome=succeeded 时采纳信号，杜绝无 idle 行失败被当完成
+          const explicitSuccess = t.hasIdle && t.outcome === "succeeded"
+          if (signalKind && !explicitSuccess && endKind === "ok") endKind = signalKind
           errInfo = { ...(t.outcome !== undefined ? { outcome: t.outcome } : {}), ...(t.errorMessage ? { errorMessage: t.errorMessage } : {}), ...(t.errorStatus !== undefined ? { errorStatus: t.errorStatus } : {}), ...(t.errorType ? { errorType: t.errorType } : {}) }
         }
         const reason = endKind === "failed" ? "error" : endKind === "interrupted" ? "cancelled" : "answered"
-        // 先原子销账赢得投递权再发 QQ：/stop 等并发方若已销账，settle 返回 false 立即静默退出，杜绝「已中止又报完成」双发
-        if (trackId && !inflight.settle(trackId, undefined, reason)) {
+        const won = trackId ? inflight.settle(trackId, undefined, reason) : true
+        cleanup()
+        if (!won) {
           console.log(`[bridge] 后台完成投递未赢得结清权（账已被他方结清），不投递 session=${sessionId}`)
           return
         }
         void drainQueue(ctx.userId, sessionId)
         let notice: string
-        if (endKind === "failed") {
+        if (unreadable) {
+          notice = "⚠️ 后台任务收尾时未能从引擎读取到结果明细（引擎暂不可达），未冒称完成。请先发送 /history 确认是否已产出结果（勿盲目重发写操作），确认未执行后再重发。"
+        } else if (endKind === "failed") {
           const base = formatTurnFailureNotice(errInfo, "background")
           notice = text ? `${base}\n\n模型中断前已产出内容（可能不完整，仅供参考）：\n\n${text}` : base
         } else if (endKind === "interrupted") {
@@ -921,13 +952,15 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         } else if (text) {
           notice = `📤 后台任务完成，结果如下：\n\n${text}`
         } else {
-          const metrics = msgs ? progressMetricsOf(msgs, promptId, baseline, progressPattern) : { toolCalls: 0, failedTools: 0 }
+          const metrics = progressMetricsOf(msgs ?? [], promptId, baseline, progressPattern)
           notice = formatBackgroundEmptyDoneNotice({ toolCalls: metrics.toolCalls, failedTools: metrics.failedTools })
         }
         await safeDeliver(ctx, redactSecrets(notice)).catch((error) => console.error("[bridge] 后台结果投递失败（账已结清）:", error))
         console.log(`[bridge] 会话 ${sessionId} 后台等待已交付 reason=${reason} outcome=${errInfo.outcome ?? "-"}`)
       } catch (error) {
-        console.error("[bridge] 后台完成结果投递异常（账已结清）:", error)
+        console.error("[bridge] 后台完成结果投递异常:", error)
+      } finally {
+        finishing = false
       }
     }
 
@@ -935,8 +968,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     async function finishDead(): Promise<void> {
       if (cancelled || finished) return
       finished = true
-      if (trackId) inflight.settle(trackId, undefined, "expired")
+      const won = trackId ? inflight.settle(trackId, undefined, "expired") : true
       cleanup()
+      if (!won) return
       // 断点继续：释放 lane 后立即 drain——队列里排在后面的消息接着执行
       void drainQueue(ctx.userId, sessionId)
       await deliverBgNotice(ctx, sessionId, formatManualInterventionNotice(resumeCount), { muteButton: true }).catch(() => {})
@@ -951,7 +985,17 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
      * 副作用口径：模型从历史可见死前已执行的动作，自行决定去重——与人工「重发」等价。
      */
     async function resumeDead(hint = "", abortConfirmed = true): Promise<void> {
-      if (cancelled || finished) return
+      if (cancelled || finished || resuming) return
+      resuming = true
+      try {
+        await resumeDeadInner(hint, abortConfirmed)
+      } finally {
+        resuming = false
+      }
+    }
+
+    async function resumeDeadInner(hint: string, abortConfirmed: boolean): Promise<void> {
+      let accepted = false
       resumeCount += 1
       console.log(`[bridge] 后台死回合自动续作 #${resumeCount}/${MAX_RESUME} session=${sessionId} msg=${shortId(trackId)}`)
       // 中止口径随确认态分流（owner 2026-11-25 令）：确认成功才许说「已中止」
@@ -959,15 +1003,19 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         ? `🩺 检测到回合底层失去响应，我已自动中止旧回合并重发原任务（第 ${resumeCount}/${MAX_RESUME} 次续作）。你不用手动操作，完成后照常回传结果`
         : `🩺 检测到回合底层失去响应，我已请求中止旧回合（未获已停止确认，旧进程可能仍在运行）并续作（第 ${resumeCount}/${MAX_RESUME} 次）；你不用手动操作，我会继续跟踪并在完成后回传`
       await safeDeliver(ctx, notice).catch(() => {})
+      if (cancelled || finished) return
       try {
         const prepared = ctx.preparedAttachments ?? await prepareQQAttachments(ctx.attachments, () =>
           getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret),
         )
+        if (cancelled || finished) return
         const { text: promptBody, files } = augmentPromptWithAttachments(ctx.content, prepared)
         const quote = await quotedContextParts(ctx)
+        if (cancelled || finished) return
         const promptFiles = [...files, ...quote.files]
         const promptText =
           selfQuoteNote(ctx) + (quote.text ? `${quote.text}\n\n${promptBody}` : promptBody) + qqPromptHints() + hint
+        if (cancelled || finished) return
         // 不阻塞 tick：promptAndWait 异步跑，onAccepted 切换锚点后由本 bgWait 的
         // 既有 tick（完成/停滞/流活性/superseded 全判据）继续监督新回合。
         void client.promptAndWait(sessionId, promptText, {
@@ -975,6 +1023,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           directory: anchorDirectory,
           isSteerActive: () => steerSessionActive(sessionId),
           onAccepted: (info) => {
+            accepted = true
             promptId = info.promptId
             baseline = info.baseline
             if (trackId) inflight.markResume(trackId, info.promptId, resumeCount)
@@ -1000,11 +1049,15 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             if (notice) void safeDeliver(ctx, notice)
           },
         }).catch((error) => {
-          // 被自 steer 接管而退出等待是正常终态（由 steer 跟踪或后台 tick 接管），不按续作失败告警
-          if (error instanceof SupersededError) return
+          // /stop、替换取消或自动收尾后绝不再发「监督继续」矛盾提示；被自 steer 接管由跟踪器统一回传
+          if (cancelled || finished || error instanceof SupersededError) return
+          // 续作新回合已受理但自身以 failed/interrupted 落 idle 终结：交本 bgWait 的 finish 按真实结局唯一销账回传（防双发）
+          if (accepted && (error instanceof TurnFailedError || error instanceof TurnInterruptedError)) {
+            void finish("done", error instanceof TurnInterruptedError ? "session.execution.interrupted" : "session.execution.failed")
+            return
+          }
           console.error("[bridge] 续作重派失败:", error)
-          // 续作本身失败：计一次消耗并交下轮判死/续作或 giveup（不静默）
-          void safeDeliver(ctx, `⚠️ 续作重派失败：${toErrorMessage(error)}；后台监督继续，将再次尝试或按上限停止`).catch(() => {})
+          void safeDeliver(ctx, redactSecrets(`⚠️ 续作重派失败：${toErrorMessage(error)}；后台监督继续，将再次尝试或按上限停止`)).catch(() => {})
         })
       } catch (error) {
         console.error("[bridge] 续作 prompt 构造失败:", error)
@@ -1015,6 +1068,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       if (cancelled || finished) return
       try {
         const msgs = await fetchSessionWindow(client.session, sessionId, { promptId, baseline })
+        if (cancelled || finished) return
         probeFails = 0
         unreachableAlerted = false
 
@@ -1050,8 +1104,10 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           kind === "active" &&
           shouldTreatAsStartDead({ probeState: probe.state, anchored: turn.anchored, idleMs: now - lastProgressAt, deadMs: STREAM_DEAD_MS })
         if (kind === "dead" || startDead) {
+          if (resuming || cancelled || finished) return
           const liveLabel = startDead ? "none-start" : probe.state
           const abortConfirmed = await client.session.abort({ path: { id: sessionId } }).then(() => true).catch(() => false)
+          if (cancelled || finished) return
           console.log(`[bridge] 判死处置 session=${sessionId} live=${liveLabel} abortConfirmed=${abortConfirmed} resumeCount=${resumeCount}`)
           if (resumeDecision(resumeCount, MAX_RESUME) === "resume") {
             await resumeDead(liveLabel === "dead-tool" ? deadToolResumeHint(probe.runningTools, abortConfirmed) : "", abortConfirmed)
@@ -1172,15 +1228,24 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     }
 
     const unsub = eventStream.subscribe(sessionId, (ev) => {
-      if (ev.type === "session.execution.succeeded" || ev.type === "session.execution.failed" || ev.type === "session.execution.interrupted") {
-        void finish("done")
+      if (
+        ev.type === "session.idle" ||
+        ev.type === "session.execution.succeeded" ||
+        ev.type === "session.execution.failed" ||
+        ev.type === "session.execution.interrupted"
+      ) {
+        void finish("done", ev.type)
       }
     })
     const pollTimer = setInterval(() => void tick(), BG_POLL_MS)
     const giveupTimer = setTimeout(() => void finish("giveup"), BG_WAIT_MAX_MS)
-    bgWaits.set(sessionId, { cancel: cancelBgWait })
+    selfHandle.cancel = cancelBgWait
+    bgWaits.set(sessionId, selfHandle)
     if (trackId) inflight.markStage(trackId, "background", { sessionId })
     console.log(`[bridge] 会话 ${sessionId} 转入后台等待（最长 ${BG_WAIT_MAX_MS / 3_600_000} 小时）`)
+    // 挂接即核一次终态（finish 自带窗口终态核验，未终结窗口直接早退不触碰简报/心跳状态）：
+    // 重启对账重挂已终结（尤其已失败/中止）的回合秒级按真实结局结清，不必等满 60s 首轮轮询
+    void finish("done")
   }
 
   const watchApi: WatchApi = {
@@ -3075,18 +3140,24 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           return
         }
         if (error instanceof TurnInterruptedError) {
-          // 非 bot /stop 发起的打断（桌面端中止/引擎 interrupt）：按 cancelled 结清并明确告知，不发空回执或失败误报
-          inflight.settle(trackId, undefined, "cancelled")
+          // 非 bot /stop 发起的打断（桌面端中止/引擎 interrupt）：先原子销 cancelled 赢得结清权才提示，防与 /amend/reaper 已发提示双发
+          if (!inflight.settle(trackId, undefined, "cancelled")) {
+            console.log(`[bridge] 前台中止结清权已被他方取得，不重复投递 msg=${shortId(trackId)}`)
+            return
+          }
           await safeDeliver(ctx, formatTurnInterruptedNotice("foreground")).catch(() => {})
           return
         }
         if (error instanceof TurnFailedError) {
-          // 模型回合显式失败（如 429 限额/401 鉴权）：原错误透传 + 救援话术，台账记 error，绝不冒充 answered
+          // 模型回合显式失败（如 429 限额/401 鉴权）：先原子销 error 赢得结清权再发救援/失败话术，绝不冒充 answered 或重复提示
           const notice = error.partialText
             ? `${formatTurnFailureNotice(error.info, "foreground")}\n\n模型中断前已产出内容（可能不完整，仅供参考）：\n\n${error.partialText}`
             : formatTurnFailureNotice(error.info, "foreground")
           console.error(`[bridge] 模型回合执行失败 sid=${shortId(sessionId)} msg=${shortId(trackId)}: ${toErrorMessage(error)}`)
-          inflight.settle(trackId, undefined, "error")
+          if (!inflight.settle(trackId, undefined, "error")) {
+            console.log(`[bridge] 前台失败结清权已被他方取得，不重复投递 msg=${shortId(trackId)}`)
+            return
+          }
           await safeDeliver(ctx, redactSecrets(notice)).catch(() => {})
           return
         }

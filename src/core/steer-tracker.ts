@@ -7,6 +7,7 @@
 // 因此 steer 结清的判据 = 本批 steer 的 user 行全部落进消息列表，且最后一行之后出现 idle 标记。
 
 import { structuredErrorInfo } from "./message-order.js"
+import { resolveTurnEndKind } from "./turn-outcome.js"
 
 export const STEER_WATCH_MAX_MS = 24 * 60 * 60 * 1000
 export const STEER_POLL_DEFAULT_MS = 3_000
@@ -68,7 +69,7 @@ export interface SteerCompletionResult {
   done: boolean
   /** 完成结局：idle.outcome（succeeded / failed / interrupted） */
   outcome?: string
-  /** 最后一次并入消息之后的最终 assistant 正文（有 idle 时允许回退含工具段消息的非空 text） */
+  /** 最后一次并入消息之后的最终 assistant 纯文本正文（跳过含工具段的工作稿，供结局判据使用） */
   answer: string
   /** 失败结局的错误摘要 message */
   errorMessage?: string
@@ -214,21 +215,12 @@ export function steerCompletion(input: SteerCompletionInput): SteerCompletionRes
     const t = textOf(m)
     if (t) answer = t
   }
-  if (!answer && idleMsg) {
-    for (let i = window.length - 1; i >= 0; i--) {
-      const m = window[i]!
-      if (m.type !== "assistant") continue
-      const t = textOf(m)
-      if (t) {
-        answer = t
-        break
-      }
-    }
-  }
 
   if (idleMsg) {
-    const outcome = idleMsg.outcome ?? "succeeded"
-    const errFields = outcome === "failed" ? steerFailureErrorFields(window, idleMsg) : {}
+    const errFields = idleMsg.outcome === "succeeded" || idleMsg.outcome === "interrupted" ? {} : steerFailureErrorFields(window, idleMsg)
+    const endKind = resolveTurnEndKind({ ...(idleMsg.outcome !== undefined ? { outcome: idleMsg.outcome } : {}), ...errFields })
+    // outcome 缺省但提取到明确错误时不冒报 succeeded；answer 保持纯文本终稿语义（不掺入工具前导语干扰 failed 判定）
+    const outcome = idleMsg.outcome ?? (endKind === "failed" ? "failed" : endKind === "interrupted" ? "interrupted" : "succeeded")
     return { expiredIds, done: true, outcome, answer, ...errFields }
   }
   if (input.signalIdle) {

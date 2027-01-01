@@ -24,7 +24,7 @@ export function resolveTurnEndKind(s: TurnOutcomeLike): TurnEndKind {
   if (s.outcome === "succeeded") return "ok"
   if (s.errorType && /abort|interrupt/i.test(s.errorType)) return "interrupted"
   if (s.errorMessage && s.errorMessage.trim().toLowerCase() === "aborted" && s.errorStatus === undefined) return "interrupted"
-  if (s.errorMessage || s.errorStatus !== undefined) return "failed"
+  if (s.errorMessage || s.errorStatus !== undefined || (s.errorType && s.errorType.trim())) return "failed"
   return "ok"
 }
 
@@ -44,8 +44,9 @@ export type TurnNoticeScope = "foreground" | "background" | "steer"
 
 /** 失败结局文案：命中 billing/quota/auth 走救援话术（含原文摘要与恢复路径），其余走带原因摘要的执行失败提示 */
 export function formatTurnFailureNotice(s: TurnOutcomeLike, scope: TurnNoticeScope = "foreground"): string {
-  const detail = formatTurnErrorDetail(s, 500)
-  const kind = classifyProviderError(detail)
+  // 分类用完整输入（上限 4000 防无限长串），展示摘要与 rescueText 同为 200 字口径，避免分类词被截掉或用户看不到触发词
+  const kind = classifyProviderError(formatTurnErrorDetail(s, 4000))
+  const detail = formatTurnErrorDetail(s, 200)
   const rescue = rescueText(kind, detail)
   if (rescue) return rescue
   const label = scope === "steer" ? "你并入的消息所在回合执行失败" : scope === "background" ? "后台任务执行失败" : "本轮任务执行失败"
