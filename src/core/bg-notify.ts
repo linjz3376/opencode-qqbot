@@ -8,6 +8,7 @@
 //          formatWorkItemProgressNotice, formatLongTaskProgressNotice, formatCaseCountsText,
 //          formatDurationCn, WorkItemProgressNoticeInput, LongTaskProgressNoticeInput, SixStateCounts,
 //          decideRoutineNotice, RoutineNoticeKind, RoutineNoticeDecisionInput, planUnifiedProgressNotice, UnifiedProgressNoticePlan,
+//          ProgressLane, PROGRESS_LANE_TEXT, progressFingerprintIn, progressMetricsIn, runningToolDetailsIn, lastActionIn,
 //          NORMAL_HEARTBEAT_MS, VERBOSE_HEARTBEAT_MS, DEFAULT_QUIET_HOURS_SPEC
 // @pos:    core - 后台任务通知纯逻辑：状态分类、服务端快照进展指纹、动作摘要、通知文案（零 IO）
 //
@@ -34,8 +35,6 @@ export type BgProbeState = "alive" | "dead" | "dead-tool" | "none"
 export const NORMAL_HEARTBEAT_MS = 20 * 60_000
 export const VERBOSE_HEARTBEAT_MS = 15 * 60_000
 export const DEFAULT_QUIET_HOURS_SPEC = "off"
-/** 同一长工具连续阶段简报的防刷屏最小间隔（跨阶段也要至少隔这么久） */
-export const LONG_TOOL_MIN_GAP_MS = 5 * 60_000
 
 /** QQ_NOTIFICATION_PROFILE：quiet=静默（不发过程简报）、normal=标准（默认）、verbose=详细。 */
 export function resolveNotifyProfile(envValue?: string | null): BgNotifyProfile {
@@ -75,6 +74,17 @@ export function isInQuietHours(nowMs: number, spec: string = DEFAULT_QUIET_HOURS
 // ── 原版双轨过程通知决策与全四字模板计划（15min 进度心跳 + 30min 零进展停滞提示，互不连发） ──
 
 export type RoutineNoticeKind = "heartbeat" | "stall" | "none"
+
+/** 过程通知车道：只决定文案（标题、完成去向），节拍规则三道完全同源。 */
+export type ProgressLane = "fg" | "bg" | "external" | "steered"
+
+/** 车道文案：{k}/{max} 为停滞提示序号占位；ratioNote 为带进度比例时的完成去向。后台为既有字面量。 */
+export const PROGRESS_LANE_TEXT: Record<ProgressLane, { title: string; stallTitle: string; doneNote: string; ratioNote: string; stallOverall: string }> = {
+  fg: { title: "任务进度", stallTitle: "任务无进展提示", doneNote: "完成后直接回复结果", ratioNote: "完成后直接回复结果", stallOverall: "持续跟进中（第 {k}/{max} 次提示），有进展或完成自动通知" },
+  bg: { title: "后台任务进度", stallTitle: "后台任务无进展提示", doneNote: "完成后自动回传结果", ratioNote: "完成后自动回传", stallOverall: "持续监督中（第 {k}/{max} 次提示），有进展或完成自动通知" },
+  external: { title: "外部任务进度", stallTitle: "外部任务无进展提示", doneNote: "外部回合结束后经摘要镜像回传结果", ratioNote: "外部回合结束后经摘要镜像回传结果", stallOverall: "持续观察中（第 {k}/{max} 次提示），有进展或完成自动通知" },
+  steered: { title: "并入任务进度", stallTitle: "并入任务无进展提示", doneNote: "合并回合结束后统一回传结果", ratioNote: "合并回合结束后统一回传结果", stallOverall: "持续跟进中（第 {k}/{max} 次提示），有进展或完成自动通知" },
+}
 
 export interface RoutineNoticeDecisionInput {
   nowMs: number
@@ -136,8 +146,13 @@ export function planUnifiedProgressNotice(input: {
   stallSeq?: number
   stallMax?: number
   showGuide: boolean
+  /** 车道：缺省后台（兼容既有调用）；前台/外部/并入由统一调度传入 */
+  lane?: ProgressLane
 }): UnifiedProgressNoticePlan {
   const isStall = input.noticeKind === "stall"
+  const laneText = PROGRESS_LANE_TEXT[input.lane ?? "bg"]
+  const stallSeq = input.stallSeq ?? 1
+  const stallMax = input.stallMax ?? 3
   const runningStarts = input.runningDetails.map((d) => d.startMs).filter((s) => s > 0)
   const oldestStart = runningStarts.length > 0 ? Math.min(...runningStarts) : 0
   const delta = Math.max(0, input.toolCalls - Math.max(0, input.prevToolCalls))
@@ -150,15 +165,15 @@ export function planUnifiedProgressNotice(input: {
       ? `本段新增调用 ${delta} 次、累计 ${input.toolCalls} 次${failPart}`
       : `累计调用工具 ${input.toolCalls} 次${failPart}`)
   const overallText = isStall
-    ? `持续监督中（第 ${input.stallSeq ?? 1}/${input.stallMax ?? 3} 次提示），有进展或完成自动通知`
-    : (input.ratioText ? `进度约 ${input.ratioText}，完成后自动回传` : "持续推进中，完成后自动回传结果")
+    ? laneText.stallOverall.replace("{k}", String(stallSeq)).replace("{max}", String(stallMax))
+    : (input.ratioText ? `进度约 ${input.ratioText}，${laneText.ratioNote}` : `持续推进中，${laneText.doneNote}`)
   const guideLine = input.showGuide
     ? "使用说明：点下方【查进度】看实时细节、【静音提醒】关闭过程提醒（本说明后续简报不再重复）。"
     : ""
   return {
     kind: input.noticeKind,
     params: {
-      title: isStall ? "后台任务无进展提示" : "后台任务进度",
+      title: isStall ? laneText.stallTitle : laneText.title,
       progress: isStall ? "当前无工具运行" : (input.runningDetails.length > 0 ? "工具执行中" : "模型推进中"),
       elapsedMs: Math.max(0, input.nowMs - input.execStartAt),
       itemTitle: input.runningDetails[0]?.label ?? input.actionFallback ?? (isStall ? "等待模型响应" : "模型正在推进当前回合"),
@@ -252,7 +267,11 @@ function partTimeSig(p: Record<string, unknown>): string {
  * 而单条长 shell 工具运行期间指纹保持稳定——这段时间由 LONG_TOOL 分支豁免，不走停滞判定。
  */
 export function progressFingerprintOf(msgs: readonly MessageLike[], promptId: string, baseline: number): string {
-  const scope = turnScopeMessages(msgs, promptId, baseline)
+  return progressFingerprintIn(turnScopeMessages(msgs, promptId, baseline))
+}
+
+/** 已切好窗口的进展指纹（外部回合按触发边界切窗时与 prompt 锚点路径同口径，单源实现）。 */
+export function progressFingerprintIn(scope: readonly MessageLike[]): string {
   const rows: string[] = []
   for (const m of scope) {
     const parts = partsOfMessage(m)
@@ -296,7 +315,11 @@ export function progressMetricsOf(
   baseline: number,
   pattern: RegExp | null = null,
 ): ToolProgressMetrics {
-  const scope = turnScopeMessages(msgs, promptId, baseline)
+  return progressMetricsIn(turnScopeMessages(msgs, promptId, baseline), pattern)
+}
+
+/** 已切好窗口的工作量指标（单源实现）。 */
+export function progressMetricsIn(scope: readonly MessageLike[], pattern: RegExp | null = null): ToolProgressMetrics {
   let toolCalls = 0
   let failedTools = 0
   let runningCount = 0
@@ -462,7 +485,11 @@ export function collectRunningToolDetails(
   promptId: string,
   baseline: number,
 ): RunningToolDetail[] {
-  const scope = turnScopeMessages(msgs, promptId, baseline)
+  return runningToolDetailsIn(turnScopeMessages(msgs, promptId, baseline))
+}
+
+/** 已切好窗口的 running 工具明细（单源实现；不受窗口外历史 idle 或后续窗口影响）。 */
+export function runningToolDetailsIn(scope: readonly MessageLike[]): RunningToolDetail[] {
   const out: RunningToolDetail[] = []
   for (const m of scope) {
     if (m.type !== "assistant") continue
@@ -484,14 +511,32 @@ export function describeLastAction(
   baseline: number,
   nowMs?: number,
 ): string | null {
-  const running = collectRunningToolDetails(msgs, promptId, baseline)
+  return lastActionIn(turnScopeMessages(msgs, promptId, baseline), nowMs)
+}
+
+/** 已切好窗口的一句话最近动作（单源实现）。 */
+export function lastActionIn(scope: readonly MessageLike[], nowMs?: number): string | null {
+  const running = runningToolDetailsIn(scope)
   if (running.length > 0) {
-    const first = running[0]
+    const first = running[0]!
     const ageMin = nowMs && first.startMs > 0 ? Math.max(0, Math.round((nowMs - first.startMs) / 60_000)) : null
     return ageMin !== null && ageMin >= 1 ? `${first.label}（已跑约 ${ageMin} 分钟）` : `${first.label}（正在执行）`
   }
-  const last = findLastToolActivity(msgs, promptId, baseline)
-  if (last) return last.status === "error" ? `${last.label}（上一步报错，正在处理）` : last.label
+  for (let i = scope.length - 1; i >= 0; i--) {
+    const m = scope[i]!
+    if (m.type !== "assistant") continue
+    const parts = partsOfMessage(m)
+    for (let j = parts.length - 1; j >= 0; j--) {
+      const p = parts[j]!
+      const st = rec(p.state) ?? {}
+      if (p.type !== "tool" && p.type !== undefined) continue
+      if (!p.tool && !p.name && st.status === undefined) continue
+      const tool = toolNameOfPart(p)
+      const label = formatToolAction(tool, st.input)
+      const status = String(st.status ?? "unknown")
+      return status === "error" ? `${label}（上一步报错，正在处理）` : label
+    }
+  }
   return null
 }
 
