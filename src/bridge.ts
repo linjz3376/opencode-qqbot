@@ -43,6 +43,7 @@ import {
   collectRunningToolDetails,
   describeLastAction,
   formatActiveHeartbeat,
+  formatDurationCn,
   formatLongTaskProgressNotice,
   formatManualInterventionNotice,
   formatSlowResponseNotice,
@@ -61,6 +62,16 @@ import {
   shouldTreatAsStartDead,
   type ProgressLane,
 } from "./core/bg-notify.js"
+import {
+  assessRootPhase,
+  createRootTaskStore,
+  evaluateRootTaskWindow,
+  findTurnOriginUser,
+  isRootStatusQuery,
+  ROOT_TASK_BLOCK_NOTICE_MIN_GAP_MS,
+  rootPhaseLabel,
+  type RootTask,
+} from "./core/root-task.js"
 import {
   beginProgressTurn,
   createProgressNoticeClock,
@@ -662,6 +673,16 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   // 三车道过程通知「每回合一钟」（core/progress-notice）：QQ 前台 / QQ 后台 / 外部 / 并入共用同一份节拍状态，
   // 归属回合而非车道——前台转后台、外部被并入时随会话迁移不归零，保证同会话任意两条过程消息间隔不小于心跳周期。
   const progressClocks = new Map<string, ProgressNoticeClock>()
+  // 逻辑原始任务账本（落盘 root-tasks.json）：一个用户任务跨前台/后台/外部/并入/synthetic 全程同一 originAt 持续计时
+  const rootTaskStore = createRootTaskStore(roleFile("root-tasks.json"))
+  // Root 并发与状态协调：rootSettlingSessions 表示某会话回合终结/结果投递正在结算中（缝隙监控绝不插入补刀）；
+  // rootFetchAt 共享各车道最近一次成功拉窗时刻（车道拉过窗则监控不重复拉）；rootDoneCandidate 为缝隙 done 二次复核缓存
+  const rootSettlingSessions = new Set<string>()
+  const rootFetchAt = new Map<string, number>()
+  const rootDoneCandidate = new Map<string, { at: number; tailMsgId: string; lastIdleAt: number }>()
+  const adoptDeepAt = new Map<string, number>()
+  const offWindowDeepAt = new Map<string, number>()
+  const offWindowUnknownSince = new Map<string, number>()
   // 精确的前台在管回合句柄（sessionId -> 当前前台回合）：只供统一过程通知选目标，不混入 busyUsers（避免污染队列 lane 桶与 reaper）
   const activeFgBySession = new Map<string, { sessionId: string; msgId: string; userId: string; promptId: string; at: number }>()
   // 统一调度车道的指纹采样间隔：与后台逐分钟轮询同粒度（每会话每分钟至多一次窗口拉取）
@@ -791,12 +812,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     // 车道交接（前台→后台）原地换 lane/anchor，零进展段/工具计数/lastNoticeAt 全部沿用；
     // 无前钟（如重启对账重挂）→ 新建钟，节拍与零进展段从挂起时刻起算（重启后不立刻误报）。
     const existingClock = progressClocks.get(sessionId)
-    const bgTurnKey = promptId || `bg@${startedAt}`
+    const rtForBg = rootTaskStore.getOpen(sessionId)
+    const bgTurnKey = rtForBg ? rtForBg.rootId : (promptId || `bg@${startedAt}`)
+    const bgExecStart = rtForBg ? rtForBg.originAt : execStartAt
     const noticeClock: ProgressNoticeClock =
-      existingClock ?? createProgressNoticeClock(bgTurnKey, promptId || `bg@${startedAt}`, execStartAt, startedAt, "bg")
+      existingClock ?? createProgressNoticeClock(bgTurnKey, promptId || `bg@${startedAt}`, bgExecStart, startedAt, "bg")
     if (!existingClock) progressClocks.set(sessionId, noticeClock)
-    else if (existingClock.turnKey === bgTurnKey) reanchorProgressClock(noticeClock, promptId || noticeClock.anchor, execStartAt, "bg")
-    else beginProgressTurn(noticeClock, bgTurnKey, promptId || noticeClock.anchor, execStartAt, startedAt, "bg")
+    else if (existingClock.turnKey === bgTurnKey) reanchorProgressClock(noticeClock, promptId || noticeClock.anchor, bgExecStart, "bg")
+    else beginProgressTurn(noticeClock, bgTurnKey, promptId || noticeClock.anchor, bgExecStart, startedAt, "bg")
     let probeFails = 0 // 服务不可达计数（≥5 一次性告警）
     let unreachableAlerted = false
 
@@ -865,6 +888,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     async function finish(kind: "done" | "giveup" | "superseded", signalType?: string): Promise<void> {
       if (cancelled || finished || finishing) return
       finishing = true
+      rootSettlingSessions.add(sessionId)
       const signalKind: "failed" | "interrupted" | undefined =
         signalType === "session.execution.failed" ? "failed" : signalType === "session.execution.interrupted" ? "interrupted" : undefined
       try {
@@ -923,6 +947,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             return
           }
           await safeDeliver(ctx, "⚠️ 后台任务 24 小时仍未完成，停止自动跟进；结果可随时用 /history 查询")
+          await settleRootAfterTurnEnd(sessionId, { blocked: true, reason: "后台任务超过 24 小时未完成，已停止自动跟进", notifiedAt: Date.now() })
           return
         }
         // kind === "done"：2 秒落库宽限内保留 bgWaits 注册（使 /stop、新消息替换能经 cancel 拿到本实例），宽限后再 cleanup
@@ -986,11 +1011,15 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           notice = formatBackgroundEmptyDoneNotice({ toolCalls: metrics.toolCalls, failedTools: metrics.failedTools })
         }
         await safeDeliver(ctx, redactSecrets(notice)).catch((error) => console.error("[bridge] 后台结果投递失败（账已结清）:", error))
+    if (endKind === "ok") await settleRootAfterTurnEnd(sessionId)
+    else if (endKind === "failed") await settleRootAfterTurnEnd(sessionId, { blocked: true, reason: errInfo.errorMessage || "后台回合失败", notifiedAt: Date.now() })
+    else if (endKind === "interrupted") await settleRootAfterTurnEnd(sessionId, { blocked: true, reason: "后台回合被中止（未继续推进）", notifiedAt: Date.now() })
         console.log(`[bridge] 会话 ${sessionId} 后台等待已交付 reason=${reason} outcome=${errInfo.outcome ?? "-"}`)
       } catch (error) {
         console.error("[bridge] 后台完成结果投递异常:", error)
       } finally {
         finishing = false
+        rootSettlingSessions.delete(sessionId)
       }
     }
 
@@ -998,13 +1027,18 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     async function finishDead(): Promise<void> {
       if (cancelled || finished) return
       finished = true
-      const won = trackId ? inflight.settle(trackId, undefined, "expired") : true
-      cleanup()
-      if (!won) return
-      // 断点继续：释放 lane 后立即 drain——队列里排在后面的消息接着执行
-      void drainQueue(ctx.userId, sessionId)
-      await deliverBgNotice(ctx, sessionId, formatManualInterventionNotice(resumeCount), { muteButton: true }).catch(() => {})
-      console.log(`[bridge] 后台回合流活性丧失：续作${resumeCount}次仍死，expired 结清 session=${sessionId} msg=${shortId(trackId)}`)
+      rootSettlingSessions.add(sessionId)
+      try {
+        const won = trackId ? inflight.settle(trackId, undefined, "expired") : true
+        cleanup()
+        if (!won) return
+        void drainQueue(ctx.userId, sessionId)
+        await deliverBgNotice(ctx, sessionId, formatManualInterventionNotice(resumeCount), { muteButton: true }).catch(() => {})
+        console.log(`[bridge] 后台回合流活性丧失：续作${resumeCount}次仍死，expired 结清 session=${sessionId} msg=${shortId(trackId)}`)
+        await settleRootAfterTurnEnd(sessionId, { blocked: true, reason: "后台回合流活性丧失且自动续作已达上限，已停止跟进", notifiedAt: Date.now() })
+      } finally {
+        rootSettlingSessions.delete(sessionId)
+      }
     }
 
     /**
@@ -1159,7 +1193,11 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
 
         // 过程通知：原版双轨（15min 心跳 + 无工具零进展 30min 提示最多 3 次），正在跑工具永不发停滞提示；
         // 全四字固定标签模板，引导说明仅首次附一次并落盘。
-        if (!finished && !cancelled && kind !== "done" && !noticeWaitUser && !(turn.superseded && !steerSessionActive(sessionId))) {
+    if (rootTaskStore.hasOpen(sessionId)) {
+      rootFetchAt.set(sessionId, now)
+      await applyRootAssessment(sessionId, msgs as unknown as Parameters<typeof evaluateRootTaskWindow>[0], now, { deferDone: true })
+    }
+  if (!finished && !cancelled && kind !== "done" && !noticeWaitUser && !(turn.superseded && !steerSessionActive(sessionId))) {
           const profile = notifyPrefs.profileOf(ctx.userId)
           const decision = profile === "quiet" || routineNoticeSuppressed(profile, quietHoursSpec, now)
             ? "none"
@@ -1197,7 +1235,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
                   stallMax: STALL_NUDGE_MAX,
                   showGuide: box.guide,
                 })
-                const noticeText = formatLongTaskProgressNotice(plan.params) + (plan.guideLine ? `\n${plan.guideLine}` : "")
+                const rtBg = rootTaskStore.getOpen(sessionId)
+            const bgRootTail = rtBg ? `\n原始任务累计：${formatDurationCn(Math.max(0, now - rtBg.originAt))}（${rootPhaseLabel(rtBg.phase)}，自 ${fmtClockHm(rtBg.originAt)} 发起持续计时）` : ""
+            const noticeText = formatLongTaskProgressNotice(plan.params) + bgRootTail + (plan.guideLine ? `\n${plan.guideLine}` : "")
                 console.log(`[bridge] 后台过程简报 kind=${decision} session=${sessionId} stallCount=${noticeClock.stallCount} tools=${probe.runningTools.join(",")} toolsCount=${metrics.toolCalls} guide=${plan.includedGuide}`)
                 box.sent = await deliverBgNotice(ctx, sessionId, noticeText, {
                   muteButton: true,
@@ -1690,7 +1730,12 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       if (!binding) continue
       bySid.set(sid, { turnKey: `ext@${r.since}`, msgId: "", lane: "external", sessionId: sid, userId: binding.userId, promptId: "", baseline: 0, anchor: `ext@${r.since}`, turnStartAt: r.since })
     }
-    return [...bySid.values()]
+    return [...bySid.values()].map((t) => {
+      const rt = rootTaskStore.getOpen(t.sessionId)
+      if (!rt) return t
+      // 原始任务未结：前台/并入/外部所有车道共用同一 turnKey（rootId）与起点 originAt，跨 synthetic/车道切换一律 reanchor 不重置
+      return { ...t, turnKey: rt.rootId, turnStartAt: rt.originAt }
+    })
   }
 
   /** 网络等待后复查：该会话的车道仍归本目标（未进后台/交接、外部登记仍在、条目仍在途且车道仍忙）。 */
@@ -1706,14 +1751,21 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   async function notifyProgressLane(t: ProgressLaneTarget): Promise<void> {
     // 原地钟：同一会话恒一个对象；clockStartAt 用建钟当前时刻（绝不拿过去 turnStartAt 当初值，建钟后首条须满 15m 不发立即补报）；
     // 同 turnKey（同回合换车道）reanchor 沿用计数；新 turnKey（连续新回合）beginProgressTurn 重置起点与计数但保留 lastNoticeAt。
+    const rtClockInit = rootTaskStore.getOpen(t.sessionId)
+    const initTurnKey = rtClockInit ? rtClockInit.rootId : t.turnKey
+    const initTurnStart = rtClockInit ? rtClockInit.originAt : t.turnStartAt
     let clock = progressClocks.get(t.sessionId)
     if (!clock) {
-      clock = createProgressNoticeClock(t.turnKey, t.anchor, t.turnStartAt, Date.now(), t.lane)
+      clock = createProgressNoticeClock(initTurnKey, t.anchor, initTurnStart, Date.now(), t.lane)
       progressClocks.set(t.sessionId, clock)
-    } else if (clock.turnKey === t.turnKey) {
-      reanchorProgressClock(clock, t.anchor, t.turnStartAt, t.lane)
+    } else if (clock.turnKey === initTurnKey) {
+      reanchorProgressClock(clock, t.anchor, initTurnStart, t.lane)
+    } else if (rtClockInit && (t.lane === "external" || t.lane === "steered")) {
+      // 外部在途回合补登/并入同一未结 Root：只改归属标识与更早起点，保留 stallBaseAt/stallCount/lastNoticeAt 不清零
+      clock.turnKey = initTurnKey
+      reanchorProgressClock(clock, t.anchor, rtClockInit.originAt, t.lane)
     } else {
-      beginProgressTurn(clock, t.turnKey, t.anchor, t.turnStartAt, Date.now(), t.lane)
+      beginProgressTurn(clock, initTurnKey, t.anchor, initTurnStart, Date.now(), t.lane)
     }
     // 1) 等待用户状态迁移（按会话匹配审批/表单，查同会话所有绑定用户槽）先落钟，再决定是否跳过；静音期也记账，恢复边沿不丢
     const permWaiting = usersOfSession(t.sessionId).some((uid) => {
@@ -1728,7 +1780,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     setProgressWaiting(clock, permWaiting || formWaiting || clock.questionWaiting, Date.now())
     if (clock.waiting) return
     const profile = notifyPrefs.profileOf(t.userId)
-    if (profile === "quiet" || routineNoticeSuppressed(profile, quietHoursSpec, Date.now())) return
+    // quiet/免打扰只抑制例行简报发出（下方 decision 层处理），不跳过窗口采样、外部 TTL 续期与 Root 相位刷新
+    //（否则静默长工具 >30m 无 SSE 时外部 TTL 过期会落入缝隙被误判无车道受阻，进而用去抖吞掉真限额失败）
+    const routineQuietNow = profile === "quiet" || routineNoticeSuppressed(profile, quietHoursSpec, Date.now())
     // 推送门预检：当前绑定已不是本会话时推送门必然拦截——直接跳过，不拉窗也不发起注定失败的投递（切回自动恢复）
     if (!isBoundSession(t.userId, t.sessionId)) return
     // 2) 拉取窗口门：只按采样周期（60s）拉窗口，不随失败后的 noticeDue 退化为 12s 高频拉窗
@@ -1741,6 +1795,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     const msgs = await fetched.catch(() => null)
     // 除车道有效性外，复核 Map 里仍是本钟对象：被清理/替换过的迟到闭包不再写游离对象
     if (!msgs || progressClocks.get(t.sessionId) !== clock || !progressTargetStillValid(t)) return
+    // Root 相位刷新与外部/并入任务收养（复用本车道已拉窗口并登记拉窗时刻供监控共享节流；deferDone 防车道在跑时误关）
+    rootFetchAt.set(t.sessionId, Date.now())
+    if (!rootTaskStore.hasOpen(t.sessionId) && (t.lane === "external" || t.lane === "steered")) {
+      await adoptRootFromWindow(t.sessionId, t.userId, msgs as unknown as Parameters<typeof evaluateRootTaskWindow>[0])
+    }
+    if (rootTaskStore.hasOpen(t.sessionId)) {
+      await applyRootAssessment(t.sessionId, msgs as unknown as Parameters<typeof evaluateRootTaskWindow>[0], Date.now(), { deferDone: true })
+    }
     // 3) 窗口统一从 scope 算（不调用越界扫描的 streamLivenessDetail，不受历史 idle 或后续窗口干扰）
     const scope = progressScopeFor(msgs, t.promptId, t.baseline)
     if (scopeHasIdle(scope)) return
@@ -1765,7 +1827,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       if (toolAliveInGrace || advanced) externalTurns.mark(t.sessionId)
     }
     sampleProgressWindow(clock, fp, now)
-    const decision = decideRoutineNotice({
+    const decision = routineQuietNow ? "none" : decideRoutineNotice({
       nowMs: now,
       lastProgressNoticeAt: clock.lastNoticeAt,
       stallBaseAt: clock.stallBaseAt,
@@ -1800,7 +1862,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           stallMax: STALL_NUDGE_MAX,
           showGuide: box.guide,
         })
-        const text = formatLongTaskProgressNotice(plan.params) + (plan.guideLine ? `\n${plan.guideLine}` : "")
+        const rtU = rootTaskStore.getOpen(t.sessionId)
+        const rootTail = rtU ? `\n原始任务累计：${formatDurationCn(Math.max(0, commitNow - rtU.originAt))}（${rootPhaseLabel(rtU.phase)}，自 ${fmtClockHm(rtU.originAt)} 发起持续计时）` : ""
+        const text = formatLongTaskProgressNotice(plan.params) + rootTail + (plan.guideLine ? `\n${plan.guideLine}` : "")
         console.log(
           `[bridge] 过程通知 lane=${t.lane} kind=${decision} session=${shortId(t.sessionId)} elapsedMin=${Math.round((commitNow - clock.turnStartAt) / 60_000)} running=${runningDetails.length}`,
         )
@@ -1814,15 +1878,340 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     }
   }
 
+
+  // ===== 逻辑原始任务守护（挂在 12s progressNoticeTick 内）：持续计时、缝隙补位心跳、受阻即报、完成结清 =====
+  let rootMonitorRunning = false
+
+  function rootGapLaneFree(sessionId: string): boolean {
+    return !rootSettlingSessions.has(sessionId) && !bgWaits.has(sessionId) && !activeFgBySession.has(sessionId) && !steerSessionActive(sessionId) && !externalTurns.list().some((r) => r.sessionId === sessionId)
+  }
+
+  function fmtClockHm(ms: number): string {
+    const d = new Date(ms)
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`
+  }
+
+  function formatRootLine(rt: { phase: Parameters<typeof rootPhaseLabel>[0]; phaseReason: string; originAt: number; runningBgJobLabels: string[]; runningBgJobIds?: string[] }, nowMs = Date.now()): string {
+    const noJobsWaiting = rt.phase === "waiting_job" && (rt.runningBgJobIds ?? []).length === 0
+    const head = noJobsWaiting ? "等待自动接续（原始任务仍在计时）" : rootPhaseLabel(rt.phase)
+    const extra = rt.phase === "waiting_job" && rt.runningBgJobLabels.length > 0 ? `；在等：${redactSecrets(rt.runningBgJobLabels.slice(0, 2).join("、"))}` : ""
+    const why = rt.phase === "blocked" ? `；原因：${redactSecrets(rt.phaseReason)}` : ""
+    return `原始任务：${head} · 累计执行 ${formatDurationCn(Math.max(0, nowMs - rt.originAt))}（自 ${fmtClockHm(rt.originAt)} 起持续计时${extra}${why}）`
+  }
+
+  function formatLastClosedRootLine(lastRt: { originAt: number; closedAt: number; closeReason?: string }): string {
+    const label = lastRt.closeReason === "cancelled" ? "已终止" : "已完成"
+    return `原始任务：${label}（${fmtClockHm(lastRt.originAt)} 发起，总用时 ${formatDurationCn(Math.max(0, lastRt.closedAt - lastRt.originAt))}）`
+  }
+
+  function formatRootLineForSession(sid: string): string | undefined {
+    const rt = rootTaskStore.getOpen(sid)
+    if (rt) return formatRootLine(rt)
+    const lastRt = rootTaskStore.lastClosed(sid)
+    if (lastRt && lastRt.closeReason === "completed" && Date.now() - lastRt.closedAt < 2 * 3600_000) return formatLastClosedRootLine(lastRt)
+    return undefined
+  }
+
+  /** 外部/桌面或 steer 回合无未结 Root 时收养建账：起点取当前执行链原始发起 user，绝不用 synthetic/steer 或已结清任务的老起点。 */
+  async function adoptRootFromWindow(sid: string, userId: string, msgs: Parameters<typeof evaluateRootTaskWindow>[0]): Promise<void> {
+    const isQ = (tx: string) => isProgressQueryText(tx)
+    let originUser = findTurnOriginUser(msgs, isQ)
+    if (!originUser && Date.now() - (adoptDeepAt.get(sid) ?? 0) >= 5 * 60_000) {
+      // 首页 200 条全是工具段找不到起点时，限频（每会话 5 分钟最多一次）向更旧深拉最多 5 页兜底
+      adoptDeepAt.set(sid, Date.now())
+      const deeper = await fetchSessionHistory(client.session, sid, { maxPages: 5 }).catch(() => null)
+      if (deeper && !rootTaskStore.hasOpen(sid)) originUser = findTurnOriginUser(deeper as unknown as Parameters<typeof evaluateRootTaskWindow>[0], isQ)
+    }
+    if (!originUser || rootTaskStore.hasOpen(sid)) return
+    const nowMs = Date.now()
+    if (nowMs - originUser.created > 7 * 24 * 3600_000) return
+    // 防 /stop 复活与无关 synthetic 错挂老起点：任何已被结清/取消过的同 id 或最后一次结清时刻之前的 user 都不再当新起点
+    for (const c of rootTaskStore.closedList()) {
+      if (c.sessionId === sid && ((originUser.id && c.originMsgId && originUser.id === c.originMsgId) || (c.closeReason === "cancelled" && originUser.created >= c.originAt - 2000 && originUser.created <= c.closedAt + 2000))) return
+    }
+    const lastC = rootTaskStore.lastClosed(sid)
+    if (lastC && originUser.created < lastC.closedAt - 5000) return
+    rootTaskStore.startRoot({
+      sessionId: sid,
+      userId,
+      originAt: originUser.created,
+      originMsgId: originUser.id,
+      originPrompt: originUser.text,
+    })
+  }
+
+  async function applyRootAssessment(sid: string, msgs: Parameters<typeof evaluateRootTaskWindow>[0], nowMs: number, opts?: { deferDone?: boolean; fromGap?: boolean }): Promise<RootTask | undefined> {
+    const fresh = rootTaskStore.getOpen(sid)
+    if (!fresh) return undefined
+    // 空页/异常空窗一律视为「本次观测无效」，不据此改相位、不据此 done 关闭或 blocked 误报
+    if (!msgs || msgs.length === 0) return fresh
+    let effAss = evaluateRootTaskWindow(msgs, fresh)
+    let ignoreOff = false
+    // 跨窗口未确认 job 核验：账本记着在跑、但启动 part 不在本页且全窗口未见完成/取消的 job，绝不直接当「不存在」放行 done；
+    // 在「无模型轮在跑」的非 deferDone 结算点每 60s 最多做一次深窗核验（完整因果状态机回放给出真实在跑/已完成/已取消）。
+    if (effAss.offWindowUnconfirmed.length > 0) {
+      if (!opts?.deferDone && !effAss.turnActive && nowMs - (offWindowDeepAt.get(sid) ?? 0) >= 60_000) {
+        offWindowDeepAt.set(sid, nowMs)
+        const deeper = await fetchSessionHistory(client.session, sid, { maxPages: 8 }).catch(() => null)
+        if (!rootTaskStore.hasOpen(sid)) return undefined
+        if (opts?.fromGap && (!rootGapLaneFree(sid) || !isBoundSession(fresh.userId, sid))) return rootTaskStore.getOpen(sid)
+        if (deeper && deeper.length > 0) effAss = evaluateRootTaskWindow(deeper, fresh)
+      }
+      if (effAss.offWindowUnconfirmed.length > 0) {
+        const since = offWindowUnknownSince.get(sid) ?? nowMs
+        offWindowUnknownSince.set(sid, since)
+        // 极端兜底：深窗仍查不到启动与完成证据且持续超 30m（窗口也已交付 idle）才允许释放不可考记录，防永久僵尸
+        ignoreOff = nowMs - since >= 30 * 60_000
+      } else {
+        offWindowUnknownSince.delete(sid)
+      }
+    } else {
+      offWindowUnknownSince.delete(sid)
+    }
+
+    // 写回账本的 job 集合 = 可见在跑 + 未忽略的跨窗口未确认项（保证 deferDone 车道刷新也不会把跨窗口 job 记忆抹掉）
+    const ledgerSeen = new Set<string>()
+    const jobIds: string[] = []
+    const jobLabels: string[] = []
+    const pushLedger = (id: string, label: string) => { if (id && !ledgerSeen.has(id)) { ledgerSeen.add(id); jobIds.push(id); jobLabels.push(label) } }
+    for (const j of effAss.runningBgJobs) pushLedger(j.id, j.label)
+    if (!ignoreOff) for (const u of effAss.offWindowUnconfirmed) pushLedger(u.id, u.label)
+
+    let inboxPending = 0
+    // 仅在非 deferDone 且相位已具备 done 候选时查引擎 inbox：inbox 尚有未投递触发项（排队 user / 待 promote 结果）则不结清
+    if (!opts?.deferDone && assessRootPhase(effAss, nowMs, { ignoreOffWindowUnconfirmed: ignoreOff }).phase === "done") {
+      if (typeof client.session.inboxList === "function") {
+        const inbox = await client.session.inboxList({ path: { id: sid } }).catch(() => null)
+        inboxPending = inbox ? (inbox.data ?? []).length : 1 // 查询失败保守按有待投递项处理，绝不冒进结清
+      }
+      if (!rootTaskStore.hasOpen(sid)) return undefined
+      if (opts?.fromGap && (!rootGapLaneFree(sid) || !isBoundSession(fresh.userId, sid))) return rootTaskStore.getOpen(sid)
+    }
+    const ph = assessRootPhase(effAss, Date.now(), { inboxPending, unattendedGap: opts?.fromGap, ignoreOffWindowUnconfirmed: ignoreOff })
+    if (ph.phase === "done") {
+      if (opts?.deferDone) {
+        rootDoneCandidate.delete(sid)
+        return rootTaskStore.updateAssessment(sid, {
+          phase: "waiting_job",
+          phaseReason: "回合暂歇，待接续或收尾确认",
+          runningBgJobIds: jobIds,
+          runningBgJobLabels: jobLabels,
+          runningBgOldestAt: effAss.runningBgJobs[0]?.startedAt ?? 0,
+          lastActivityAt: effAss.lastActivityAt,
+          nowMs,
+        })
+      }
+      if (opts?.fromGap) {
+        const prev = rootDoneCandidate.get(sid)
+        const confirmed = Boolean(prev && prev.tailMsgId === effAss.tailMsgId && prev.lastIdleAt === effAss.lastIdleAt && nowMs - prev.at >= 10_000 && rootGapLaneFree(sid))
+        if (!confirmed) {
+          rootDoneCandidate.set(sid, { at: nowMs, tailMsgId: effAss.tailMsgId, lastIdleAt: effAss.lastIdleAt })
+          return rootTaskStore.updateAssessment(sid, {
+            phase: "waiting_job",
+            phaseReason: "回合收尾确认中（下一拍复核）",
+            runningBgJobIds: jobIds,
+            runningBgJobLabels: jobLabels,
+            runningBgOldestAt: effAss.runningBgJobs[0]?.startedAt ?? 0,
+            lastActivityAt: effAss.lastActivityAt,
+            nowMs,
+          })
+        }
+      }
+      rootDoneCandidate.delete(sid)
+      rootTaskStore.closeRoot(sid, "completed", nowMs)
+      return undefined
+    }
+    rootDoneCandidate.delete(sid)
+    return rootTaskStore.updateAssessment(sid, {
+      phase: ph.phase,
+      phaseReason: ph.reason,
+      runningBgJobIds: jobIds,
+      runningBgJobLabels: jobLabels,
+      runningBgOldestAt: effAss.runningBgJobs[0]?.startedAt ?? 0,
+      lastActivityAt: effAss.lastActivityAt,
+      nowMs,
+    })
+  }
+
+  /** 回合结束同步结算 Root：正常完成无后台 job/无 inbox 待投递则结清；失败/中止则标 blocked 且记已告警时刻（不重复推送）。 */
+  async function settleRootAfterTurnEnd(sid: string, outcome?: { blocked: boolean; reason: string; notifiedAt: number }): Promise<void> {
+    try {
+      const cur = rootTaskStore.getOpen(sid)
+      if (!cur) return
+      if (outcome?.blocked) {
+        rootDoneCandidate.delete(sid)
+        rootTaskStore.updateAssessment(sid, {
+          phase: "blocked",
+          phaseReason: outcome.reason,
+          runningBgJobIds: cur.runningBgJobIds,
+          runningBgJobLabels: cur.runningBgJobLabels,
+          runningBgOldestAt: cur.runningBgOldestAt,
+          lastActivityAt: Date.now(),
+          nowMs: Date.now(),
+        })
+        rootTaskStore.markBlockNotified(sid, outcome.notifiedAt, outcome.reason)
+        return
+      }
+      if (bgWaits.has(sid)) return // 已交接后台等待：由 bgWaits 完成时结算
+      // 只拉最新一页（≤200 条），不为找远古 origin 多页深翻放大 IO
+      const msgs = await fetchSessionWindow(client.session, sid).catch(() => null)
+      if (!msgs || msgs.length === 0 || !rootTaskStore.hasOpen(sid)) return
+      await applyRootAssessment(sid, msgs as unknown as Parameters<typeof evaluateRootTaskWindow>[0], Date.now())
+    } catch (error) {
+      console.warn("[root-task] 回合末 Root 结算异常（不影响回合）:", toErrorMessage(error))
+    }
+  }
+
+  async function rootTaskMonitorTick(): Promise<void> {
+    if (rootMonitorRunning) return
+    rootMonitorRunning = true
+    try {
+      // A) 未被车道收养的外部/并入目标兜底（quiet/免打扰/审批等待导致车道跳过拉窗时仍正常建账，与推送偏好解耦）
+      for (const t of progressLaneTargets()) {
+        const sid = t.sessionId
+        if (rootTaskStore.hasOpen(sid)) continue
+        if (!isBoundSession(t.userId, sid)) continue
+        const nowA = Date.now()
+        if (nowA - (rootFetchAt.get(sid) ?? 0) < 60_000) continue
+        rootFetchAt.set(sid, nowA)
+        const msgs = await fetchSessionWindow(client.session, sid).catch(() => null)
+        if (msgs && msgs.length > 0 && !rootTaskStore.hasOpen(sid)) {
+          await adoptRootFromWindow(sid, t.userId, msgs as unknown as Parameters<typeof evaluateRootTaskWindow>[0])
+        }
+      }
+
+      // B) 未结 Root 在真缝隙期（无任何模型轮车道与结算占用）的监督
+      for (const snap of rootTaskStore.openRoots()) {
+        const sid = snap.sessionId
+        if (!rootGapLaneFree(sid)) continue
+        if (!isBoundSession(snap.userId, sid)) continue // 绑定切走期间零拉窗零推送（切回后新指令前也会做新鲜度结算）
+
+        const nowMs = Date.now()
+        // 15s 拉窗门（叠加 12s tick 实际约 24s 拉一次，车道拉过窗时共享 rootFetchAt 不重复拉）
+        if (nowMs - (rootFetchAt.get(sid) ?? 0) >= 15_000) {
+          rootFetchAt.set(sid, nowMs)
+          const msgs = await fetchSessionWindow(client.session, sid).catch(() => null)
+          if (msgs && msgs.length > 0 && rootTaskStore.hasOpen(sid) && rootGapLaneFree(sid)) {
+            await applyRootAssessment(sid, msgs as unknown as Parameters<typeof evaluateRootTaskWindow>[0], nowMs, { fromGap: true })
+          }
+        }
+
+        const rt = rootTaskStore.getOpen(sid)
+        if (!rt) continue
+        if (!isBoundSession(rt.userId, sid) || !rootGapLaneFree(sid)) continue
+
+        // B1) 缝隙受阻即报（外部/后台通知触发回合失败无人值守的出口；30 分钟固定去抖，不受短暂相位翻动清零）
+        if (rt.phase === "blocked" && (nowMs - (rt.lastBlockNoticeAt ?? 0) >= ROOT_TASK_BLOCK_NOTICE_MIN_GAP_MS || rt.phaseReason !== rt.lastBlockReason)) {
+          const clkB = progressClocks.get(sid)
+          if (clkB?.inFlight) continue
+          const isQuota = /quota|rate limit|usage limit|限额|5-hour/i.test(rt.phaseReason)
+          const hint = isQuota
+            ? "建议：等限额窗口重置后回复「继续推进」即可接着原任务继续（原起点不变、继续累计），也可随时发「进度如何了」只读查询。"
+            : "建议：回复「继续推进」让它接着干（原计时起点不变），或发 /stop 终止本任务跟踪。"
+          const body = [
+            `⚠️ 原始任务受阻停摆（尚未完成，已累计运行 ${formatDurationCn(Math.max(0, nowMs - rt.originAt))}）`,
+            `- 发起：${fmtClockHm(rt.originAt)}「${redactSecrets(rt.originPrompt.slice(0, 40))}」`,
+            `- 状态：${rootPhaseLabel(rt.phase)}`,
+            `- 原因：${redactSecrets(rt.phaseReason)}`,
+            `- ${hint}`,
+          ].join("\n")
+          rootTaskStore.markBlockNotified(sid, nowMs, rt.phaseReason)
+          rootSettlingSessions.add(sid)
+          try {
+            const ok = await safeDeliver({ ...ctxForUser(rt.userId), msgId: "", anchorSessionId: sid }, body).catch(() => false)
+            if (ok && clkB) {
+              clkB.lastNoticeAt = Math.max(clkB.lastNoticeAt, Date.now())
+              clkB.lastAttemptAt = Math.max(clkB.lastAttemptAt, Date.now())
+            } else if (!ok) {
+              rootTaskStore.markBlockNotified(sid, nowMs - ROOT_TASK_BLOCK_NOTICE_MIN_GAP_MS + 60_000, rt.phaseReason)
+            }
+          } finally {
+            rootSettlingSessions.delete(sid)
+          }
+          continue
+        }
+
+        // B2) 缝隙心跳：waiting_job（等后台 job 永不报停滞）与无人接管但窗口未完结的 active 观察都按 15m 节拍报告累计时长
+        if (rt.phase !== "waiting_job" && rt.phase !== "active") continue
+        const profile = notifyPrefs.profileOf(rt.userId)
+        if (profile === "quiet" || routineNoticeSuppressed(profile, quietHoursSpec, nowMs)) continue
+        let clock = progressClocks.get(sid)
+        if (clock?.inFlight || clock?.waiting) continue
+        if (!clock) {
+          clock = createProgressNoticeClock(rt.rootId, rt.rootId, rt.originAt, nowMs, "bg")
+          progressClocks.set(sid, clock)
+        } else {
+          if (clock.turnKey !== rt.rootId) {
+            clock.turnKey = rt.rootId
+            clock.gen += 1
+          }
+          reanchorProgressClock(clock, rt.rootId, rt.originAt, "bg")
+          clock.turnStartAt = rt.originAt
+          clock.lane = "bg"
+        }
+        const commitNow = Date.now()
+        const box = { guide: false, sent: false, gen: clock.gen, aborted: false }
+        const shouldCancel = () => !rootTaskStore.hasOpen(sid) || !rootGapLaneFree(sid) || !isBoundSession(rt.userId, sid) || clock!.gen !== box.gen
+        if (tryBeginProgressNotice(clock, commitNow, BG_HEARTBEAT_MS, PROGRESS_RETRY_MS)) {
+          try {
+            box.guide = beginGuideIfNeeded(rt.userId)
+            const safeLabels = rt.runningBgJobLabels.map((s) => redactSecrets(s))
+            const jobLabel = safeLabels.length > 0
+              ? `等待后台任务：${safeLabels.slice(0, 2).join("、")}${rt.runningBgJobIds.length > 2 ? ` 等 ${rt.runningBgJobIds.length} 个` : ""}${rt.runningBgOldestAt > 0 ? `（最早已跑 ${Math.max(0, Math.floor((commitNow - rt.runningBgOldestAt) / 60_000))} 分钟）` : ""}`
+              : rt.phase === "active" ? "窗口显示有未完结触发，持续观察模型接续（原始任务未结束）" : "等待下一步自动接续触发（原始任务未结束）"
+            const plan = planUnifiedProgressNotice({
+              lane: "bg",
+              noticeKind: "heartbeat",
+              nowMs: commitNow,
+              execStartAt: rt.originAt,
+              lastProgressAt: commitNow,
+              runningDetails: [],
+              actionFallback: null,
+              toolCalls: 0,
+              prevToolCalls: clock.prevToolCalls,
+              failedTools: 0,
+              showGuide: box.guide,
+            })
+            plan.params = {
+              title: "任务进度",
+              progress: rt.runningBgJobIds.length > 0 ? "等待后台任务中" : "原始任务跟踪中",
+              elapsedMs: Math.max(0, commitNow - rt.originAt),
+              itemTitle: redactSecrets(jobLabel),
+              resultText: rt.runningBgJobIds.length > 0
+                ? `${rt.runningBgJobIds.length} 个后台任务在跑，模型等完成通知自动继续`
+                : rt.phase === "active" ? "无车道接管的未完结回合观察中，若持续无活动将自动转受阻提醒" : "模型本轮暂歇，原始任务持续计时等待接续",
+              overallText: `原始任务仍在执行 · ${redactSecrets(rt.phaseReason)}（自 ${fmtClockHm(rt.originAt)} 发起持续计时）`,
+            }
+            const text = formatLongTaskProgressNotice(plan.params) + (plan.guideLine ? `\n${plan.guideLine}` : "")
+            console.log(`[root-task] 缝隙进度简报 root=${rt.rootId} elapsedMin=${Math.round((commitNow - rt.originAt) / 60_000)} bgJobs=${rt.runningBgJobIds.length}`)
+            box.sent = await deliverBgNotice({ ...ctxForUser(rt.userId), msgId: "", anchorSessionId: sid }, sid, text, {
+              muteButton: true,
+              shouldCancel,
+            })
+          } finally {
+            guideInFlight.delete(rt.userId)
+            box.aborted = shouldCancel()
+            finishProgressNotice(clock, "heartbeat", clock.prevToolCalls, box.sent, Date.now(), box.gen, box.aborted)
+            if (box.guide && box.sent) noticeOnboarding.markGuideShown(rt.userId)
+          }
+        }
+      }
+    } finally {
+      rootMonitorRunning = false
+    }
+  }
+
   async function progressNoticeTick(): Promise<void> {
     const targets = progressLaneTargets()
     // 跨会话并发、同会话由钟的 inFlight 互斥：某用户分钟配额满/网关慢不造成其他会话队头阻塞
     await Promise.all(
       targets.map((t) => notifyProgressLane(t).catch((error) => console.warn("[bridge] 过程通知异常（不影响回合）:", toErrorMessage(error)))),
     )
+    await rootTaskMonitorTick().catch((error) => console.warn("[root-task] 监控异常（不影响回合）:", toErrorMessage(error)))
     // 摘除已无在途回合的会话钟（不摘正在投递的钟，避免与闭包引用脱钩）
     const alive = new Set<string>(targets.map((t) => t.sessionId))
     for (const sid of bgWaits.keys()) alive.add(sid)
+    for (const rt of rootTaskStore.openRoots()) alive.add(rt.sessionId)
     for (const [sid, clock] of [...progressClocks.entries()]) {
       if (!alive.has(sid) && !clock.inFlight) progressClocks.delete(sid)
     }
@@ -2011,10 +2400,13 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     summary: (userId: string): string => {
       const sid = sessions.getSession(userId)?.sessionId
       const ext = externalTurns.list().filter((r) => !sid || r.sessionId === sid)
-      return formatStatusLine(queueViewFor(userId), {
+      const baseStatus = formatStatusLine(queueViewFor(userId), {
         externalActiveCount: ext.length,
         ...(ext.length > 0 ? { externalOldestSince: Math.min(...ext.map((r) => r.since)) } : {}),
       })
+      const sidStatus = sessions.getSession(userId)?.sessionId ?? ""
+      const rootLine = sidStatus ? formatRootLineForSession(sidStatus) : undefined
+      return rootLine ? `${baseStatus}\n${rootLine}` : baseStatus
     },
     clear: (userId: string): number => {
       const jobs = [...msgQueue.listUser(userId)]
@@ -2060,6 +2452,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     /** 被停的会话是否有 QQ 侧（含 steer 并入）在途回合记录 */
     qqOwned: boolean
   }> {
+    rootTaskStore.closeRootsForUser(userId, "cancelled", Date.now())
+    const stopBoundSid = sessions.getSession(userId)?.sessionId
+    if (stopBoundSid) rootTaskStore.closeRoot(stopBoundSid, "cancelled", Date.now())
     const cleared = queueApi.clear(userId)
     // /stop 是任务级显式终止（owner 2026-12-19「清理当前任务全部内容」）：QQ 侧挂起物随停全清——
     // 审核挂起槽（abort 已终结引擎侧权限，本地槽残留会吞后续消息）、表单桥挂起条目（同理）、
@@ -2392,17 +2787,17 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       const session = sessions.getSession(userId)
       if (!session) return "当前还没有会话，发消息即可开始"
       const st = turnStats.get(session.sessionId)
+      const rtLine = formatRootLineForSession(session.sessionId)
       const busy = anyLaneBusy(userId) ? "处理中" : "空闲"
       const bg = bgWaits.has(session.sessionId) ? " · 后台等待在途" : ""
-      if (!st) return `当前会话：${busy}${bg}\n暂无工具调用记录（本会话新起或尚无动作类里程碑）`
-      return [
-        `当前会话：${busy}${bg}`,
-        `工具调用 ${st.tools} 次（失败 ${st.failed}）`,
-        st.lastTool ? `最近：${st.lastTool}` : "",
-        st.lastAt ? `最近活动：${agoLabel(st.lastAt)}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n")
+      const tail = st
+        ? [
+            `工具调用 ${st.tools} 次（失败 ${st.failed}）`,
+            st.lastTool ? `最近：${st.lastTool}` : "",
+            st.lastAt ? `最近活动：${agoLabel(st.lastAt)}` : "",
+          ].filter(Boolean).join("\n")
+        : "暂无工具调用记录（本会话新起或尚无动作类里程碑）"
+      return [`当前会话：${busy}${bg}`, rtLine ?? "", tail].filter(Boolean).join("\n")
     },
   }
 
@@ -2807,6 +3202,19 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           "如需中止当前回合请发 /stop；调整后台提醒可发 /notify。",
         ]),
       ]
+      if (rootTaskStore.hasOpen(sessionId)) {
+        // 纯只读快照只刷新相位与在跑 job 缓存，绝不因查询动作本身触发 done 关闭（关闭只归回合末结算与缝隙监控）
+        await applyRootAssessment(sessionId, msgs as unknown as Parameters<typeof evaluateRootTaskWindow>[0], Date.now(), { deferDone: true })
+      }
+      const rtSnap = rootTaskStore.getOpen(sessionId)
+      if (rtSnap) {
+        lines.splice(1, 0, formatRootLine(rtSnap))
+      } else {
+        const lastRt = rootTaskStore.lastClosed(sessionId)
+        if (lastRt && lastRt.closeReason === "completed" && Date.now() - lastRt.closedAt < 2 * 3600_000) {
+          lines.splice(1, 0, formatLastClosedRootLine(lastRt))
+        }
+      }
       await safeDeliver(ctx, redactSecrets(lines.filter(Boolean).join("\n")))
     } catch (error) {
       console.warn("[notify-card] 实时状态回查失败:", toErrorMessage(error))
@@ -3097,7 +3505,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         }
       }
 
-      if (laneBusy(lane, laneBusySid) && !ctx.attachments?.length && laneBusySid && isProgressQueryText(ctx.content)) {
+      if (!ctx.attachments?.length && laneBusySid && (isProgressQueryText(ctx.content) || (rootTaskStore.hasOpen(laneBusySid) && isRootStatusQuery(ctx.content))) && (laneBusy(lane, laneBusySid) || rootTaskStore.hasOpen(laneBusySid))) {
         // 修②：纯进度/结果询问在忙时（含外部回合忙）不弹选择卡、不入队等待、不 steer 打断，立即只读回当前进度快照并结清认领账。
         console.log(`[bridge] 忙时纯进度询问只读直答 session=${shortId(laneBusySid)} msg=${shortId(ctx.msgId)}`)
         await deliverLiveSessionSnapshot(ctx, laneBusySid, { terse: true })
@@ -3206,6 +3614,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       let promptId = "" // 修复⑧：本回合 user 消息 id（直答归属锚点）
       let selfSteerTakeoverExit = false // D10：前台因自 steer 并入提前退出（finally 不在 steer 未结时提前放行其他待选）
       let anchorDirectory: string | undefined = undefined // 权限链目录（catch 转后台续作也要用，随 try 内赋值）
+let rootCreatedByThisTurn = false
+let promptAccepted = false
       try {
         // 会话隔离：派发跟锚定不跟漂移——锚定会话直发（哪怕绑定已切走）；
         // 无锚定（null lane，从未绑定）才 getOrCreate 解析并落新绑定。
@@ -3268,6 +3678,16 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         trackId = ctx.msgId || `redispatch-${sessionId}-${turnStart}`
         inflight.record({ msgId: trackId, userId: ctx.userId, sessionId, text: content.slice(0, 300), at: Date.now() })
         inflight.markStage(trackId, "dispatched", { sessionId })
+        // 原始任务归属：synthetic/后台续跑不经此处故绝不新建；纯进度查询不新建/不重置；实质任务已有未结 Root Task 时并入同一 originAt 计时
+        rootSettlingSessions.add(sessionId)
+        // 非纯进度询问的新实质指令：若已有未结 Root 先做新鲜度结算（已 done 的旧 Root 立即结清防跨天残留起点污染新指令）
+        if (!isProgressQueryText(ctx.content) && !isRootStatusQuery(ctx.content)) {
+          if (rootTaskStore.hasOpen(sessionId)) await settleRootAfterTurnEnd(sessionId)
+          if (!rootTaskStore.hasOpen(sessionId)) {
+            rootTaskStore.startRoot({ sessionId, userId: ctx.userId, originAt: turnStart, originMsgId: "", originPrompt: content, originTrackId: trackId })
+            rootCreatedByThisTurn = true
+          }
+        }
         console.log(`[journal] dispatch user=${ctx.userId.slice(0, 8)}… msg=${shortId(trackId)} sid=${shortId(sessionId)}`)
         let replyText: string
         {
@@ -3289,6 +3709,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           onAccepted: (info) => {
           promptId = info.promptId
           inflight.markPromptId(trackId, info.promptId)
+          promptAccepted = true
+          rootTaskStore.bindOriginPrompt(sessionId, info.promptId, trackId)
           activeFgBySession.set(sessionId, { sessionId, msgId: trackId, userId: ctx.userId, promptId: info.promptId, at: turnStart })
             // DEF-20261118-P6 来源身份守卫：promptId=用户消息 id，入镜像 QQ 派发册——
             // 网关 RESUME 迟到重放的完成事件穿透时序锁后，仍被身份核对拦下（不重复摘要）。
@@ -3345,6 +3767,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         if (abortMarks.consume(sessionId, trackId)) {
           console.log(`[bridge] 回合已被用户中止，不投递回执 msg=${shortId(trackId)} sid=${shortId(sessionId)}`)
           inflight.settle(trackId, undefined, "cancelled")
+          rootTaskStore.closeRoot(sessionId, "cancelled", Date.now())
           return
         }
         let turnDelivered = false // DEF-qqbot-20261110-9：实际出站与否决定销账口径
@@ -3396,11 +3819,15 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         } else {
           inflight.settle(trackId, undefined, "answered")
         }
+        await settleRootAfterTurnEnd(sessionId)
       } catch (error) {
+        // 预建 Root 后引擎始终未受理（会话忙/网络/超限拒绝）：撤销预建 Root 不冒称任务已建，也绝不在 catch 里后续回填其他轮 promptId
+        if (rootCreatedByThisTurn && !promptAccepted) rootTaskStore.discardRoot(sessionId)
         // 用户主动中止后的异常收尾同口径：不报错、不转后台，台账按 cancelled 结清
         if (abortMarks.consume(sessionId, trackId)) {
           console.log(`[bridge] 回合已被用户中止（异常收尾静默），不投递回执 msg=${shortId(trackId)} sid=${shortId(sessionId)}`)
           inflight.settle(trackId, undefined, "cancelled")
+          rootTaskStore.closeRoot(sessionId, "cancelled", Date.now())
           return
         }
         if (error instanceof TurnInterruptedError) {
@@ -3410,6 +3837,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             return
           }
           await safeDeliver(ctx, formatTurnInterruptedNotice("foreground")).catch(() => {})
+          await settleRootAfterTurnEnd(sessionId, { blocked: true, reason: "回合被中止（未继续推进）", notifiedAt: Date.now() })
           return
         }
         if (error instanceof TurnFailedError) {
@@ -3423,6 +3851,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             return
           }
           await safeDeliver(ctx, redactSecrets(notice)).catch(() => {})
+          await settleRootAfterTurnEnd(sessionId, { blocked: true, reason: error.info.errorMessage || toErrorMessage(error), notifiedAt: Date.now() })
           return
         }
         if (error instanceof SupersededError) {
@@ -3517,6 +3946,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           const rescue = rescueText(classifyProviderError(errText), errText)
           await safeDeliver(ctx, rescue ?? `处理失败：${errText}`)
           inflight.settle(trackId, undefined, "error") // R 项：失败反馈已送达 = 终态，销账
+          if (promptAccepted) await settleRootAfterTurnEnd(sessionId, { blocked: true, reason: errText, notifiedAt: Date.now() })
         }
       } finally {
         if (sessionId) unsubscribeSession(sessionId, ctx.userId) // /watch 若仍挂着则保留订阅
@@ -3527,6 +3957,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         if (sessionId && laneOf(ctx.userId, sessionId) !== lane) busyUsers.delete(laneOf(ctx.userId, sessionId))
         // 只删自己注册的句柄：避免旧回合迟到的 finally 误删新回合注册项
         if (sessionId && activeFgBySession.get(sessionId)?.msgId === trackId) activeFgBySession.delete(sessionId)
+        if (sessionId) rootSettlingSessions.delete(sessionId)
         // 忙时选择：回合真结束而用户还没点按钮才按排队放行；
         // D10：若本次退出是自 steer 并入接管且合并回合仍在途，任务并未结束——保留待选槽与按钮卡给 steer 跟踪器收口放行。
         if (!(selfSteerTakeoverExit && steerSessionActive(sessionId))) await releaseHeldAsQueued(lane)
@@ -4021,8 +4452,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       pendingSteered = pendingSteered.filter((e) => !expiredSet.has(e.msgId))
 
       if (pendingSteered.length === 0) {
-        teardownSteerWatch(sessionId)
-        for (const d of deliveries) await safeDeliver(d.ctx, d.text).catch(() => {})
+        rootSettlingSessions.add(sessionId)
+        try {
+          teardownSteerWatch(sessionId)
+          for (const d of deliveries) await safeDeliver(d.ctx, d.text).catch(() => {})
+          if (expiredSet.size > 0) await settleRootAfterTurnEnd(sessionId, { blocked: true, reason: "并入任务的消息超时未确认完成，已停止自动跟踪", notifiedAt: Date.now() })
+        } finally {
+          rootSettlingSessions.delete(sessionId)
+        }
         releaseSteeredSessionQueues(sessionId)
         return
       }
@@ -4032,7 +4469,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       }
 
       const reason: SettleReason =
-        r.outcome === "interrupted" ? "cancelled" : r.outcome === "failed" && !r.answer ? "error" : "answered"
+        r.outcome === "interrupted" ? "cancelled" : r.outcome === "failed" ? "error" : "answered"
       const doneEntries = pendingSteered.filter((e) => inflight.settle(e.msgId, e.attemptId, reason))
       console.log(
         `[bridge] steer 并入回合已终结 session=${shortId(sessionId)} count=${doneEntries.length}/${pendingSteered.length} outcome=${r.outcome ?? "?"} reason=${reason}`,
@@ -4055,7 +4492,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
                     ...(r.errorType ? { errorType: r.errorType } : {}),
                   },
                   "steer",
-                )
+                ) + (r.answer ? `\n\n模型中断前已产出内容（可能不完整，仅供参考）：\n\n${r.answer}` : "")
         const byUser = new Map<string, MessageContext>()
         for (const e of doneEntries) {
           if (byUser.has(e.userId)) continue
@@ -4065,8 +4502,17 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         for (const ctx of byUser.values()) deliveries.push({ ctx, text: redactSecrets(body) })
       }
       mirror.scheduleUnlock(sessionId)
-      teardownSteerWatch(sessionId)
-      for (const d of deliveries) await safeDeliver(d.ctx, d.text).catch(() => {})
+      // Root 结算占用先占位再摘除 steer 占用与投递：防「结果还没发完监控抢先补一张受阻卡」
+      rootSettlingSessions.add(sessionId)
+      try {
+        teardownSteerWatch(sessionId)
+        for (const d of deliveries) await safeDeliver(d.ctx, d.text).catch(() => {})
+        if (reason === "answered") await settleRootAfterTurnEnd(sessionId)
+        else if (reason === "error") await settleRootAfterTurnEnd(sessionId, { blocked: true, reason: r.errorMessage || "并入回合失败", notifiedAt: Date.now() })
+        else await settleRootAfterTurnEnd(sessionId, { blocked: true, reason: "并入回合被中止（未继续推进）", notifiedAt: Date.now() })
+      } finally {
+        rootSettlingSessions.delete(sessionId)
+      }
       releaseSteeredSessionQueues(sessionId)
     } catch (error) {
       console.error(`[bridge] steer 跟踪轮询失败 session=${shortId(sessionId)}:`, toErrorMessage(error))
@@ -4120,6 +4566,25 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         mirror.beginTurn(sessionId)
       }
       steerMarks.mark(sessionId, promptId)
+      // Root 归属：steer 并入已开 Root 自然沿用同一 originAt；尚无 Root（外部任务尚无账）按当前回合原始发起 user 建账
+      try {
+        const isQuerySteer = !opts?.newLedgerEntry && (isProgressQueryText(bodyText) || isRootStatusQuery(bodyText))
+        if (!isQuerySteer && !rootTaskStore.hasOpen(sessionId)) {
+          const wMsgs = await fetchSessionWindow(client.session, sessionId).catch(() => null)
+          const ou = wMsgs ? findTurnOriginUser(wMsgs as unknown as Parameters<typeof evaluateRootTaskWindow>[0], (tx) => isProgressQueryText(tx)) : null
+          if (!ou || rootTaskStore.lastClosed(sessionId) == null || ou.created >= (rootTaskStore.lastClosed(sessionId)!.closedAt - 5000)) {
+            rootTaskStore.startRoot({
+              sessionId,
+              userId: ctx.userId,
+              originAt: ou?.created || baseline,
+              originMsgId: ou?.id || promptId,
+              originPrompt: ou?.text || bodyText,
+            })
+          }
+        }
+      } catch {
+        // Root 账本补充失败绝不改变已受理 steer 的返回值（防重复排队）
+      }
       console.log(`[bridge] 忙时 steer 并入 lane=${shortId(sessionId)} msg=${shortId(ctx.msgId)}（回合结束再结清）`)
       return true
     } catch (error) {

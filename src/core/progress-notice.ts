@@ -162,8 +162,8 @@ export function tryBeginProgressNotice(clock: ProgressNoticeClock, nowMs: number
 }
 
 /**
- * 发送结束落账：释放 inFlight；只有 sent=true（用户真实收到）才把 lastNoticeAt 记为实际送达时刻并扣一次停滞额度、
- * 更新工具计数；失败时 lastAttemptAt 已挡 60 秒重试，下轮（60 秒后）即可重试而不必等满 15 分钟。
+ * 发送结束落账：释放 inFlight；sent=true（用户真实收到，即便随后 aborted 翻真）一律把 lastNoticeAt 记为实际送达时刻守住 15m 间隔；
+ * 未 aborted 且同代次才扣停滞额度/更新工具计数；未送达失败由 lastAttemptAt 退避（60s → 5m → 15m）。
  */
 export function finishProgressNotice(
   clock: ProgressNoticeClock,
@@ -175,15 +175,15 @@ export function finishProgressNotice(
   aborted = false,
 ): void {
   clock.inFlight = false
-  // 投递被取消（/stop、回合结束、已换回合）不算网关失败：不推 lastNoticeAt、不加退避、不动计数
+  // 已真实送达（sent=true）的消息即便随后 shouldStop/aborted 翻真（回合结束、车道切换、代次变化），用户确实已经收到：
+  // 必须推进 lastNoticeAt 守住「距上一条已收消息 ≥15m」。aborted 只豁免未送达消息的重试退避与回合内计数写回。
+  if (sent) clock.lastNoticeAt = Math.max(clock.lastNoticeAt, nowMs)
   if (aborted) return
   const sameTurn = forGen === undefined || clock.gen === forGen
   if (!sent) {
     if (sameTurn) clock.failStreak += 1
     return
   }
-  // 旧回合在飞简报即便晚到，用户确实收到了：lastNoticeAt 仍单调推进守住「距上一条已收消息 ≥15m」
-  clock.lastNoticeAt = Math.max(clock.lastNoticeAt, nowMs)
   // 但回合内计数/停滞额度/零进展段只属原代次：跨代次的迟到 finish 绝不写回新回合
   if (!sameTurn) return
   clock.failStreak = 0
