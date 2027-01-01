@@ -5,6 +5,7 @@
 //          progressFingerprintOf, progressMetricsOf, findLastToolActivity, collectRunningToolDetails,
 //          describeLastAction, formatToolAction, buildLongToolSignature, classifyBgTurn, shouldTreatAsStartDead,
 //          formatLongToolNotice, formatActiveHeartbeat, formatSlowResponseNotice, formatManualInterventionNotice,
+//          formatWorkItemProgressNotice, formatDurationCn, WorkItemProgressNoticeInput, SixStateCounts,
 //          NORMAL_HEARTBEAT_MS, VERBOSE_HEARTBEAT_MS, DEFAULT_QUIET_HOURS_SPEC
 // @pos:    core - 后台任务通知纯逻辑：状态分类、服务端快照进展指纹、动作摘要、通知文案（零 IO）
 //
@@ -460,6 +461,75 @@ function metricLine(toolCalls: number, failedTools: number, ratioText?: string |
   if (toolCalls > 0) parts.push(`本回合已调用工具 ${toolCalls} 次（失败 ${failedTools} 次）`)
   if (ratioText) parts.push(`已核对进度 ${ratioText}`)
   return parts.length > 0 ? parts.join(" · ") : null
+}
+
+export type SixStateKey = "pass" | "fail" | "partial" | "blocked" | "skip" | "hold"
+export type SixStateCounts = Partial<Record<SixStateKey, number>>
+
+/** 时长中文展示：不足 1 小时显示「N 分钟」，满 1 小时显示「X 小时 Y 分」（四舍五入到整分钟，非负）。 */
+export function formatDurationCn(ms: number): string {
+  const totalMin = Math.max(0, Math.round(ms / 60_000))
+  const h = Math.floor(totalMin / 60)
+  const m = totalMin % 60
+  return h > 0 ? `${h} 小时 ${m} 分` : `${m} 分钟`
+}
+
+function formatSixCounts(s: SixStateCounts): string {
+  const parts: string[] = []
+  for (const k of ["pass", "fail", "partial", "blocked", "skip", "hold"] as const) {
+    const v = s[k] ?? 0
+    if (v > 0) parts.push(`${k}=${v}`)
+  }
+  return parts.join(" / ") || "无"
+}
+
+export interface WorkItemProgressNoticeInput {
+  workItemId: string
+  /** 已落链工作项数 */
+  landedItems: number
+  /** 计划工作项总数 */
+  totalItems: number
+  /** 本轮累计已运行毫秒 */
+  elapsedTotalMs: number
+  /** 起跑时刻标签（如 "10:35:32 起跑"），可选 */
+  runStartLabel?: string
+  /** 本工作项用时毫秒（缺省或 <=0 时不显示该行） */
+  itemDurationMs?: number
+  /** 本工作项落判用例数 */
+  itemTotal: number
+  itemCounts: SixStateCounts
+  /** 本工作项失败用例 ID（最多列前 3 条；无失败时不显示该行） */
+  failCaseIds?: readonly string[]
+  judgedTotal: number
+  targetTotal: number
+  totalCounts: SixStateCounts
+}
+
+/**
+ * 工作项进度简报标准模板（owner 审定的对齐版式，唯一固化出口）：
+ * - 标签：本轮已运行 / 工作项用时 / 工作项结果（5 字）与 失败用例 / 全轮累计（4 字，不加全角空格硬凑）；
+ * - 中文冒号「：」；失败用例最多列前 3 条、无失败整行省略；明细行不加宽度不一的 emoji 前缀。
+ */
+export function formatWorkItemProgressNotice(input: WorkItemProgressNoticeInput): string {
+  const segLine =
+    input.itemDurationMs !== undefined && input.itemDurationMs > 0
+      ? `工作项用时：${formatDurationCn(input.itemDurationMs)}`
+      : ""
+  const fails = (input.failCaseIds ?? []).filter(Boolean).slice(0, 3).join("、")
+  const failLine = fails ? `失败用例：${fails}` : ""
+  const runLine = input.runStartLabel
+    ? `本轮已运行：${formatDurationCn(input.elapsedTotalMs)}（${input.runStartLabel}）`
+    : `本轮已运行：${formatDurationCn(input.elapsedTotalMs)}`
+  return [
+    `📊 ${input.workItemId} 已完成（进度 ${input.landedItems}/${input.totalItems} 个工作项）`,
+    runLine,
+    segLine,
+    `工作项结果：${input.itemTotal} 条（${formatSixCounts(input.itemCounts)}）`,
+    failLine,
+    `全轮累计：已判 ${input.judgedTotal}/${input.targetTotal} 条（${formatSixCounts(input.totalCounts)}）`,
+  ]
+    .filter(Boolean)
+    .join("\n")
 }
 
 export interface SlowResponseNoticeInput {
