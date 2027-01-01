@@ -5,7 +5,8 @@
 //          progressFingerprintOf, progressMetricsOf, findLastToolActivity, collectRunningToolDetails,
 //          describeLastAction, formatToolAction, buildLongToolSignature, classifyBgTurn, shouldTreatAsStartDead,
 //          formatLongToolNotice, formatActiveHeartbeat, formatSlowResponseNotice, formatManualInterventionNotice,
-//          formatWorkItemProgressNotice, formatDurationCn, WorkItemProgressNoticeInput, SixStateCounts,
+//          formatWorkItemProgressNotice, formatLongTaskProgressNotice, formatCaseCountsText,
+//          formatDurationCn, WorkItemProgressNoticeInput, LongTaskProgressNoticeInput, SixStateCounts,
 //          NORMAL_HEARTBEAT_MS, VERBOSE_HEARTBEAT_MS, DEFAULT_QUIET_HOURS_SPEC
 // @pos:    core - 后台任务通知纯逻辑：状态分类、服务端快照进展指纹、动作摘要、通知文案（零 IO）
 //
@@ -474,7 +475,8 @@ export function formatDurationCn(ms: number): string {
   return h > 0 ? `${h} 小时 ${m} 分` : `${m} 分钟`
 }
 
-function formatSixCounts(s: SixStateCounts): string {
+/** 测试场景六态计数 → 文本（仅非零项按固定顺序拼「pass=x / fail=y」；供调用方拼 resultText/overallText 参数，非通用模板内置规则）。 */
+export function formatCaseCountsText(s: SixStateCounts): string {
   const parts: string[] = []
   for (const k of ["pass", "fail", "partial", "blocked", "skip", "hold"] as const) {
     const v = s[k] ?? 0
@@ -482,6 +484,7 @@ function formatSixCounts(s: SixStateCounts): string {
   }
   return parts.join(" / ") || "无"
 }
+const formatSixCounts = formatCaseCountsText
 
 export interface WorkItemProgressNoticeInput {
   workItemId: string
@@ -527,6 +530,55 @@ export function formatWorkItemProgressNotice(input: WorkItemProgressNoticeInput)
     `工作项结果：${input.itemTotal} 条（${formatSixCounts(input.itemCounts)}）`,
     failLine,
     `全轮累计：已判 ${input.judgedTotal}/${input.targetTotal} 条（${formatSixCounts(input.totalCounts)}）`,
+  ]
+    .filter(Boolean)
+    .join("\n")
+}
+
+export interface LongTaskProgressNoticeInput {
+  /** 首行标题（自由文本，如 "WI-0005" 或 "登录模块重构"） */
+  title: string
+  /** 首行括号内进度短语（自由文本，如 "5/8 个阶段" 或 "第 3/8 步"） */
+  progress: string
+  /** 本轮累计运行毫秒 */
+  elapsedMs: number
+  /** 起跑时间标签（如 "10:35:32 起跑"），可选 */
+  runStartLabel?: string
+  /** 当前/刚完成的事项描述（自由文本） */
+  itemTitle: string
+  /** 本项用时毫秒（可选；缺省或 <=0 时「本项用时」整行不显示） */
+  itemDurationMs?: number
+  /** 本步结果摘要（自由文本——测试方传「15 条（pass=7）」、开发方传「改动 4 文件编译通过」，由调用方给） */
+  resultText: string
+  /** 问题/备注列表（自由文本；过滤空项后非空才显示「问题备注」整行，多项以「、」连接） */
+  notes?: readonly string[]
+  /** 整体进度摘要（自由文本——测试方传「已判 41/88…」、开发方传「8 模块已完成 3 个」，由调用方给） */
+  overallText: string
+}
+
+/**
+ * 通用长链任务进度简报唯一标准模板（不绑定用例/WI/开发任何领域）：
+ * - 全四字固定标签 + 全角冒号「：」，天然 100% 对齐，不加全角空格硬凑、明细行不加 emoji；
+ * - 标签固定，业务内容全部来自传入字符串参数（只有 本项用时 / 问题备注 两行按参数存在性条件显示）。
+ */
+export function formatLongTaskProgressNotice(input: LongTaskProgressNoticeInput): string {
+  const segLine =
+    input.itemDurationMs !== undefined && input.itemDurationMs > 0
+      ? `本项用时：${formatDurationCn(input.itemDurationMs)}`
+      : ""
+  const notes = (input.notes ?? []).map((x) => String(x ?? "").trim()).filter(Boolean).join("、")
+  const noteLine = notes ? `问题备注：${notes}` : ""
+  const timeLine = input.runStartLabel
+    ? `运行时间：${formatDurationCn(input.elapsedMs)}（${input.runStartLabel}）`
+    : `运行时间：${formatDurationCn(input.elapsedMs)}`
+  return [
+    `📊 ${input.title}（${input.progress}）`,
+    timeLine,
+    `当前事项：${input.itemTitle}`,
+    segLine,
+    `本步结果：${input.resultText}`,
+    noteLine,
+    `整体进度：${input.overallText}`,
   ]
     .filter(Boolean)
     .join("\n")
