@@ -17,7 +17,16 @@ export const EXTERNAL_TURN_TTL_MS = 30 * 60_000
 
 export interface ExternalTurnRecord {
   sessionId: string
+  /** 首次登记时刻（保持不变，用于展示「已持续时长」与进度心跳计时基准） */
   since: number
+  /** 最近一次活跃事件时刻（touch 刷新，专用于 TTL 过期判定，兼容缺省旧记录回退 since） */
+  lastActiveAt?: number
+}
+
+function activeAtOf(record: ExternalTurnRecord): number {
+  return typeof record.lastActiveAt === "number" && Number.isFinite(record.lastActiveAt) && record.lastActiveAt > 0
+    ? record.lastActiveAt
+    : record.since
 }
 
 export interface ExternalTurnLog {
@@ -50,13 +59,14 @@ export function readExternalTurns(file: string, now = Date.now(), ttlMs = EXTERN
     return []
   }
   if (!Array.isArray(parsed)) return []
-  return parsed.filter(isRecord).filter((record) => now - record.since < ttlMs)
+  return parsed.filter(isRecord).filter((record) => now - activeAtOf(record) < ttlMs)
 }
 
 export function createExternalTurnLog(file: string, opts: { ttlMs?: number; now?: () => number } = {}): ExternalTurnLog {
   const ttlMs = opts.ttlMs ?? EXTERNAL_TURN_TTL_MS
   const now = opts.now ?? Date.now
   const records = new Map<string, ExternalTurnRecord>()
+  const lastSavedAt = new Map<string, number>()
   for (const record of readExternalTurns(file, now(), ttlMs)) records.set(record.sessionId, record)
   function persist(): void {
     try {
@@ -68,21 +78,31 @@ export function createExternalTurnLog(file: string, opts: { ttlMs?: number; now?
       console.error("[external-turns] 外部回合在途标记落盘失败:", error instanceof Error ? error.message : error)
     }
   }
+  const persistThrottled = (sessionId: string, force: boolean): void => {
+    const nowMs = now()
+    const prev = lastSavedAt.get(sessionId) ?? 0
+    if (!force && nowMs - prev < 10_000) return // 活跃 touch 最多每 10s 落盘一次，防流式事件写盘风暴
+    lastSavedAt.set(sessionId, nowMs)
+    persist()
+  }
   return {
     mark(sessionId) {
       if (!sessionId) return false
-      // 已在册但外部回合仍在活跃推进（step/tool 事件）→ 滚动刷新活跃时刻并落盘（返回 false 保持不重复打新日志），
-      // 防长外部回合/单工具长等待超 30min TTL 后在外部进程（看门狗 countInflight 读盘）被误判空闲放行。
-      if (records.has(sessionId)) {
-        records.set(sessionId, { sessionId, since: now() })
-        persist()
+      // 已存在的活跃外部回合：since 保持不变（真实持续时长与首条心跳计时基准），只刷新 lastActiveAt（TTL 判据）
+      // 并按 10s 节流落盘；新增立即落盘保证跨进程看门狗立即可见。
+      const existing = records.get(sessionId)
+      if (existing) {
+        records.set(sessionId, { sessionId, since: existing.since, lastActiveAt: now() })
+        persistThrottled(sessionId, false)
         return false
       }
-      records.set(sessionId, { sessionId, since: now() })
+      records.set(sessionId, { sessionId, since: now(), lastActiveAt: now() })
+      lastSavedAt.set(sessionId, now())
       persist()
       return true
     },
     clear(sessionId) {
+      lastSavedAt.delete(sessionId)
       if (!records.delete(sessionId)) return false
       persist()
       return true
@@ -90,10 +110,11 @@ export function createExternalTurnLog(file: string, opts: { ttlMs?: number; now?
     reset() {
       if (records.size === 0) return
       records.clear()
+      lastSavedAt.clear()
       persist()
     },
     list() {
-      return [...records.values()].filter((record) => now() - record.since < ttlMs)
+      return [...records.values()].filter((record) => now() - activeAtOf(record) < ttlMs)
     },
   }
 }

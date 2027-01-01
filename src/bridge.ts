@@ -116,7 +116,7 @@ import { truncate } from "./core/util.js"
 import { createDelivery, qqPromptHints, UNDELIVERED_NOTICE } from "./core/delivery.js"
 import { createNotifySink } from "./core/notify-sink.js"
 import { handleApprovalInteraction, sendApprovalCard } from "./core/card-approval.js"
-import { createBusyChoiceLedger, decodeBusyButtonData, previewOf, sendBusyChoiceCard, type HeldItem } from "./core/busy-choice.js"
+import { createBusyChoiceLedger, decodeBusyButtonData, previewOf, sendBusyChoiceCard, isProgressQueryText, type HeldItem } from "./core/busy-choice.js"
 import { createFormBridge, renderFormPrompt } from "./core/form-bridge.js"
 import { recordMessage, resolveQuote, resolveQuoteEntry, scopeKeyOf, extractEmbeddedQuote, extractEmbeddedQuoteAttachments } from "./core/context-buffer.js"
 import { buildQuotedContext, quotedAttachmentsOf } from "./core/quote-context.js"
@@ -1538,6 +1538,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     },
   })
 
+  const lastExternalHbAt = new Map<string, number>()
+  let externalHbChecking = false
+
   // L 项：常驻交互监听——轮询全局待答权限 + 表单，反查 QQ 用户后推送。
   // 覆盖"桌面端回合发起的交互"（昨晚事故盲区）：bot 空闲时也能把弹窗送到 QQ。
   const INTERACTION_WATCH_MS = (() => {
@@ -1581,10 +1584,56 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     )
   }
 
+  async function externalHeartbeatTick(): Promise<void> {
+    if (externalHbChecking) return
+    const extRecords = externalTurns.list()
+    // 清理已结束会话的心跳节流键，保证下一段新外部回合重新从登记时刻满 15 分钟才首报
+    const activeSids = new Set(extRecords.map((r) => r.sessionId))
+    for (const sid of [...lastExternalHbAt.keys()]) if (!activeSids.has(sid)) lastExternalHbAt.delete(sid)
+    if (extRecords.length === 0) return
+    externalHbChecking = true
+    try {
+      const sids = [...new Set(extRecords.map((r) => r.sessionId))]
+      const now = Date.now()
+      for (const sid of sids) {
+        // 已有 bgWait 双轨监督或 steer 跟踪器或 QQ 自有回合在管的会话跳过，不叠发外部心跳
+        if (bgWaits.has(sid) || steerSessionActive(sid)) continue
+        const binding = sessions.all().find((s) => s.sessionId === sid)
+        if (!binding) continue
+        if (busyUsers.has(laneOf(binding.userId, sid))) continue
+        const profile = notifyPrefs.profileOf(binding.userId)
+        if (routineNoticeSuppressed(profile, quietHoursSpec, now)) continue
+        const firstSince = Math.min(...extRecords.filter((r) => r.sessionId === sid).map((r) => r.since))
+        const baseAt = Math.max(firstSince, lastExternalHbAt.get(sid) ?? 0)
+        if (now - baseAt < BG_HEARTBEAT_MS) continue
+        const msgs = await fetchSessionWindow(client.session, sid).catch(() => null)
+        if (!msgs) continue
+        const action = describeLastAction(msgs, "", 0, now) ?? "外部任务持续执行中"
+        const metrics = progressMetricsOf(msgs, "", 0, progressPattern)
+        const text = formatLongTaskProgressNotice({
+          title: "外部任务进度",
+          progress: "外部回合执行中",
+          elapsedMs: Math.max(0, now - firstSince),
+          itemTitle: action,
+          resultText: `窗口内工具 ${metrics.toolCalls} 次（失败 ${metrics.failedTools} 次、在跑 ${metrics.runningCount} 个）`,
+          overallText: "外部回合结束后经摘要镜像回传结果",
+        }) + (!noticeOnboarding.hasShownGuide(binding.userId) ? "\n使用说明：点下方【查进度】看实时细节、【静音提醒】关闭过程提醒（本说明后续简报不再重复）。" : "")
+        lastExternalHbAt.set(sid, now)
+        console.log(`[bridge] 外部回合进度心跳 session=${shortId(sid)} execMin=${Math.round((now - firstSince) / 60_000)} tools=${metrics.toolCalls}`)
+        await deliverBgNotice({ ...ctxForUser(binding.userId), anchorSessionId: sid }, sid, text, { muteButton: true })
+        if (!noticeOnboarding.hasShownGuide(binding.userId)) noticeOnboarding.markGuideShown(binding.userId)
+      }
+    } finally {
+      externalHbChecking = false
+    }
+  }
+
   async function interactionTick(): Promise<void> {
     try {
       // goal 状态轮询：piggyback 同一 12s tick，内部 5min 节流
       void goalWatchTick().catch(() => {})
+      // 修③：外部回合 15 分钟进度心跳 piggyback 同一 tick（内部 15min 节流，无新定时器）
+      void externalHeartbeatTick().catch(() => {})
       // 权限轮询兜底（SSE permission.asked 即时推送为主，轮询为断线兜底，双防线）。
       // DEF-qqbot-20261112-4（抄袭桌面形态）：改按会话端点（GET /session/:id/permission，
       // 引擎按会话自身实例路由）逐绑定会话轮询——零 directory 簿记；只有绑定会话才
@@ -2531,22 +2580,28 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       : { type: "c2c", userId: clicker, msgId: "", content: "" }
   }
 
-  async function deliverLiveSessionSnapshot(ctx: MessageContext, sessionId: string): Promise<void> {
+  async function deliverLiveSessionSnapshot(ctx: MessageContext, sessionId: string, opts?: { terse?: boolean }): Promise<void> {
     try {
       const msgs = await fetchSessionWindow(client.session, sessionId)
       const metrics = progressMetricsOf(msgs, "", 0, progressPattern)
       const action = describeLastAction(msgs, "", 0, Date.now())
       const pend = perm.getPending(ctx.userId)
       const formP = formBridge.hasPending(ctx.userId)
+      const extRows = opts?.terse ? externalTurns.list().filter((r) => r.sessionId === sessionId) : []
       const lines = [
         "📊 当前会话实时状态（只读查询，零模型调用）",
+        extRows.length > 0
+          ? `当前在跑：外部任务（后台任务唤醒/桌面发起，已持续约 ${Math.max(0, Math.round((Date.now() - Math.min(...extRows.map((r) => r.since))) / 60_000))} 分钟）`
+          : "",
         action ? `最近动作：${truncate(action, 110)}` : "最近动作：窗口内暂无工具调用",
         `窗口内工具 ${metrics.toolCalls} 次（失败 ${metrics.failedTools} 次，正在运行 ${metrics.runningCount} 个）`,
         pend ? "权限状态：有审批待裁决（请先点审批卡按钮或回复「允许 / 总是 / 拒绝」）" : formP ? "表单状态：有选择/提问待作答" : "权限/表单：无挂起",
         metrics.ratioText ? `进度参考：${metrics.ratioText}` : "",
-        "如需中止当前回合请发 /stop；调整后台提醒可发 /notify。",
+        ...(opts?.terse ? [] : [
+          "如需中止当前回合请发 /stop；调整后台提醒可发 /notify。",
+        ]),
       ]
-      await safeDeliver(ctx, lines.filter(Boolean).join("\n"))
+      await safeDeliver(ctx, redactSecrets(lines.filter(Boolean).join("\n")))
     } catch (error) {
       console.warn("[notify-card] 实时状态回查失败:", toErrorMessage(error))
     }
@@ -2834,6 +2889,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           console.log(`[bridge] 相同意图已在执行/队列，跳过 msgId=${ctx.msgId}`)
           return
         }
+      }
+
+      if (laneBusy(lane, laneBusySid) && !ctx.attachments?.length && laneBusySid && isProgressQueryText(ctx.content)) {
+        // 修②：纯进度/结果询问在忙时（含外部回合忙）不弹选择卡、不入队等待、不 steer 打断，立即只读回当前进度快照并结清认领账。
+        console.log(`[bridge] 忙时纯进度询问只读直答 session=${shortId(laneBusySid)} msg=${shortId(ctx.msgId)}`)
+        await deliverLiveSessionSnapshot(ctx, laneBusySid, { terse: true })
+        releaseClaimed("answered", "progress-query-readonly")
+        return
       }
 
       if (laneBusy(lane, laneBusySid)) {

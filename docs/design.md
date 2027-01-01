@@ -256,7 +256,7 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 - `queue`：文字消息直接入 FIFO 排队，不弹卡也不自动 steer。
 - 附件消息在三种模式下都不弹卡也不 steer，直接走排队前预下载附件再入队。
 
-**「忙」的判定不分回合来源**：`laneBusy` 对 QQ 自有回合（`busyUsers`）、外部回合（引擎命令/桌面端/后台通知，`external-turns` 登记）与未结 steer lane 一致判忙；`/status` 摘要行（`formatStatusLine`）在 `externalTurns` 有当前会话记录时把外部在跑数计入「在途/执行中」显示并标注「（含外部 N）」、另附一行「外部任务：N 个非 QQ 派发回合在跑（已持续约 X 分钟…）」，**保证 `laneBusy` 为 true 时 `/status` 绝不显示在途与执行中全为 0**（杜绝「显示在途 0 却弹选择卡」的自相矛盾）。`external-turns.mark` 对已登记会话的活跃事件滚动刷新 `since` 并落盘，防长外部回合超 30 分钟 TTL 被提前误判空闲。
+**「忙」的判定不分回合来源**：`laneBusy` 对 QQ 自有回合（`busyUsers`）、外部回合（引擎命令/桌面端/后台通知，`external-turns` 登记）与未结 steer lane 一致判忙；`/status` 摘要行（`formatStatusLine`）在 `externalTurns` 有当前会话记录时把外部在跑数计入「在途/执行中」显示并标注「（含外部 N）」、另附一行「外部任务：N 个非 QQ 派发回合在跑（已持续约 X 分钟…）」，**保证 `laneBusy` 为 true 时 `/status` 绝不显示在途与执行中全为 0**（杜绝「显示在途 0 却弹选择卡」的自相矛盾）。`external-turns` 区分 `since`（首次登记时刻，用于已持续时长与心跳计时）与 `lastActiveAt`（最近活跃时刻，TTL 过期判定唯一基准，`activeAtOf` 供内存 `list()` 与跨进程 `readExternalTurns` 共用）：外部回合任何后续非结束活跃事件均滚动刷新 `lastActiveAt` 并按 10 秒节流原子落盘（新增/清除立即落盘），防长外部回合超 30 分钟 TTL 被提前误判空闲。忙时若收到纯进度/结果询问（`isProgressQueryText` 短句白名单匹配且动作/写入词强排除，最多 24 字去标点）：**不弹选择卡、不入队、不 steer 打断**，立即调用只读 `deliverLiveSessionSnapshot(..., { terse: true })`（全量查询零模型调用、标明当前在跑为外部任务及持续分钟、无尾部口令说教）回当前进度，认领账按 `answered` 结清。外部回合过程可见性：外部回合在跑且该会话无 `bgWait` 双轨、无 `steer` 跟踪、无 QQ 自有回合在管、未静音时，`externalHeartbeatTick`（piggyback 既有 `interactionTick` 12 秒 tick，零新定时器，内部按 `BG_HEARTBEAT_MS` = 15 分钟节流且首条也须从 `since` 满 15 分钟才发）用 `formatLongTaskProgressNotice` 全四字模板发外部任务进度简报，外部回合结束后停止（结果仍由摘要镜像回传，不重复打扰）。
 
 **steer 生命周期契约（`steer-tracker` + bridge 跟踪器）**：
 

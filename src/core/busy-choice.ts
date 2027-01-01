@@ -63,6 +63,19 @@ export function buildBusyChoiceKeyboard(choiceId: string): InlineKeyboard {
   return { content: { rows: [{ buttons: [make("steer"), make("queue")] }] } }
 }
 
+/**
+ * 纯进度/结果询问识别（修②用：仅匹配短进度/完成/结果问句，供忙时只读秒回不排队）：
+ * 严格白名单式短句匹配 + 动作/指令词强排除——宁可漏判退回原选择卡，也绝不把干活指令误判成查询而不执行。
+ */
+export function isProgressQueryText(raw: string): boolean {
+  const compact = String(raw ?? "").replace(/[\s?？!！。.,，、~～]/g, "")
+  if (!compact || compact.length > 24) return false
+  // 含动作/执行指令倾向一律排除（注意「执行完了」的「执行」不在排除词里，只排具体写入/修改/重跑等动作）
+  if (/帮我|请帮|请你|拜托|修改|改成|改为|修复|改|部署|提交|合并|新建|创建|删除|重跑|重新|再跑|跑一下|安装|下载|发送|发给我|发我|打开|关闭|重启|停止|继续|接着|整理|梳理|规划|写|总结|然后|顺便|执行一/i.test(compact)) return false
+  // 句尾疑问/状态尾锚（防「回合结束后再做事」「结束前别停」这类含「结束」的时间状语指令被误判为询问）
+  return /(完了(吗|没|呢)?|跑完了?(吗|没)?|做完了?(吗|没)?|结束了(吗|没)?|结果.{0,10}(出来了|出来|出了)(吗|没)?|结果.{0,10}好了|报告.{0,10}(出来了|出来|出了)(吗|没)?|进度.{0,6}(怎么样|怎样|如何|多少|到哪)了?|进展.{0,6}(怎么样|怎样|如何|多少|到哪)了?|怎么样|如何了?|好了吗|好了没)$/.test(compact)
+}
+
 /** 正文里的消息预览：压成单行、去掉反引号（会破坏代码块），超长截断 */
 export function previewOf(text: string, max = 200): string {
   const flat = text.replace(/`/g, "'").replace(/\s+/g, " ").trim()

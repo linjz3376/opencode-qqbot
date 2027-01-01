@@ -188,8 +188,20 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
   function trackExternalTurn(sessionId: string, type: string): void {
     // 结束事件一律清除（并入进 QQ 回合的外部回合随 QQ 回合一起结束，不能留下陈旧标记让 lane 一直算忙）；
     // 开始类事件在 QQ 回合在途时属于 QQ 回合本身，不记。
-    if (EXTERNAL_ENDED.has(type)) clearExternal(sessionId)
-    else if (EXTERNAL_ACTIVE.has(type) && !qqTurnActive.has(sessionId) && !deps.steerActiveOf?.(sessionId)) markExternal(sessionId)
+    if (EXTERNAL_ENDED.has(type)) {
+      clearExternal(sessionId)
+      return
+    }
+    if (qqTurnActive.has(sessionId) || deps.steerActiveOf?.(sessionId)) return
+    if (EXTERNAL_ACTIVE.has(type)) {
+      markExternal(sessionId)
+      return
+    }
+    // 修④补强：已在册外部回合的任何后续非结束事件（流式 token 更新、消息更新、工具完成等）均滚动刷新活跃时刻
+    //（mark 内部按 10s 节流落盘，避免流式写盘风暴；list() 已滤过期项不会复活陈旧残留）。
+    if (externalTurns && externalTurns.list().some((r) => r.sessionId === sessionId)) {
+      externalTurns.mark(sessionId)
+    }
   }
   // 启动即清空：上一进程留下的标记不作数（重启后仍在跑的回合，下一次步进或工具调用会重新记上）
   externalTurns?.reset()
