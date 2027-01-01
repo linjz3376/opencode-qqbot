@@ -520,9 +520,9 @@ export function createDelivery(
     const passive = ctx.msgId ? passiveLimiter.checkLimit(ctx.msgId) : null
     if (passive?.shouldFallbackToProactive) {
       console.log(
-        `[bridge] 被动回复${passive.fallbackReason === "expired" ? "窗口已过期" : "次数已耗尽"}，直接走主动通道: msgId=${ctx.msgId}`,
+        `[bridge] 被动回复${passive.fallbackReason === "expired" ? "窗口已过期" : "次数已耗尽"}，转入被动窗口借用或主动通道: msgId=${ctx.msgId}`,
       )
-    } else {
+    } else if (ctx.msgId) {
       try {
         await sendReply(ctx, text, onSent, content)
         return
@@ -534,10 +534,12 @@ export function createDelivery(
         )
       }
     }
+    // 注意：ctx.msgId 为空（如 openqq notify 外部通知）也必须走下方骑被动窗口与真主动配额/限流分支，
+    // 不得借 sendReply 直发提前 return——否则会绕过主动日配额、分钟节流与被动窗口借用。
 
-    // B-msgid（参考 dsh-qqbot msgid-cache 的被动目标缓存思路，2026-10-29）：主动降级前尝试"骑"该用户最近
-    // 的被动 msg_id——平台窗口内接受则按被动计（不耗主动配额、记 B1 账本）；
-    // 骑失败无副作用，回落下方真主动流程。
+    // B-msgid（参考 dsh-qqbot msgid-cache 的被动目标缓存思路）：被动不可用或 ctx.msgId 为空的外部通知，
+    // 在走真主动前尝试"骑"该用户最近的被动 msg_id——平台窗口内接受则按被动计（不耗主动配额、记 B1 账本）；
+    // 骑失败或无可用骑窗回落下方真主动流程（强制经过主动日配额与分钟节流）。
     const rideMsgId = selectRideMsgId(lastCtx.get(ctx.userId), ctx, Date.now(), resolveRideWindowMs(ctx))
     if (rideMsgId) {
       try {
