@@ -704,8 +704,21 @@ function formatLedgerDetail(entry: ViewEntry, maxChars: number): string {
   return clampReply(lines, maxChars, "详情过长")
 }
 
-/** /status 摘要行：回答"队列/台账是否健康"（有取消时单列最近取消，不混进拒绝）。 */
-export function formatStatusLine(view: QueueView): string {
-  const base = `队列/台账：排队 ${view.counts.queued} · 在途 ${view.counts.inflight} · 执行中 ${view.counts.running} · 孤儿 ${view.counts.orphan} · 最近拒绝 ${view.counts.rejected}`
-  return view.counts.cancelled > 0 ? `${base} · 最近取消 ${view.counts.cancelled}` : base
+/** /status 摘要行：回答"队列/台账是否健康"（有取消时单列最近取消，不混进拒绝；有外部回合在跑时显式单列，杜绝「在途全 0 却判忙」矛盾）。 */
+export function formatStatusLine(
+  view: QueueView,
+  opts?: { externalActiveCount?: number; externalOldestSince?: number; now?: number },
+): string {
+  const extCount = Math.max(0, Math.floor(opts?.externalActiveCount ?? 0))
+  // 外部回合在跑时把外部计数并入「在途/执行中」显示并注明含外部数量：保证 laneBusy=true 时 /status 绝不显示在途/执行中全为 0
+  const inflightShown = view.counts.inflight + extCount
+  const runningShown = view.counts.running + extCount
+  const inText = extCount > 0 ? `在途 ${inflightShown}（含外部 ${extCount}）` : `在途 ${view.counts.inflight}`
+  const runText = extCount > 0 ? `执行中 ${runningShown}（含外部 ${extCount}）` : `执行中 ${view.counts.running}`
+  const baseOut = `队列/台账：排队 ${view.counts.queued} · ${inText} · ${runText} · 孤儿 ${view.counts.orphan} · 最近拒绝 ${view.counts.rejected}` +
+    (view.counts.cancelled > 0 ? ` · 最近取消 ${view.counts.cancelled}` : "")
+  if (extCount === 0) return baseOut
+  const nowMs = opts?.now && opts.now > 0 ? opts.now : Date.now()
+  const mins = opts?.externalOldestSince && opts.externalOldestSince > 0 ? Math.max(0, Math.round((nowMs - opts.externalOldestSince) / 60_000)) : 0
+  return `${baseOut}\n外部任务：${extCount} 个非 QQ 派发回合在跑（已持续约 ${mins} 分钟；后台任务唤醒/桌面发起，完成后经摘要镜像回传）`
 }

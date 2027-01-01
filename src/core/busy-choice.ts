@@ -69,8 +69,29 @@ export function previewOf(text: string, max = 200): string {
   return flat.length > max ? flat.slice(0, max - 1) + "…" : flat
 }
 
-/** 卡片正文：在途提示 → 新消息预览 → 两个选项各自的含义 */
-export function formatBusyChoiceText(preview: string, extraCount = 0): string {
+/** 选择卡上下文选项：纯外部回合导致弹卡时标明任务来源与时长，避免用户误认是自己上一条 QQ 任务未完。 */
+export interface BusyChoiceTextOpts {
+  externalOnly?: boolean
+  externalSinceMs?: number
+  nowMs?: number
+}
+
+/** 卡片正文：在途提示（外部回合时标明外部来源）→ 新消息预览 → 两个选项各自的含义 */
+export function formatBusyChoiceText(preview: string, extraCount = 0, opts?: BusyChoiceTextOpts): string {
+  if (opts?.externalOnly) {
+    const nowMs = opts.nowMs && opts.nowMs > 0 ? opts.nowMs : Date.now()
+    const mins = opts.externalSinceMs && opts.externalSinceMs > 0 ? Math.max(0, Math.round((nowMs - opts.externalSinceMs) / 60_000)) : 0
+    const lines = ["⏳ 当前会话有外部任务在执行（非你的上一条 QQ 消息）", "", "你刚发来一条新消息：", "```", preview || "(空)", "```", ""]
+    if (extraCount > 0) lines.push(`之后还有 ${extraCount} 条，会按你的选择一并处理。`, "")
+    lines.push(
+      `📌 当前在跑：非 QQ 派发的任务（后台任务回调/桌面发起），已持续约 ${mins} 分钟`,
+      "",
+      "要把它并入该回合处理，还是排队等它结束？",
+      "",
+      "💬 并入=插进该回合立即处理；排队=等该回合结束后按顺序处理",
+    )
+    return lines.join("\n")
+  }
   const lines = ["⏳ 机器人正在执行任务", "", "你刚发来一条新消息：", "```", preview || "(空)", "```", ""]
   if (extraCount > 0) lines.push(`之后还有 ${extraCount} 条，会按你的选择一并处理。`, "")
   lines.push("要把它并入当前任务吗？", "", "💬 并入=插进当前任务立即处理；排队=等当前任务结束后按顺序处理")
@@ -89,11 +110,12 @@ export async function sendBusyChoiceCard(
   choiceId: string,
   preview: string,
   extraCount = 0,
+  opts?: BusyChoiceTextOpts,
 ): Promise<boolean> {
   try {
     const token = await getTransport().getAccessToken(deps.appId, deps.clientSecret)
     const keyboard = buildBusyChoiceKeyboard(choiceId)
-    const text = formatBusyChoiceText(preview, extraCount)
+    const text = formatBusyChoiceText(preview, extraCount, opts)
     if (ctx.type === "group" && ctx.groupId) {
       await getTransport().sendGroupMessage(token, ctx.groupId, text, ctx.msgId, undefined, true, keyboard)
     } else {

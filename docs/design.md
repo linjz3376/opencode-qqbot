@@ -248,15 +248,15 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 
 `QQ_BUSY_DEFAULT` 取值 `ask` / `steer` / `queue`（大小写与首尾空白容忍，非法值按 `ask`）：
 
-- `ask`（缺省）：文字消息先弹选择卡（`core/busy-choice.ts`），展示新消息预览与两个按钮「并入当前任务」「排队等回复」。
+- `ask`（缺省）：文字消息在忙时先弹选择卡（`core/busy-choice.ts`），展示新消息预览与两个按钮「并入当前任务」「排队等回复」（外部回合与 QQ 回合均先问用户，不自动 steer 打断外部回合）。
+  纯外部回合忙导致弹卡时，卡片首行明确写「当前会话有外部任务在执行（非你的上一条 QQ 消息）」并附当前在跑来源与已持续分钟数；QQ 自有回合弹卡文案保持原版。
   同 lane 后续忙时消息并入同一张卡；待选期间台账 `stage=held`（不判孤儿）；别人点的与已失效卡片点击忽略。
   没点到时当前回合或外部回合结束即按排队放行、卡片随之失效；`/stop`、`/queue clear` 连同待选一并清掉。
 - `steer`：文字消息自动尝试 `steer` 并入在途回合，被引擎拒绝时回落排队。
 - `queue`：文字消息直接入 FIFO 排队，不弹卡也不自动 steer。
 - 附件消息在三种模式下都不弹卡也不 steer，直接走排队前预下载附件再入队。
 
-**「忙」的判定不分回合来源**：QQ 自己派发的回合、外部回合（引擎命令/桌面端/后台通知，`external-turns` 登记）、
-以及 steer 未结清的 lane 都算忙；三者在 `/status`/`/queue` 与 drain 门上一致。
+**「忙」的判定不分回合来源**：`laneBusy` 对 QQ 自有回合（`busyUsers`）、外部回合（引擎命令/桌面端/后台通知，`external-turns` 登记）与未结 steer lane 一致判忙；`/status` 摘要行（`formatStatusLine`）在 `externalTurns` 有当前会话记录时把外部在跑数计入「在途/执行中」显示并标注「（含外部 N）」、另附一行「外部任务：N 个非 QQ 派发回合在跑（已持续约 X 分钟…）」，**保证 `laneBusy` 为 true 时 `/status` 绝不显示在途与执行中全为 0**（杜绝「显示在途 0 却弹选择卡」的自相矛盾）。`external-turns.mark` 对已登记会话的活跃事件滚动刷新 `since` 并落盘，防长外部回合超 30 分钟 TTL 被提前误判空闲。
 
 **steer 生命周期契约（`steer-tracker` + bridge 跟踪器）**：
 

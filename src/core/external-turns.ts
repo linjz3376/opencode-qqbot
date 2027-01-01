@@ -70,7 +70,14 @@ export function createExternalTurnLog(file: string, opts: { ttlMs?: number; now?
   }
   return {
     mark(sessionId) {
-      if (records.has(sessionId)) return false
+      if (!sessionId) return false
+      // 已在册但外部回合仍在活跃推进（step/tool 事件）→ 滚动刷新活跃时刻并落盘（返回 false 保持不重复打新日志），
+      // 防长外部回合/单工具长等待超 30min TTL 后在外部进程（看门狗 countInflight 读盘）被误判空闲放行。
+      if (records.has(sessionId)) {
+        records.set(sessionId, { sessionId, since: now() })
+        persist()
+        return false
+      }
       records.set(sessionId, { sessionId, since: now() })
       persist()
       return true

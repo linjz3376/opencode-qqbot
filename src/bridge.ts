@@ -1757,7 +1757,14 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     list: (userId: string): string => formatQueueReply(queueViewFor(userId), { limit: QUEUE_MAX }),
     listAll: (userId: string, page = 1): string =>
       formatQueueReply(queueViewFor(userId), { all: true, page, limit: QUEUE_MAX }),
-    summary: (userId: string): string => formatStatusLine(queueViewFor(userId)),
+    summary: (userId: string): string => {
+      const sid = sessions.getSession(userId)?.sessionId
+      const ext = externalTurns.list().filter((r) => !sid || r.sessionId === sid)
+      return formatStatusLine(queueViewFor(userId), {
+        externalActiveCount: ext.length,
+        ...(ext.length > 0 ? { externalOldestSince: Math.min(...ext.map((r) => r.since)) } : {}),
+      })
+    },
     clear: (userId: string): number => {
       const jobs = [...msgQueue.listUser(userId)]
       for (const job of jobs) {
@@ -2831,7 +2838,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
 
       if (laneBusy(lane, laneBusySid)) {
         // 忙时行为（QQ_BUSY_DEFAULT，取值见 turn-correction.ts 的 resolveBusyMode）：
-        // - ask（缺省，owner 2026-12-19 裁定）：文字消息先弹选择卡，点了「并入」或「排队」再处理；
+        // - ask（缺省，owner 2026-12-19 裁定）：文字消息先弹选择卡，点了「并入」或「排队」再处理（外部回合不被自动 steer 乱打断）；
+        // - 纯外部回合导致弹卡时卡片正文标明当前跑的是外部任务及已持续时长，消除「以为上一条 QQ 任务没结束」的误认；
         // - steer（owner 2026-11-23 裁定）：自动并入在途回合（官方 TUI「忙时 Enter steers」）；
         // - queue：直接排队，回合结束按序执行。
         // 附件消息不弹选择卡也不 steer（附件需完整派发管线下载加工），一律落排队。
@@ -2844,7 +2852,16 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         const choice = busyChoice.hold(lane, { ctx, anchorSid }, busySid)
           if (ctx.msgId) inflight.markStage(ctx.msgId, "held")
           if (choice.items.length === 1) {
-            const sent = await sendBusyChoiceCard({ appId: config.qq.appId, clientSecret: config.qq.clientSecret }, ctx, choice.id, previewOf(ctx.content))
+            const extOnly = !busyUsers.has(lane) && !steeredLanes(ctx.userId).has(lane)
+            const extRows = extOnly ? externalTurns.list().filter((r) => r.sessionId === busySid) : []
+            const sent = await sendBusyChoiceCard(
+              { appId: config.qq.appId, clientSecret: config.qq.clientSecret },
+              ctx,
+              choice.id,
+              previewOf(ctx.content),
+              0,
+              extRows.length > 0 ? { externalOnly: true, externalSinceMs: Math.min(...extRows.map((r) => r.since)) } : undefined,
+            )
             if (sent) return
             // 发卡失败：不再等选择，改走下面的排队路径（不丢消息）
             busyChoice.release(lane)
