@@ -119,7 +119,7 @@
 | `qq/gateway-drop.ts` | 网关断线演练执行器 | 主动断开指定角色网关连接一次，供 `openqq gateway-drop` 演练与巡检观测 |
 | `qq/api.ts` | 手写 REST 与 Token 封装 | Token singleflight + 后台刷新；401 清缓存重试一次；密钥脱敏日志；429 退避；`QQ_SANDBOX` 沙箱域；出站请求命中僵尸围栏守卫即停发 |
 | `qq/sender.ts` | 发送管线 | Markdown 渲染与围栏归一、长文切分、被动窗口（msgId 引用）与主动消息配额协调；纯文本兜底经 `stripInteractionTags` 剥离交互标签 |
-| `qq/media.ts` | 入站附件下载与分类注入 | 下载超时、大小上限与白名单域名；语音用 QQ 内置 ASR 转写直通；≤2MB 图片转 data URL；通用 file 按文本/PDF/Office 分流，文本与 Office 提取文本以 `file://` 注入、PDF 原样注入，legacy OLE Office 明确拒识；即时下载防入队后签名 URL 过期 |
+| `qq/media.ts` | 入站附件下载与分类注入 | 下载超时、大小上限与白名单域名；语音用 QQ 内置 ASR 转写直通；≤2MB 图片转 data URL；通用 file 按文本/PDF/Office 分流，≤2MB 的文本/PDF/Office 提取文本转 `data:` URL 内嵌（与图片同通道，桌面端同步回显），超限以 `file://` 注入，legacy OLE Office 明确拒识；即时下载防入队后签名 URL 过期 |
 | `qq/transport.ts` | 传输层接缝接口与默认选择 | 业务只依赖 `QQTransport`；`QQ_TRANSPORT` 未设或 `sdk-full` 时 REST 与网关都走官方 SDK，`sdk` 只换 REST，其余取值回退手写实现 |
 | `qq/sdk-transport.ts` | 官方 SDK 传输适配 | REST 走官方 SDK（TokenManager 统一管 token，保留 2xx 空响应体撤回成功语义、429 退避、围栏咽喉）；网关经 SDK 连接与心跳、入站装配沿用本项目 |
 | `qq/sdk-gateway.ts` | 官方 SDK Gateway 适配 | SDK WS 连接、心跳、重连、RESUME 的事件接入与状态快照、互动回应、围栏接入 |
@@ -139,7 +139,7 @@
 
 | 模块路径 | 职责 | 关键机制 |
 |---|---|---|
-| `opencode/client.ts` | V2 REST 客户端与前台回合运行器 | 原生 fetch 直连（Basic Auth：`OPENCODE_PASSWORD` 存在时注入，401 脱敏）；`session.messages` 是全仓唯一的 `/message` HTTP 方法定义（limit 缺省 200、夹紧 ≤200）；`promptAndWait` 用 `delivery:"steer"` 下发（声明前台在场 → 引擎审批门闭合），≈1s 轮询经统一窗口出口取消息并按 `turnStateOf` 聚合直到本回合 `idle`，识别 `SupersededError`；`turnTimeoutMinutes` 由 `OPENCODE_TURN_TIMEOUT_MINUTES`（默认 30）控制，超时抛「响应超时」由 bridge 转后台等待；会话加载携带自身 `location.directory`；权限/表单/revert/compact/generate/interrupt 端点封装。消息纯函数只在此做兼容再导出，实现在 `core/message-order.ts` |
+| `opencode/client.ts` | V2 REST 客户端与前台回合运行器 | 原生 fetch 直连（Basic Auth：`OPENCODE_PASSWORD` 存在时注入；错误响应体截 200 字入日志、不记录鉴权头）；`session.messages` 是全仓唯一的 `/message` HTTP 方法定义（limit 缺省 200、夹紧 ≤200）；`promptAndWait` 用 `delivery:"steer"` 下发（声明前台在场 → 引擎审批门闭合），≈1s 轮询经统一窗口出口取消息并按 `turnStateOf` 聚合直到本回合 `idle`，识别 `SupersededError`；`turnTimeoutMinutes` 由 `OPENCODE_TURN_TIMEOUT_MINUTES`（默认 30）控制，超时抛「响应超时」由 bridge 转后台等待；会话加载携带自身 `location.directory`；权限/表单/revert/compact/generate/interrupt 端点封装。消息纯函数只在此做兼容再导出，实现在 `core/message-order.ts` |
 | `opencode/message-fetch.ts` | 会话消息分页/窗口抓取唯一 IO 出口 | 只依赖最小接口 `session.messages`：`fetchSessionPage`（单页、limit 夹紧 ≤200）、`fetchSessionWindow`（窗口读取 + 锚点 user 被挤出窗口时经 `cursor.next` 向更旧补抓最多 5 页）、`fetchSessionHistory`（多页向更旧拉取最多 10 页、按 id 去重、游标回显保护）。业务层读取会话消息一律经这三个出口 |
 | `opencode/eventstream.ts` | 全局 SSE 事件流客户端 | 单连接 `/api/event`、按 `data.sessionID` 分流到多订阅者；`permission.asked` 即时送达；坏帧忽略、指数退避重连、20 万字节缓冲上限、静默超时重连 |
 | `opencode/sessions.ts` | 用户↔会话映射与模型/Agent 设置 | 持久化角色目录下 `sessions.json`；创建与 `/new` 目录解析继承；`/new` 继承模型/Agent（含变体），`/sessions` 切换后回读服务端当前模型与推理强度；`getModel` 回写缓存 |
@@ -162,7 +162,7 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 |---|---|---|
 | 调度与选择卡 | 每 lane 串行；`pendingSelections` 存 `/sessions`、`/models` 序号选择（60s TTL，新命令到达作废，选择模型列表时 `/models` 本身不清）；首条消息问候；队列完成回执开关制 | `core/message-queue.ts`、`core/busy-choice.ts` |
 | 回合边界 | prompt 受理返回 `promptId` 为主锚；`turnStateOf` 以锚点 user 行为起点、下一 user 行为终点（消息列表只追加，下一 user 出现后当前边界永久封闭，不会再有 idle 落入其中），判 `hasIdle`、`text`（首选无 tool 段纯文本；窗口已落 `idle` 且纯文本为空时回退最后一条 `idle` 之前带非空 text 的 assistant，未落 idle 不回退、不跨 `idle` 捞后续 synthetic 段前导语）、`textCompleted`、`superseded` 与 `outcome`/`errorMessage`/`errorStatus`/`errorType`（取窗口最后一条 `idle` 的 `outcome`/`error`：`succeeded` 不附错误、`interrupted` 不附错误；`idle` 缺 error 且非中止时向前找最近 assistant error，不越过无错正文 assistant 或更早 idle）；无自身 idle 且未满足接替终稿（末条 `time.completed` 纯文本且 `allowNextTurnDone=true`）即判 `superseded`；非 bot 自 steer 的封闭窗口由 bridge `isUnbrokenMergeContinuation`（本 prompt `inbox.enqueued` `durable.seq` 之后无第二次 `session.execution.started`、无 `shutdown` 中断且 `durable.seq` 无跳号 gap）核实「同一执行续跑」时，`promptAndWait` 与 `bgWait` 转 `mergedTurnStateOf` 跟随整段合并执行的首个 `idle`（正文同规则回退，结局取该 `idle` 的 `outcome`/`error`）直答合并终稿并登记 `mirror.markQqPrompt` 防摘要双发（证据不完整即回落原 `SupersededError`，不死等） | `core/message-order.ts`、`core/turn-outcome.ts`、`opencode/client.ts`、`bridge.ts` |
-| 后台等待 | 前台超时后转 `bgWait` 继续等结果：SSE `session.execution.succeeded` + 1min 轮询兜底，24h 上限；通知按 `classifyBgTurn` 自上而下短路（done / wait_user / dead / long_tool / active）：`perm`、`formBridge`、`question` 挂起判 `wait_user` 由既有审批卡与表单卡负责提醒，后台监督让贤且不判死（工具名由 `toolNameOfPart` 兼容 `part.tool`/`part.name` 真实解析，`runningTools` 为真实工具名，`question` 可正常命中）；超 `QQ_BG_STREAM_DEAD_MS` 或锚定首段 `none` 超阈自动判死续作；常规过程通知按 owner 裁定的原版双轨运行（间隔常量由 `test/bg-dual-track-cases.ts` 防漂移锁定，非 owner 裁定不改值）：**15 分钟进度心跳**（`BG_HEARTBEAT_MS` = 15 分钟，无次数上限）与 **30 分钟零进展停滞提示**（`STALL_FIRST_NUDGE_MS` = 30 分钟、`STALL_NUDGE_INTERVAL_MS` = 30 分钟、`STALL_NUDGE_MAX` = 3 次，零进展段内首报与后续间隔均按段起点 `stallBaseAt` 计，段内有进展即清零重算）；判定由纯函数 `decideRoutineNotice` 统一给出：**有 running 工具时永不触发停滞提示**，`quiet` 或 `routineNoticeSuppressed` 命中时不发过程提示，`done`/`wait_user`/`dead` 分支各自处理不发双轨消息；心跳与停滞提示共用 `lastProgressNoticeAt`（初值=挂起时刻），每次发出任一过程消息即刷新它，保证**任意两条过程消息间隔至少满 15 分钟**（同一 tick 停滞优先，杜绝发完一条 1 分钟后又连发一条）；简报统一调用 `planUnifiedProgressNotice` + `formatLongTaskProgressNotice` 输出全四字标签（`运行时间`/`当前事项`/`本项用时`（仅非停滞提示且有在跑工具时显示）/`本步结果`/`整体进度`），不含「已停滞/请 /stop」等字样与旧版长段口令说教，保留【查进度】【静音提醒】按钮；`notice-onboarding.json`（`core/notice-onboarding.ts` 按用户原子落盘）记录首次引导已展示，首报成功投递后落盘，后续简报与重启换班后均不再附引导行；结果回传、自动续作与权限审批通知不受夜间免打扰或静默模式屏蔽；`missingIdleDone` 完成兜底；`finalAnswerText` 与 `turnStateOf` 锚定分支共用正文选取；`done` 终态在 2 秒落库宽限后（宽限内保留 `bgWaits` 注册供 `/stop`/替换 `cancel` 到达本实例）按 `resolveTurnEndKind` 并叠加 SSE `failed`/`interrupted` 信号下限（窗口未显式 `outcome: succeeded` 且非明确正常完成时采纳信号；两次窗口拉取均失败无快照时销 `error` 并提示先 `/history` 核实）先 `inflight.settle` 原子结清、后 `cleanup()` 再投递（`cleanup` 以 `selfHandle` 身份比对只删自己的 `bgWaits` 项，不误删新实例；`finishing` 同步占位防并发重入，`probe` 与二次拉取 `await` 后均复查 `cancelled`；`failed` → `error` 销账 + `formatTurnFailureNotice` 救援/失败话术 + 可选中断前正文；`interrupted` → `cancelled` 销账 + 中止交代；`ok` 有正文 → `answered` +「后台任务完成，结果如下」，零正文 → `answered` +「后台任务已结束（模型未返回文本正文…）」附工具计数；`settle` 返回 false 不投递）；SSE 触发订阅 `session.idle` 与 `session.execution.succeeded|failed|interrupted`，挂接末尾立即 `finish("done")` 做一次终态快查（未终结早退不影响简报节拍，重挂已终结失败回合秒级结清）；`cancel()` 不碰账不补投（账由 `/stop` 的 `abortOwnedTurns` 或 `/amend` 调用方按 `cancelled` 结清），`cancel({ rescueCompleted: true })` 由 `rescueCompletedOnReplace` **必达一次** `inflight.settle` 并以返回值仲裁（不看本地 `finished` 提前退出，杜绝孤儿在途账；仅 `turn.hasIdle` 且 `resolveTurnEndKind === "ok"` 有纯文本终稿时补投「上一回合已完成」，失败/中止按 `error`/`cancelled` 真实原因销账） | 通用长链进度简报唯一标准模板为 `formatLongTaskProgressNotice`（不绑定用例/WI/开发领域，全四字固定标签：`运行时间`、`当前事项`、`本项用时`（可选）、`本步结果`、`问题备注`（可选）、`整体进度`，全部自由文本参数传入、天然四字对齐不加填充空格；测试场景由调用方用 `formatCaseCountsText` 拼 `resultText`/`overallText` 参数，测试用例场景兼容函数 `formatWorkItemProgressNotice` 继续保留导出）；`core/bg-notify.ts`、`core/notify-card.ts`、`core/notify-prefs.ts`、`bridge.ts` |
+| 后台等待 | 前台 `promptAndWait` 阶段不发过程通知；超时后转 `bgWait` 继续等结果：SSE `session.execution.succeeded` + 1min 轮询兜底，24h 上限；通知按 `classifyBgTurn` 自上而下短路（done / wait_user / dead / long_tool / active）：`perm`、`formBridge`、`question` 挂起判 `wait_user` 由既有审批卡与表单卡负责提醒，后台监督让贤且不判死（工具名由 `toolNameOfPart` 兼容 `part.tool`/`part.name` 真实解析，`runningTools` 为真实工具名，`question` 可正常命中）；超 `QQ_BG_STREAM_DEAD_MS` 或锚定首段 `none` 超阈自动判死续作；常规过程通知按 owner 裁定的原版双轨运行（间隔常量由 `test/bg-dual-track-cases.ts` 防漂移锁定，非 owner 裁定不改值）：**15 分钟进度心跳**（`BG_HEARTBEAT_MS` = 15 分钟，无次数上限）与 **30 分钟零进展停滞提示**（`STALL_FIRST_NUDGE_MS` = 30 分钟、`STALL_NUDGE_INTERVAL_MS` = 30 分钟、`STALL_NUDGE_MAX` = 3 次，零进展段内首报与后续间隔均按段起点 `stallBaseAt` 计，段内有进展即清零重算）；判定由纯函数 `decideRoutineNotice` 统一给出：**有 running 工具时永不触发停滞提示**，`quiet` 或 `routineNoticeSuppressed` 命中时不发过程提示，`done`/`wait_user`/`dead` 分支各自处理不发双轨消息；心跳与停滞提示共用 `lastProgressNoticeAt`（初值=挂起时刻），每次发出任一过程消息即刷新它，保证**任意两条过程消息间隔至少满 15 分钟**（同一 tick 停滞优先，杜绝发完一条 1 分钟后又连发一条）；简报统一调用 `planUnifiedProgressNotice` + `formatLongTaskProgressNotice` 输出全四字标签（`运行时间`/`当前事项`/`本项用时`（仅非停滞提示且有在跑工具时显示）/`本步结果`/`整体进度`），不含「已停滞/请 /stop」等字样与旧版长段口令说教，保留【查进度】【静音提醒】按钮；`notice-onboarding.json`（`core/notice-onboarding.ts` 按用户原子落盘）记录首次引导已展示，首报成功投递后落盘，后续简报与重启换班后均不再附引导行；结果回传、自动续作与权限审批通知不受夜间免打扰或静默模式屏蔽；`missingIdleDone` 完成兜底；`finalAnswerText` 与 `turnStateOf` 锚定分支共用正文选取；`done` 终态在 2 秒落库宽限后（宽限内保留 `bgWaits` 注册供 `/stop`/替换 `cancel` 到达本实例）按 `resolveTurnEndKind` 并叠加 SSE `failed`/`interrupted` 信号下限（窗口未显式 `outcome: succeeded` 且非明确正常完成时采纳信号；两次窗口拉取均失败无快照时销 `error` 并提示先 `/history` 核实）先 `inflight.settle` 原子结清、后 `cleanup()` 再投递（`cleanup` 以 `selfHandle` 身份比对只删自己的 `bgWaits` 项，不误删新实例；`finishing` 同步占位防并发重入，`probe` 与二次拉取 `await` 后均复查 `cancelled`；`failed` → `error` 销账 + `formatTurnFailureNotice` 救援/失败话术 + 可选中断前正文；`interrupted` → `cancelled` 销账 + 中止交代；`ok` 有正文 → `answered` +「后台任务完成，结果如下」，零正文 → `answered` +「后台任务已结束（模型未返回文本正文…）」附工具计数；`settle` 返回 false 不投递）；SSE 触发订阅 `session.idle` 与 `session.execution.succeeded|failed|interrupted`，挂接末尾立即 `finish("done")` 做一次终态快查（未终结早退不影响简报节拍，重挂已终结失败回合秒级结清）；`cancel()` 不碰账不补投（账由 `/stop` 的 `abortOwnedTurns` 或 `/amend` 调用方按 `cancelled` 结清），`cancel({ rescueCompleted: true })` 由 `rescueCompletedOnReplace` **必达一次** `inflight.settle` 并以返回值仲裁（不看本地 `finished` 提前退出，杜绝孤儿在途账；仅 `turn.hasIdle` 且 `resolveTurnEndKind === "ok"` 有纯文本终稿时补投「上一回合已完成」，失败/中止按 `error`/`cancelled` 真实原因销账） | 通用长链进度简报唯一标准模板为 `formatLongTaskProgressNotice`（不绑定用例/WI/开发领域，全四字固定标签：`运行时间`、`当前事项`、`本项用时`（可选）、`本步结果`、`问题备注`（可选）、`整体进度`，全部自由文本参数传入、天然四字对齐不加填充空格；测试场景由调用方用 `formatCaseCountsText` 拼 `resultText`/`overallText` 参数，测试用例场景兼容函数 `formatWorkItemProgressNotice` 继续保留导出）；`core/bg-notify.ts`、`core/notify-card.ts`、`core/notify-prefs.ts`、`bridge.ts` |
 | 后台通知卡与偏好 | 按钮数据 `t:"notify"`（与审批 `approval`、忙时 `busy` 判别隔离），单行【查进度】【静音提醒】，按钮 id ASCII、限点一次、组 `notify`（`QQ_BUTTON_GROUP=0` 关闭）；点击者须等于卡片归属用户且卡 id 单用一次，先验本人再消费，非本人或失效卡拒识并给限频提示；业务同步落盘在互动 ACK 之前完成（复用 `gateway-policy`）；按钮只做只读查进度与偏好写入（中止与续作留给 `/stop` 与文字指令），键盘被拒时经 `delivery` 自动降级纯文本且正文自带 `/progress` 与 `/notify` 口令；用户偏好落盘角色目录 `notify-prefs.json`（原子写，重启保留） | `core/notify-card.ts`、`core/notify-prefs.ts`、`core/notice-onboarding.ts`、`core/delivery.ts` |
 | 流活性监督与续作 | 锚定 assistant 最后活动超过 `QQ_BG_STREAM_DEAD_MS`（默认 15min，running 工具在 `QQ_BG_TOOL_GRACE_MS` 默认 60min 豁免窗内保活）判死回合；判死先 abort（记录 `abortConfirmed`）再自动续作（上限 `QQ_BG_RESUME_MAX` 默认 3，落盘 `resumeCount` 重启不洗白），超限 `expired` 结清并放行队列；死在工具内续作附只读核查提示；`resumeDead` 以 `resuming` 防构造期重入，在每个网络 `await` 后复查 `cancelled`/`finished`（`/stop` 取消后绝不 POST 幽灵续作 prompt）；续作 `promptAndWait` 抛 `TurnFailedError`/`TurnInterruptedError`（已受理新回合自身终结）时不发「续作重派失败/监督继续」，统一交本 `bgWait` `finish` 按真实结局唯一销账回传；仅未受理重派异常保留「续作重派失败」提示（过 `redactSecrets`） | `core/error-rescue.ts` |
 | 引用上下文 | 引用解析 LRU 缓存（QQ 103 内嵌被引正文优先，本地缓存兜底）+ 出站回复登记；用户引用机器人自己消息时附 `[message_id: …]` 供撤回工具用 | `core/context-buffer.ts`、`core/quote-context.ts` |
@@ -173,7 +173,7 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 | 媒体出站 | 主通道 = 插件经 `tool.transform` 注册的一等**直调工具** `qq_send_file`（`options:{namespace:"qq", codemode:false}`，宿主有效 id = `namespace_name` 且必须 `codemode:false` 才进模型直调 `definitions` 而非 CodeMode 目录；引擎宿主进程执行）→ 写 `send-requests/` 文件请求 → bot 消费器经 `sendLocalFileAiOnce` 调 `sendLocalFile` 全量安全链（白名单、20MB 上限、拒识规则）发送并回执；降级通道 `QQ_SEND_FILE:` 由 `delivery.deliver` 统一兜底（见 §3.7），与工具队列共享 10 分钟跨通道去重账；`/send <路径>` 命令直接调 `sendLocalFile`（不受 AI 去重限制） | `core/send-requests.ts`、`core/send-media.ts`、`core/delivery.ts` |
 | 撤回出站 | 插件注册的 `recall_message`（`qq.recall_message`）工具 → 写 `recall-requests/` 文件请求 → bot 校验所有权（仅限本 bot 发给该用户的消息、仅单聊、平台 2min 时限）与计划后撤回并回执；用户引用机器人消息时附其消息 id | `core/recall-requests.ts` |
 | 服务健康 | SSE 断线退避重连 + `/status` 服务探活；`discovery` 自动发现端口漂移（`OPENCODE_BASE_URL` 未固定时自动纠正） | `core/discovery.ts` |
-| 引擎命令路由 | `/compact` → `POST /session/:id/compact`；`/btw` → `POST /session/:id/generate`（不写入历史）；`/redo` → `DELETE /session/:id/revert`；`/goal`、`/review`、`/init`、`/automation` 先查 `GET /command` 注册表再 `POST /session/:id/command`（注册表外直接拒绝） | `core/engine-command.ts`、`core/model-ref.ts` |
+| 引擎命令路由 | `/compact` → `POST /session/:id/compact`；`/btw` → `POST /session/:id/generate`（不写入历史）；`/redo` → `DELETE /session/:id/revert`；`/goal`、`/review`、`/init`、`/automation` 先查 `GET /command` 注册表再 `POST /session/:id/command`（注册表外直接拒绝；镜像关闭时 `/review`、`/init`、`/automation` 拒发并返回先开镜像的指引，`/goal` 不受限） | `core/engine-command.ts`、`core/model-ref.ts` |
 | 纯函数决策与状态册 | 回合修正纯函数（忙时模式 `resolveBusyMode`、amend prompt 构造与条目选择、最新 user 边界 `lastUserMessageId`、文本提取、goal 状态报文解析）；会话消息时间序归一纯函数 `chronologicalMessages`；自 steer 接管提示标记册；主动中止回合标记册；数据根与角色目录路径解析唯一出口 | `core/turn-correction.ts`、`core/message-order.ts`、`core/steer-notice.ts`、`core/abort-marks.ts`、`core/storage.ts` |
 
 **命令面（`src/commands.ts` 权威清单，机器闸与 switch 双向比对）**：
@@ -303,7 +303,7 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 | 票号 `#N` | 该用户入队序号，只增不减 | 永不复用（drop/日志/台账关联） |
 | 位置 `第M位` | 当前实际排队次序 | 出队/删除后前移 |
 
-入队回执：`已排队 #N（第M位，前面还有 X 条）`；队列满拒绝回执固定文案并指向 `/queue`。
+入队回执：`📥 已排队 #N（第 M 位），当前任务结束后自动执行`；队列满拒绝回执固定文案并指向 `/queue clear`。
 
 **通用文件请求队列（`core/request-queue.ts`，网关断线请求适配在 `core/gateway-drop-requests.ts`）**：发文件、撤回消息、网关断线演练共用同一文件协议——
 写 `<id>.json` → 原子认领改名 `.processing` → 解析（坏请求隔离 `.bad.json` 并立即回失败回执）→ 处理（异常也回执）→
@@ -336,7 +336,7 @@ join 键优先级 `msgId` → `queueId` → `fingerprint`；每次视图计算�
 | `cancelled` | 最近取消（单列，不算拒绝） | `settleReason ∈ {cancelled, dropped}` 且满足同一窗口与上下界 |
 
 - 排序与展示：`queued` 按 FIFO 顺序赋 `position`（1 起）；`rejected` 与 `cancelled` 按结清时刻新到旧排序；
-  `/status` 摘要行固定为 `排队 X · 在途 Y · 执行中 Z · 孤儿 W · 最近拒绝 R`，当 `R` 同列的取消数 `>0` 时追加 `· 最近取消 C`。
+  `/status` 摘要行固定为 `队列/台账：排队 X · 在途 Y · 执行中 Z · 孤儿 W · 最近拒绝 R`，取消数 `>0` 时追加 `· 最近取消 C`；有外部回合在跑时 `Y`、`Z` 各计入外部数并标注「（含外部 N）」，另附「外部任务：N 个非 QQ 派发回合在跑（已持续约 X 分钟…）」一行（见本节「忙的判定」）。
 - `settleReason` 为 `answered`、`steered`（历史遗留记录）、`superseded`、`redispatch`、`manual` 绝不计入 `rejected`；
   未知字符串原因仅原样显示在 `/ledger` 详情，不进 `rejected`。
 - `I3` 不变量：`settled` 条目仍出现在队列（msgId 命中）时只写 `warnings` 不改状态。其余不变量：`I1`（队列有台账无 = ghost）、
@@ -350,6 +350,7 @@ join 键优先级 `msgId` → `queueId` → `fingerprint`；每次视图计算�
    - `answered` → 补投答案并按 `answered` 结清；
    - `running` → 重挂 `bgWait`（恢复 `resumeCount`、sessionId/promptId 台账跟踪与镜像 QQ 回合并标记）；
    - `lost` → 窗口内重派（旧账 `redispatch` 结清后走新 `handleMessage`），超窗 `expired` 结清并仅通知请用户重发。
+   - 窗口内 `idle` 为 `failed`/`interrupted` → 判 `running` 重挂 `bgWait`（不误报「已有答案」、不重派），由其 `finish` 按真实结局以 `error`/`cancelled` 销账回传。
 4. 无 `sessionId` 且超窗/非排队恢复项按 `expired` 结清并通知；超 24h 的 inflight 一律 `expired` 清账。台账保留 inflight 全部、settled 按 `at` 留 24h 内最新 20 条。
 
 **孤儿巡检与僵尸收割**：
@@ -357,7 +358,7 @@ join 键优先级 `msgId` → `queueId` → `fingerprint`；每次视图计算�
 - 孤儿巡检（`QQ_ORPHAN_SCAN_SECONDS` 周期）：仅对「新增孤儿且距上次提醒超过间隔」发汇总，不刷屏；
   修复路径为 `/ledger check`（自动分类与建议）和 `/ledger settle <尾号> confirm`（人工结清）；禁止无原因删除，结清必带 `settleReason`。
 - 僵尸 lane 收割（`core/zombie-reaper.ts` 纯决策 + bridge 60s 扫描）：处理「lane 长时间忙、无 `bgWait`、台账有/无悬挂」的兜底——
-  年龄门（`QQ_REAPER_MIN_AGE_MS` 默认 40min，台账 `updatedAt` 60s 内活跃跳过）+ 引擎历史探针（`turnStateOf` 已完成 → 补投终稿并按 `answered` 结清）；
+  年龄门（`QQ_REAPER_MIN_AGE_MS` 默认 40min，台账 `updatedAt` 60s 内活跃跳过）+ 引擎历史探针（`turnStateOf` 锚定后按 `resolveTurnEndKind` 分流：完成且有终稿 → 补投并按 `answered` 结清；`failed` → `error` 结清 + 失败话术；`interrupted` → `cancelled` 结清 + 中止交代；完成无正文 → 与静默强杀同走 `expired`）；
   未完成且静默超 `QQ_REAPER_SILENCE_MS`（默认 30min）→ 单会话 `abort` + `expired` 结清；动作前重验 lane 仍忙与 `attemptId` 一致，单 tick 至多 1 收、per-lane 冷却 5min；纯悬挂 lane 标志（无在途账）直接清锁放行。
 
 **与官方 QQ 插件的并发模型对照**：
@@ -417,11 +418,11 @@ join 键优先级 `msgId` → `queueId` → `fingerprint`；每次视图计算�
 
 | 组件路径 | 设计 |
 |---|---|
-| 审批模型（`core/permission.ts`） | 引擎权限请求在服务端 deferred 挂起；bot 用 `delivery:"steer"` 声明前台在场使审批门闭合。SSE `permission.asked` + 会话轮询兜底双通道发现。REST `reply`（`once`/`always`/`reject`）结算；`reject` 即由引擎 DeclinedError 释放回合，不再额外 cancel；无匹配裁决 fail-closed。挂起 10min 未裁决发一次保险网告警（30min TTL 自动拒）。 |
+| 审批模型（`core/permission.ts`） | 引擎权限请求在服务端 deferred 挂起；bot 用 `delivery:"steer"` 声明前台在场使审批门闭合。SSE `permission.asked` + 会话轮询兜底双通道发现；轮询对账：同一请求连续 2 轮在引擎侧已不存在且创建已超 `QQ_PERM_RECONCILE_MIN_AGE_MS`（默认 20000ms）时按拒绝代答放开 waiter 并清槽（`replied` 事件丢失时防永久悬挂）。REST `reply`（`once`/`always`/`reject`）结算；`reject` 即由引擎 DeclinedError 释放回合，不再额外 cancel；无匹配裁决 fail-closed。挂起 10min 未裁决发一次保险网告警（30min TTL 自动拒）。 |
 | 权限实例上下文 | 引擎权限仓按 `location` 实例隔离：解析顺序为查询参数 `directory` → 请求头 `x-opencode-directory` → 服务端 cwd。因此 `list`、`reply`、轮询反查与延迟闸反查全部必须携带会话自身 `location.directory` 对应的 `x-opencode-directory` 头（缺缓存时经会话详情解析回填）。全局 `GET /permission/request` 只列调用方实例待审，监听兜底使用按会话端点 `GET /session/:id/permission`（由服务端按会话实例路由）。 |
 | 弹卡延迟闸与防死卡 | `permission.asked` 与轮询兜底共用延迟闸（`QQ_PERM_DEFER_MS` 默认 500ms）：窗口内被桌面 autoApprove 解决则反查已消失 → 弃推。`sendApprovalCard` 在 token 后与 QQ API 前还要复查取消标记并受 `QQ_PERM_SEND_GRACE_MS`（默认 1000ms）可取消发送窗约束；`clearIfResolved`/`resolve`/TTL 均记录 `resolvedRecently` 防迟到死卡。 |
 | 桌面端先审后的提示收尾 | 提示（卡片或文字菜单）已真实投递才发收尾；未投递则不补「自动关闭」消息。已投递后由桌面端或轮询对账清槽时：单聊且记录到卡片 `messageId` 且未超平台 2 分钟时限 → 优先调用撤回接口撤回死卡（成功则不再补发任何消息）；群聊、超 2 分钟、无 id 或撤回失败 → 补发「QQ 审批自动关闭」回执。 |
-| 审批卡片（`core/card-approval.ts`） | 单行三键：`✅ 允许一次` / `⭐ 总是允许` / `❌ 拒绝`（同组 `group_id`、限点一次、点中打勾回显；「忽略」不做按钮，不点即挂起到 TTL）。文字裁决等价且只认精确短词/命令（问句与包含「不」的否定语境不误放行；`/always` 等命令形态分开）。按钮与卡片/文字发送失败退避重试；按钮数据绑定 `request.id` 防槽位替换后点旧卡。点旧卡/已失效卡给明确「已处理或已失效，以最新审批为准」提示（30s 内同请求去重）。 |
+| 审批卡片（`core/card-approval.ts`） | 单行三键：`✅ 允许一次` / `⭐ 总是允许` / `❌ 拒绝`（同组 `group_id`、限点一次、点中打勾回显；「忽略」不做按钮，不点即挂起到 TTL）。文字裁决等价且只认精确短词/命令（问句与包含「不」的否定语境不误放行；`/always` 等命令形态分开）。按钮与卡片/文字发送失败退避重试；按钮数据绑定 `request.id` 防槽位替换后点旧卡。点旧卡/已失效卡给明确「已处理或已失效，以最新审批为准」提示（60s 内同请求去重）。 |
 | 表单桥（`core/form-bridge.ts`、`core/form-journal.ts`） | REST form 端点 + SSE 事件渲染多题表单（schema 字段逐个作答的状态机、支持跳题与自定义输入、持久化挂起态）；超时 TTL 30min；新表单替换旧挂起防串线；`/stop` 调 `cancelForUser` 静默清理并同步取消引擎侧请求。 |
 | 提问（`core/question-form.ts`） | 纯函数题库：schema 归一（合并 `*_custom`），支持字母、序号、原文、自定义与多选解析；可选题未答跳过（部分答案 accept），必答题未答中止（cancel）。 |
 | 文案与按钮分组 | `core/button-group.ts`（QQ 按钮 `group_id` 开关 `QQ_BUTTON_GROUP`）、`core/notices.ts`（通知文案目录、`cmdInput`/`cmdEnter` 指令标签构造与纯文本剥离 `stripInteractionTags`）。 |
@@ -430,13 +431,13 @@ join 键优先级 `msgId` → `queueId` → `fingerprint`；每次视图计算�
 
 | 机制路径 | 设计 |
 |---|---|
-| 长文分割（`core/delivery.ts`） | 按字节/长度阈值切分为多个气泡；摘要续片切分后补受控前缀；每分片成功回调 `onSent(receipt)` 供登记 `ref_idx` 与已发消息索引。 |
+| 长文分割（切分实现 `qq/sender.ts` 的 `splitMessage`，单条上限 60232 字节；续片前缀由 `core/delivery.ts` 补） | 按字节/长度阈值切分为多个气泡；摘要续片切分后补受控前缀；每分片成功回调 `onSent(receipt)` 供登记 `ref_idx` 与已发消息索引。 |
 | 分片部分失败 | 已有分片成功后再失败抛 `PartialReplyError`，禁止全文降级重发造成重复；保留 24h 去重占位，尽力补一条「仅部分送达」说明，`deliver` 返回失败信号；bridge 据此按 `error` 结清（不冒称 24h 同文去重，也不误标 answered）。 |
-| 出站去重与队列（`core/delivery.ts`、`core/sent-index.ts`） | 基于投递内容指纹的 24h 去重（防补投/重挂/延迟回调重复发同一答案；被去重拦截且未投递时 bridge 按 `error` 结清并提示）；串行发送队列按 scopeKey 隔离；已发消息索引（`sent-index.ts` 小账本节流落盘）记录本 bot 发出的消息 id，用于撤回所有权判定与「用户引用机器人消息」识别。 |
-| 限速与主动配额（`core/reply-limiter.ts`） | 主动消息分钟滑动窗等待式节流（默认 `QQ_ACTIVE_MINUTE_LIMIT=20`，超限睡到窗口滑动再发）+ 单关系日配额（`QQ_ACTIVE_DAILY_LIMIT` 默认 1000，耗尽拒发并告警一次；落盘持久化重启不归零）；路由规则：`deliver` 只在 `ctx.msgId` 非空且被动额度可用时先试被动 `sendReply`；`ctx.msgId` 为空（如 `openqq notify`）或被动过期/耗尽时，必须先尝试骑最近入站被动窗口（`QQ_PASSIVE_RIDE_WINDOW_MS`，缺省单聊 30min、群 5min），骑不到才走 `sendActive` 真主动并计入上述分钟节流与日配额，不得借 `sendReply` 空 `msgId` 提前返回绕过；发送错峰 `QQ_STREAM_STAGGER_MS` 默认 300ms。 |
+| 出站去重与队列（`core/delivery.ts`、`core/sent-index.ts`） | 基于投递内容指纹的 24h 去重（仅对 200 字及以上正文生效，防补投/重挂/延迟回调重复发同一答案；被去重拦截且未投递时 bridge 按 `error` 结清并提示）；串行推送队列按用户隔离（`scopeKeyOf` 仅用于已发消息索引归属）；已发消息索引（`sent-index.ts` 小账本节流落盘）记录本 bot 发出的消息 id，用于撤回所有权判定与「用户引用机器人消息」识别。 |
+| 被动限额、限速与主动配额（`core/reply-limiter.ts`、`core/delivery.ts`） | 被动限额：同一 msgId 最多 4 次回复、窗口 1h，耗尽或过期直接转主动（`reply-limiter.ts`）；主动消息分钟滑动窗等待式节流（默认 `QQ_ACTIVE_MINUTE_LIMIT=20`，超限睡到窗口滑动再发）+ 单关系日配额（`QQ_ACTIVE_DAILY_LIMIT` 默认 1000，耗尽拒发并告警一次；落盘持久化重启不归零）；路由规则：`deliver` 只在 `ctx.msgId` 非空且被动额度可用时先试被动 `sendReply`；`ctx.msgId` 为空（如 `openqq notify`）或被动过期/耗尽时，必须先尝试骑最近入站被动窗口（`QQ_PASSIVE_RIDE_WINDOW_MS`，缺省单聊 30min、群 5min），骑不到才走 `sendActive` 真主动并计入上述分钟节流与日配额，不得借 `sendReply` 空 `msgId` 提前返回绕过；发送错峰 `QQ_STREAM_STAGGER_MS` 默认 300ms。 |
 | 排版三层对策（`core/qq-instructions.ts`、`core/markdown.ts`、`core/delivery.ts`） | ① 系统级通道指令 `session.instructions.entry`（key=qq）注入 `<context key=qq>`（不入用户消息历史；旧引擎回落 context hook，再回落 prompt 尾注 `QQ_LIST_FORMAT_HINT`）；② 出站 Markdown 围栏归一；③ 行首有序列表 `N.␣` → `N、` 平面化（代码围栏内不改、幂等）与纯文本降级剥离交互标签（`notices.ts`）。 |
-| 脱敏与共用工具 | 出站文本统一 `redactSecrets`（掩 token/密钥）；`core/outbound-sanitize.ts` 清洗出站文本残留标记；`core/util.ts` 提供 `truncate` 等纯函数。 |
-| 文件标记统一兜底（`core/delivery.ts`、`core/send-media.ts`） | `deliver`/`safeDeliver` 出站统一调用 `extractSendFileMarkers` 剥离并发送 `QQ_SEND_FILE:` 标记行（覆盖镜像摘要、后台完成、steer 回传、重启/收割补投等非前台路径；前台直答在 bridge 先剥离）。围栏内与含反引号的说明行不识别；支持列表项前缀。文件失败只发干净原因提示，绝不把原始标记行发给用户；文件经 `sendLocalFileAiOnce` 与工具队列共享去重，发送成功后才占去重位（正文重试不重复发图）。提示词文案单源 `QQ_SEND_FILE_GUIDANCE_TEXT`（`qq-instructions` 与 `QQ_SEND_FILE_HINT` 共用，系统指令文本变更经 `entry.put` 覆盖存量会话） |
+| 脱敏与共用工具 | 出站文本由各调用方经 `redactSecrets` 脱敏（掩 token/密钥；`deliver` 入口不重复脱敏，新增出站路径须自行调用）；`core/outbound-sanitize.ts` 清洗出站文本残留标记；`core/util.ts` 提供 `truncate` 等纯函数。 |
+| 文件标记统一兜底（`core/delivery.ts`、`core/send-media.ts`） | `deliver`/`safeDeliver` 出站统一调用 `extractSendFileMarkers` 剥离并发送 `QQ_SEND_FILE:` 标记行（覆盖镜像摘要、后台完成、steer 回传、重启/收割补投等非前台路径；前台直答在 bridge 先剥离）。围栏内与含反引号的说明行不识别；支持列表项前缀。文件失败只发干净原因提示，绝不把原始标记行发给用户；文件经 `sendLocalFileAiOnce` 与工具队列共享去重，发送成功后才占去重位（正文重试不重复发图）。提示词文案单源 `QQ_SEND_FILE_GUIDANCE_TEXT`（`qq-instructions` 与 `delivery.ts` 常量 `QQ_SEND_FILE_HINT` 共用，系统指令文本变更经 `entry.put` 覆盖存量会话） |
 | 受理回执 | 「✅ 已收到」短回执开关制：`QQ_ACK_RECEIPT` 开启才发（默认关）；队列回执「已排队」与 drain「开始执行队列」为功能性提示，drain 重入不重复发受理回执。 |
 
 ### 3.8 镜像与通知
@@ -520,13 +521,13 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 |---|---|
 | 单实例锁（`core/instance-lock.ts`） | 默认普通持锁 + 60s 自检 / stale 判定 / 锁 mtime touch 心跳；`QQ_INSTANCE_LOCK=try` 抢不到即退出（监督拉起器注入并武装孤儿退役看护），`false` 关闭锁；锁文件按 appId 命名 `openqq-<appId>.lock` |
 | 生命周期原语（`core/bot-control.ts`） | `countInflight` 是唯一空闲判据出口：全部角色台账 `state=inflight` 条数 + 未过期外部回合登记条数；`waitUntilIdle` 默认 60min 超时、10s 轮询；`startBot` 经 `bot-launcher` detached 拉起；`restartBot`/`stopBot` 调 `superviseOnce` |
-| 拉起与配置装配（`core/bot-launcher.ts`、`core/bot-config.ts`） | 运行时探测（优先 bun，回落 node）与静默拉起计划（windowsHide、剥离冲突环境变量、`.env` 单点注入）；行为配置 `config.json` 在 `.env` 前以「已设不覆盖」叠加进 `process.env`；插件整目录部署与哈希对账在部署脚本侧完成 |
-| 端口发现（`core/discovery.ts`） | OpenCode 端口扫描（Windows `netstat`、Linux/macOS `ss`/`lsof` 分支加降级）与 `/info` 版本探测，识别「服务可达但鉴权不符」；发现端口漂移自动 `rebase` 并重订阅 |
+| 拉起与配置装配（`core/bot-launcher.ts`、`core/bot-config.ts`） | 运行时探测（优先 bun，回落 node）与静默拉起计划（windowsHide、剥离冲突环境变量、`.env` 单点注入）；行为配置 `config.json` 在 `.env` 加载后以「已设不覆盖」叠加进 `process.env`（层级：继承环境 > `.env` > `config.json`）；插件整目录部署与哈希对账在部署脚本侧完成 |
+| 端口发现（`core/discovery.ts`） | OpenCode 端口扫描（Windows `netstat`、Linux `ss` 兜底 `netstat`、macOS `netstat` 兜底 `ss`，命令失败降级）与 `/info` 版本探测，识别「服务可达但鉴权不符」；发现端口漂移自动 `rebase` REST 客户端并对**全部角色**的事件流换基（`rebaseAllStreams`，只换首角色会让其余角色 SSE 永久连旧端口） |
 | 选主与巡检审计（`core/supervisor-election.ts`、`core/patrol-audit.ts`） | service 与 plugin 双监督通道租约选主（service 优先）；就绪/卸任审计行写统一日志（每插件实例状态变化各记一次） |
 | 孤儿 bot 看护（`core/orphan-watch.ts`） | 仅受监督拉起（try 锁）的 bot 武装：周期消费 `supervisor-lease.json`，连续超过 `QQ_ORPHAN_GRACE_MS`（默认 30min，0 关闭）无有效租约即退役退出；手动前台运行不武装 |
 | 僵尸围栏（`core/fence.ts`） | 围栏记录读写（`fence.json`）、真身判定（pid 相等且进程启动早于围栏写入时刻减容差）、bot 侧守卫（5s 定时器异步读 + 出站咽喉点 `apiRequest` 与网关 `connect` 拦截，2s 缓存） |
 | 监督器本体（`core/watchdog.ts`） | `superviseOnce` 监督矩阵唯一执行器；`HEARTBEAT_STALE_MS` 默认 5min、`LOCK_STALE_MS` 30s；杀前健康复核与人工入口复核策略 |
-| 版本平滑替换与启动诊断（`core/version-upgrade.ts`、`core/start-error.ts`） | `runtime-version.json` 记录运行中 bot 版本；监督者发现磁盘安装版本严格大于运行版本（或旧进程无版本记录）且空闲时触发平滑替换（同版本或降级绝不自动重启，保证本地 deploy 不自动激活）；启动失败把任意抛出值格式化并附环境诊断包落日志 |
+| 版本平滑替换与启动诊断（`core/version-upgrade.ts`、`core/start-error.ts`） | `runtime-version.json` 记录运行中 bot 版本；监督者发现磁盘安装版本严格大于运行版本（或旧进程无版本记录，或记录 pid 与实例锁 pid 不符）且空闲时触发平滑替换（同版本或降级绝不自动重启，保证本地 deploy 不自动激活）；启动失败把任意抛出值格式化并附环境诊断包落日志 |
 | 统一日志与轮转（`core/file-log.ts`、`core/log-rotate.ts`、`core/log-time.ts`） | 进程内控制台输出与文件双写到统一日志 `~/.openqq/openqq.log`（看门狗审计与 bot 输出同一文件、本地时区带偏移时间戳）；滚动与总容量预算清理（`QQ_LOG_MAX_MB`、`QQ_LOG_KEEP`、`QQ_LOG_TOTAL_MB`） |
 
 #### 3.9.1 杀与重启（系统唯一权威）
@@ -545,13 +546,14 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 
 - bot 独立存活是**故障隔离**，不是脱离用户控制：插件卸载只停宿主内引导与巡检，不杀独立 bot；`service uninstall` 只注销自启；
   `openqq stop` 与 `service uninstall --stop-bot` 才是 bot 的显式停止入口。
-- `manual-stop` 与 `manual-restart` 对「杀前健康复核」豁免（人工意图即权威，健康 bot 也可被要求重启/停止），但仍受 `superviseOnce` 的认领互斥与重启强度/冷却约束（`manual-stop` 不计强度账）。
+- `manual-stop` 与 `manual-restart` 对「杀前健康复核」豁免（人工意图即权威，健康 bot 也可被要求重启/停止），但仍受 `superviseOnce` 的认领互斥约束；`manual-restart` 另受重启强度/冷却约束，`manual-stop` 不受强度/冷却拦截（强度上限场景下必须能停机）且不计强度账。
 - 插件缓存漂移闭环：插件巡检自检其加载目录是否仍存在，缓存代次目录被移除即卸任停拉；受监督 bot 由 `orphan-watch` 在无租约超宽限后退役；
   启动时检测同 tag 多时间戳目录并存给出告警。`service-main.ts` 看门狗任务自愈**只修不装**（已注册任务的目标脚本不存在或指向同 tag 旧代次时用当前代次路径重注册并透传 `--interval-min` 原周期，未注册绝不自动安装；三平台 `schtasks` XML / `systemd` unit / `launchd` plist 同一口径），`service status` 对「已注册但目标失效」报 FAIL。
 
 **监督者租约（`supervisor-election`）**：文件 `supervisor-lease.json` 记录 `{channel, until, pid}`（`pid` 仅诊断）：
 
 - 优先级恒定 `service > plugin`：service 租约新鲜时 plugin 整轮让贤（连 `superviseOnce` 都不进）；service 停摆租约过期后 plugin 自动接管，service 恢复后抢回。
+  例外（service 破格接管）：plugin 持租约但 bot 已失能时 service 照常接管（无人监督比双触发更危险）；plugin 侧无对称破格。
 - 同通道规则：service（`--once` 短进程）每轮新 pid 照常续租覆盖；plugin 同 channel 不同 pid 且租约新鲜时让贤（防多 location 重复巡检）。
 - fail-open：租约文件不可写或损坏时放行监督，避免因选主异常导致无人看护。
 - 分层：租约决定「谁该当值」，认领锁决定「同时不双杀」，二者互不替代。
@@ -567,7 +569,7 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 | 同 pid 连续第 2 轮且距首轮满 4min | **围栏**：写 `fence.json` → 按 pid 清其全部实例锁 → 拉替身；审计标「围栏拉新」，告警不受首轮去抖 |
 | `manual-stop` 且杀不掉 | 首轮即围栏并立 `supervisor-hold`，不拉起 |
 | 距上次重启 <2min | 冷却跳过（防多入口互踢；人工入口同受此矩阵约束） |
-| 15min 内已重启 ≥3 次 | **give-up**：停止循环 + QQ 告警（30min 去抖） |
+| 15min 内已重启 ≥3 次 | **give-up**：本轮不拉起 + QQ 告警（30min 去抖）；巡检循环继续，强度窗口滑动后自动恢复 |
 
 **不变约束**：绝不杀自身 pid（`killPid === process.pid` 拒杀）；确认死亡才拉（严禁边杀边拉）；被清锁范围覆盖被终止 pid 持有的全部实例锁。
 
@@ -580,20 +582,21 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 - **已知残余边界**：状态落盘尚无全部模块统一原子入口，极端主线程冻死进程若恰好卡在某次写入中途，解卡后旧数据可能短暂覆盖新状态（下一次状态变更自愈）；
   围栏治症状，预防「无权终止」的根本是避免从提权上下文拉起 bot。
 
-**判活与审计**：心跳 5min 未刷新判僵死（启动中尚未落盘心跳不判死）；锁 mtime 30s touch 证锁活性；loop-lag >5s 记遥测告警；
+**判活与审计**：心跳 5min 未刷新判僵死（心跳文件缺失不判死，由锁 mtime 与 pid 存活兜底）；锁 mtime 每 10s touch、30s 未更新判陈旧；loop-lag >5s 记遥测告警；
 强度账落 `supervisor.json`；`kills.log`（JSONL 机器可解析）记录判据快照、动作升级链与后果强度账，与统一日志同口径轮转；`decideWatchdog` 等纯函数供测试调用，生产入口只有 `superviseOnce`。
 
 ### 3.10 入口、CLI 与插件引导器
 
 | 模块路径 | 职责与规则 |
 |---|---|
-| `index.ts` | bot 进程入口：抢实例锁 → 写心跳 → 连接检查（OpenCode 未就绪自动发现端口并重试）→ 装配角色 bridge 与网关 → 优雅关闭清理定时器；启动异常经 `formatStartupError` 写完整诊断 |
-| `config.ts` | 首启配置与凭据加载：先 `applyConfigOverlay`（`config.json`）再读 `.env`（`~/.openqq/.env`，或 cwd `.env` 兜底），仍无凭据时交互式扫码/问答引导写入；POSIX 目录权限 0700 |
+| `index.ts` | bot 进程入口：抢实例锁 → 写心跳 → 连接检查（OpenCode 未就绪自动发现端口并重试：20s 重试、15 分钟上限，429 按 `Retry-After` 退避；鉴权 401 连续 3 次快速退出交还锁）→ 装配角色 bridge 与网关（端口漂移时对全部角色的事件流换基）→ 优雅关闭清理定时器；启动异常经 `formatStartupError` 写完整诊断；多角色启动告警经首角色首用户发送 |
+| `config.ts` | 首启配置与凭据加载（`layerConfig`）：先读 `.env`（`~/.openqq/.env`；仍未取得凭据时才读 cwd `.env` 作凭据兜底），再以「已设不覆盖」叠加 `config.json`（`applyConfigOverlay`，层级见 §5）；继承环境已有凭据时 `.env` 照读（它同时是行为调参来源）；仍无凭据时交互式问答引导写入（扫码绑定走 `openqq-setup`）；POSIX 目录权限 0700 |
 | `plugin-entry.ts` | OpenCode 插件入口（构建为 `dist/opencode-qqbot-plugin.js`）：经 `tool.transform` 在 `qq` 命名空间注册直调工具 `qq_send_file`（`options:{namespace:"qq", codemode:false}`，入参 `path`（含 description）与 `caption`）与 `qq_recall_message`（入参 `message_id` 或 `last` 1 至 5，二选一，同为 `codemode:false`）；启动时触发看门狗任务自愈（只修不装）并拉起/接管插件巡检；按周期续租（`service` 优先让贤）；unload 绝不杀 bot；`QQ_EVENT_PROBE` 事件探针按需落事件诊断 |
-| `cli/openqq-main.ts` | 统一运维 CLI（产物 `dist/openqq-cli.js`，命令 `openqq`）：`restart [--force] [--timeout-min]`、`stop [--timeout-min]`、`gateway-drop [--wait-sec]`（经文件请求队列演练断线并在统一日志核对重连就绪，两次至少间隔 10s）、`service install\|uninstall [--stop-bot]\|status [--interval-min N]`、`watchdog --once\|--loop` |
+| `bin/openqq.js` | `openqq` 命令分发 shim：`watchdog` → `dist/openqq-watchdog.js`；`restart`/`stop`/`service`/`gateway-drop` → `dist/openqq-cli.js`；`setup` → `bin/openqq-setup.mjs`；`notify` → `dist/notify-cli.js`；无子命令即启动 bot（有 bun 跑源码，否则 `dist/openqq-bot.js`）。路由必须覆盖 `openqq-cli.js` 的全部子命令——漏一项即落到默认分支拉起 bot（`test/bin-smoke-cases.ts` 对账） |
+| `cli/openqq-main.ts` | 运维 CLI（产物 `dist/openqq-cli.js`，经 `bin/openqq.js` 分发）：`restart [--force] [--timeout-min]`、`stop [--timeout-min]`、`gateway-drop [--wait-sec]`（经文件请求队列演练断线并在统一日志核对重连就绪，两次至少间隔 10s）、`service install\|uninstall [--stop-bot]\|status [--interval-min N]` |
 | `cli/watchdog-main.ts` | 独立看门狗进程入口（产物 `dist/openqq-watchdog.js`）：`--once` 单次巡检或 `--loop` 常驻循环（按 `--interval-min` 周期），经选主租约后调 `superviseOnce` |
-| `cli/service-main.ts` | 自启注册器：win32 生成 schtasks XML（Task XML 注册），linux 生成 systemd user service+timer，darwin 生成 launchd plist；三平台生成器纯函数可测；提供任务自愈（只修不装）与状态检查（注册项指向失效即 FAIL） |
-| `cli/notify.ts` / `cli/notify-main.ts` | 离线通知 CLI（`openqq notify`）：先叠加 `config.json` 再读 `.env`，按角色解析目标写入对应 `outbox.json`，供独立脚本/外部工具投递通知 |
+| `cli/service-main.ts` | 自启注册器：win32 生成 schtasks 任务（三级梯队：S4U XML → `conhost --headless` → Interactive，`service status` 报注册形态），linux 生成 systemd user service+timer，darwin 生成 launchd plist；三平台生成器纯函数可测；提供任务自愈（只修不装）与状态检查（注册项指向失效即 FAIL） |
+| `cli/notify.ts` / `cli/notify-main.ts` | 离线通知 CLI（`openqq notify`）：先读 `.env` 再叠加 `config.json`（层级与 bot 入口一致），按角色解析目标写入对应 `outbox.json`，供独立脚本/外部工具投递通知 |
 
 ## 4. 关键设计决策
 
@@ -618,17 +621,18 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 
 ## 5. 数据与配置
 
-数据根目录默认 `~/.openqq/`（`QQ_DATA_DIR` 可覆盖，仅供测试/隔离部署）：只放配置、台账、锁与日志，**不放任何运行时代码**。
+数据根目录默认 `~/.openqq/`（`QQ_DATA_DIR` 可覆盖角色级数据目录，仅供测试/隔离部署；进程与监督共享文件与 `.env` 不受其影响，固定在 `~/.openqq/`）：只放配置、台账、锁与日志，**不放任何运行时代码**。
 
 主要文件与目录：
 
 - 配置面：`.env`（凭据与密钥唯一落盘位置）、`config.json`（可选，行为调参平铺 JSON，键名同 env，禁放密钥）。
 - 角色数据：`roles/<appId>/` 下的 `sessions.json`、`inflight.json`、`forms.json`、`gateway-state.json`、`mirror-anchors.json`、
-  `outbox.json`、`send-requests/`、`recall-requests/`、`mirror-inflight.json`、`supervisor-lease.json`（进程级共享）、`settings.json`（镜像开关等角色偏好）。
+  `outbox.json`、`send-requests/`、`recall-requests/`、`mirror-inflight.json`、`settings.json`（镜像开关等角色偏好）、`notify-prefs.json`、`notice-onboarding.json`、
+  `pending-permissions.json`、`quota.json`、`greeted.json`、`replay-guard.json`、`delivery-dedupe.json`、`cron-reminders.json`、`qq-system-instructions.json`。
   未配 `QQ_BOTS` 的单角色（legacy）直接落在数据根目录对应文件；root 下的 legacy 文件在多角色模式下惰性不消费。
-- 进程与监督共享文件：`heartbeat`、`openqq-<appId>.lock`、`supervisor.json`（重启强度账）、`supervisor-lease.json`（选主租约）、
+- 进程与监督共享文件：`heartbeat`、`openqq-<appId>.lock`、`supervisor.json`（重启强度账）、`supervisor-lease.json`（选主租约）、`supervisor.lock`（监督认领互斥）、
   `supervisor-hold.json`（人工停止保持）、`fence.json`（僵尸围栏）、`runtime-version.json`（运行中 bot 版本记录）、
-  `openqq.log`（统一日志，滚动多代）、`kills.log`（监督决策专线 JSONL）、`bot.out.log`（stdout 兜底日志）、`cron-reminders.json`、`last-discovered.json`。
+  `openqq.log`（统一日志，滚动多代）、`kills.log`（监督决策专线 JSONL）、`opencode-events.jsonl`（插件事件探针，`QQ_EVENT_PROBE` 开启时）、`gateway-drop/`（断线演练文件请求队列）、`last-discovered.json`。
 
 ### 5.1 多角色（单进程多 QQ bot 身份）
 
@@ -643,37 +647,39 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 **配置层级与主要环境变量**：
 
 配置优先级（高 → 低）：**继承环境变量 > `~/.openqq/.env` > `~/.openqq/config.json` > 内置默认**。
-`config.json` 为平铺 JSON、键名与 env 相同（经 `core/bot-config.ts` 在 `.env` 之前以「已设不覆盖」叠加进 `process.env`），只承载行为调参；
+`config.json` 为平铺 JSON、键名与 env 相同（经 `core/bot-config.ts` 在 `.env` 加载之后以「已设不覆盖」叠加进 `process.env`；两层同为不覆盖语义，先 `.env` 后 `config.json` 才成立上述优先级），只承载行为调参；
 密钥与凭据（`QQ_APP_SECRET`、`QQ_BOTS`、`OPENCODE_PASSWORD`、`QQ_STT_API_KEY` 等）只放 `.env`。
 
 下列为常用键及缺省值（缺省口径与代码一致；完整可选列表以源码 `process.env` 读取点为准）：
 
 - 凭据与接入：`QQ_BOTS`（多角色数组 JSON）、`QQ_APP_ID`/`QQ_APP_SECRET`（legacy 单角色）、`ALLOWED_USERS`（白名单，空名单 fail-closed）、
-  `QQ_SANDBOX`（默认 false）、`OPENCODE_BASE_URL`（不设则自动发现并记忆上次端口）、`OPENCODE_PASSWORD`、`QQ_TRANSPORT`（缺省 `sdk-full`）、`QQBOT_DEFAULT_CWD`（缺省 bot 进程 cwd）。
+  `QQ_SANDBOX`（默认 false）、`OPENCODE_BASE_URL`（不设则自动发现并记忆上次端口）、`OPENCODE_PASSWORD`、`QQ_TRANSPORT`（缺省 `sdk-full`）、`QQBOT_DEFAULT_CWD`（缺省 bot 进程 cwd）、`QQ_GATEWAY_STATE_MAX_HOURS`（网关会话状态保留小时数，默认 6，超龄作废改全量重连）。
 - 隔离、忙时与 steer：
   - `QQ_LANE_SCOPE`：`per-session-peer` / `per-peer`，缺省 `per-session-peer`（见 §2.3）。
   - `QQ_BUSY_DEFAULT`：`ask` / `steer` / `queue`，缺省 `ask`（见 §3.4）。
   - `QQ_STEER_POLL_MS`：steer 回合跟踪轮询间隔毫秒，合法 100 至 60000，缺省 `3000`（见 `core/steer-tracker.ts`）。
 - 队列、台账与重放：`QQ_ORPHAN_MS`（孤儿年龄阈，默认 90000，合法 5000 至 3600000）、`QQ_REDISPATCH_MAX_AGE_MS`（重启重派窗口，默认 7200000，0 关闭自动重派只通知）、
   `QQ_INBOUND_DEDUPE_HOURS`（重放闸已提交保留小时数，默认 24，≤0 关闭）、`QQ_QUEUE_RECEIPTS`（队列完成回执开关，默认关）、`QQ_ACK_RECEIPT`（「已收到」受理回执开关，默认关）、
-  `QQ_ORPHAN_SCAN_SECONDS`（孤儿扫描周期秒数）。
-- 回合超时与后台监督：`OPENCODE_TURN_TIMEOUT_MINUTES`（前台回合超时时长分钟，默认 30，超时转 bgWait 而非杀任务）、`QQ_BG_STREAM_DEAD_MS`（流活性判死阈，默认 900000，合法 1 至 60 分钟）、
+  `QQ_ORPHAN_SCAN_SECONDS`（孤儿扫描周期秒数，默认 60）。
+- 回合超时与后台监督：`OPENCODE_TURN_TIMEOUT_MINUTES`（前台回合超时时长分钟，默认 30，超时转 bgWait 而非杀任务）、`QQ_INTERACTION_WATCH_SECONDS`（常驻交互轮询周期秒数，默认 12，0 关闭）、`QQ_DISPATCH_STALL_MS`（派发后无进展判定阈，默认 120000，合法 30000 至 3600000）、`QQ_BG_STREAM_DEAD_MS`（流活性判死阈，默认 900000，合法 1 至 60 分钟）、
   `QQ_BG_TOOL_GRACE_MS`（running 工具豁免窗，默认 3600000，合法 5 分钟至 4 小时）、`QQ_BG_RESUME_MAX`（死回合自动续作上限，默认 3，合法 0 至 5，0 关闭）、
   `QQ_REAPER_SCAN_SECONDS`（默认 60）、`QQ_REAPER_MIN_AGE_MS`（僵尸收割年龄门，默认 2400000）、`QQ_REAPER_SILENCE_MS`（僵尸收割静默门，默认 1800000）。
   后台通知模式与节奏：`QQ_NOTIFICATION_PROFILE`（缺省 `normal` 默认推送过程通知，可选 `quiet` 手动静音 / `normal` 标准 / `verbose` 详细）、
   `QQ_NOTIFICATION_QUIET_HOURS`（免打扰时段，缺省 `off` 不免打扰、照常推送；仅显式配置形如 `23-8` 时对 `normal` 常规过程提醒生效）、`QQ_NOTIFY_CARD_BUTTONS`（后台通知卡按钮开关，默认开，`0` 或 `off` 关闭）、
   `QQ_PROGRESS_PATTERN`（可选进度比例正则，命名组 `cur`/`total` 或捕获组 1/2，默认空表示只统计工具次数）。
 - 审批与表单：`QQ_PERM_DEFER_MS`（弹卡延迟闸窗口，默认 500，0 至 10000ms）、`QQ_PERM_SEND_GRACE_MS`（发卡前可取消发送窗，默认 1000，0 至 10000ms，0 关闭）、
-  `QQ_BUTTON_GROUP`（审批按钮 `group_id` 分组开关，默认开）、`QQ_FORM_JOURNAL_FILE`（测试覆盖表单账路径用）。
+  `QQ_PERM_RECONCILE_MIN_AGE_MS`（轮询对账最小请求年龄，默认 20000ms）、`QQ_BUTTON_GROUP`（按钮 `group_id` 分组开关：`form`/`all` 开启、`0`/`off` 关闭，默认开）、`QQ_FORM_JOURNAL_FILE`（测试覆盖表单账路径用）。
 - 投递与主动配额：`QQ_ACTIVE_DAILY_LIMIT`（默认 1000 条/关系/天）、`QQ_ACTIVE_MINUTE_LIMIT`（默认 20 条/分钟滑动窗）、
   `QQ_PASSIVE_RIDE_WINDOW_MS`（缺省单聊 30min、群 5min；设值统一覆盖，0 关闭）、`QQ_STREAM_STAGGER_MS`（默认 300）、`QQ_DIGEST_ANSWER_MAX_CHARS`（镜像摘要正文字数上限）、
   `QQ_SEND_EXTRA_ROOTS`（`/send` 与发文件工具额外允许读取的目录白名单扩展，逗号分隔）。
-- 语音转写：`QQ_STT_API_KEY`、`QQ_STT_BASE_URL`、`QQ_STT_MODEL` 及备用链 `QQ_STT_FALLBACK_BASE_URL`、`QQ_STT_FALLBACK_API_KEY`、`QQ_STT_FALLBACK_MODEL`（仅备用链单独覆盖时生效）。
-- 运维、围栏与日志：`QQ_WATCHDOG_INTERVAL_MS`（巡检间隔，默认 300000ms）、`QQ_ORPHAN_GRACE_MS`（孤儿 bot 退役宽限，默认 30min，0 关闭）、
+- 历史与离线通知：`QQ_HISTORY_USER_CLIP`（`/history` 用户正文截断字数，默认 500）、`QQ_HISTORY_TEXT_CLIP`（助手正文截断字数，默认 1200）、
+  `QQ_NOTIFY_TTL_HOURS`（`openqq notify` 队列等待上限小时，默认 24）、`QQ_NOTIFY_MAX_ATTEMPTS`（单条通知最大投递尝试次数）、`OPENCODE_LINKWATCH_MINUTES`（链路自愈巡检周期分钟，默认 30）。
+- 语音转写：`QQ_STT_API_KEY`、`QQ_STT_BASE_URL`、`QQ_STT_MODEL`（默认 `whisper-1`）及备用链 `QQ_STT_FALLBACK_BASE_URL`、`QQ_STT_FALLBACK_API_KEY`、`QQ_STT_FALLBACK_MODEL`（仅备用链单独覆盖时生效）。
+- 运维、围栏与日志：`QQ_WATCHDOG_INTERVAL_MS`（插件巡检间隔，默认 300000ms；独立看门狗周期由 `--interval-min` 指定，默认 10 分钟）、`QQ_ORPHAN_GRACE_MS`（孤儿 bot 退役宽限，默认 30min，0 关闭）、
   `QQ_INSTANCE_LOCK`（缺省普通持锁自检；`try` 抢不到即退出，由监督拉起器注入并启用孤儿退役看护；`false` 关闭锁）、`QQ_EVENT_PROBE`（插件事件探针，默认关）、`QQ_LOG_FILE`（日志路径覆盖或 `off` 关闭）、
-  `QQ_LOG_MAX_MB`（单代轮转大小）、`QQ_LOG_KEEP`（保留代数）、`QQ_LOG_TOTAL_MB`（日志总预算 MB）、`QQ_API_CALL_TIMEOUT_MS`（单次 REST 请求超时兜底）、
-  `QQ_SSE_SILENCE_MS`（SSE 静默重连阈值，默认 120000ms）、`QQ_SESSION_IDLE_HOURS`（bridge 闲置会话 SSE 退订阈值，默认 6h）、`QQ_SEND_FILE_HINT`（工具/提示附加说明开关或文本调整）。
-- 测试/隔离专用路径覆盖键（生产不设）：`QQ_CONFIG_FILE`（覆盖 `config.json` 路径）、`QQ_INFLIGHT_FILE`、`QQ_FORM_JOURNAL_FILE`、`QQ_DELIVERY_DEDUPE_FILE`、`QQ_DATA_DIR`。
+  `QQ_LOG_MAX_MB`（单代轮转大小，默认 20）、`QQ_LOG_KEEP`（保留代数，默认 4）、`QQ_LOG_TOTAL_MB`（日志总预算 MB，默认 100）、`QQ_API_CALL_TIMEOUT_MS`（单次 REST 请求超时兜底，默认 30000ms）、
+  `QQ_SSE_SILENCE_MS`（SSE 静默重连阈值，默认 120000ms）、`QQ_SESSION_IDLE_HOURS`（bridge 闲置会话 SSE 退订阈值，默认 6h）。
+- 测试/隔离专用路径覆盖键（生产不设）：`QQ_CONFIG_FILE`（覆盖 `config.json` 路径）、`QQ_INFLIGHT_FILE`、`QQ_FORM_JOURNAL_FILE`、`QQ_DELIVERY_DEDUPE_FILE`、`QQ_OUTBOX_FILE`（`openqq notify` 出队文件路径覆盖）、`QQ_DATA_DIR`。
 
 ## 6. 部署与验证
 

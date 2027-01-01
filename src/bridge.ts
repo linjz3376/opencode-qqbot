@@ -277,13 +277,12 @@ export function stallSnapshot(
   }
 }
 
-// ===== 后台进度心跳（2026-11-10 owner 裁定方案 A：长任务过程可见性）=====
-// 背景：停滞提醒只在「零进展」时触发——活跃的长任务全程零可见（昨晚 69 分钟报告实证），
-// 用户体验=「任务一下子没了」。裁定：转后台后每 15min 推送一条进度心跳，不设次数上限
-// （直至完成/24h 放弃）；内容与停滞自检合流——心跳内联「无进展分钟」，任务假活时
-// 用户从心跳文案即可看出；停滞提醒仍独立触发（同 tick 内提醒优先，避免双发）。
+// ===== 后台进度心跳：长任务过程可见性 =====
+// 停滞提醒只在「零进展」时触发，活跃的长任务否则全程零可见（用户体感=「任务一下子没了」），
+// 故转后台后每 15min 推送一条进度心跳，不设次数上限（直至完成/24h 放弃）；心跳内联「无进展分钟」，
+// 任务假活时从心跳文案即可看出；停滞提醒仍独立触发（同 tick 内提醒优先，避免双发）。
 export const BG_HEARTBEAT_MS = 15 * 60_000
-/** 原版双轨零进展停滞提醒：首次 30 分钟、重复间隔 30 分钟、最多 3 次（owner 2027-01-01 选②裁定恢复；防漂移测试锁定，非 owner 裁定不得改值） */
+/** 原版双轨零进展停滞提醒：首次 30 分钟、重复间隔 30 分钟、最多 3 次。数值由 test/bg-dual-track-cases.ts 防漂移锁定，非 owner 裁定不改值。 */
 export const STALL_FIRST_NUDGE_MS = 30 * 60_000
 export const STALL_NUDGE_INTERVAL_MS = 30 * 60_000
 export const STALL_NUDGE_MAX = 3
@@ -1160,8 +1159,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             }
             const noticeText = formatLongTaskProgressNotice(plan.params) + (plan.guideLine ? `\n${plan.guideLine}` : "")
             console.log(`[bridge] 后台过程简报 kind=${decision} session=${sessionId} stallCount=${stallCount} tools=${probe.runningTools.join(",")} toolsCount=${metrics.toolCalls} guide=${plan.includedGuide}`)
-            await deliverBgNotice(ctx, sessionId, noticeText, { muteButton: true })
-            if (plan.includedGuide) noticeOnboarding.markGuideShown(ctx.userId)
+            // 引导行「首报成功投递后落盘」：发送失败或被推送门拦截时不落盘，下一条简报仍附引导
+            const noticeSent = await deliverBgNotice(ctx, sessionId, noticeText, { muteButton: true })
+            if (plan.includedGuide && noticeSent) noticeOnboarding.markGuideShown(ctx.userId)
           }
         }
 
@@ -1620,8 +1620,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         }) + (!noticeOnboarding.hasShownGuide(binding.userId) ? "\n使用说明：点下方【查进度】看实时细节、【静音提醒】关闭过程提醒（本说明后续简报不再重复）。" : "")
         lastExternalHbAt.set(sid, now)
         console.log(`[bridge] 外部回合进度心跳 session=${shortId(sid)} execMin=${Math.round((now - firstSince) / 60_000)} tools=${metrics.toolCalls}`)
-        await deliverBgNotice({ ...ctxForUser(binding.userId), anchorSessionId: sid }, sid, text, { muteButton: true })
-        if (!noticeOnboarding.hasShownGuide(binding.userId)) noticeOnboarding.markGuideShown(binding.userId)
+        const hbSent = await deliverBgNotice({ ...ctxForUser(binding.userId), anchorSessionId: sid }, sid, text, { muteButton: true })
+        if (hbSent && !noticeOnboarding.hasShownGuide(binding.userId)) noticeOnboarding.markGuideShown(binding.userId)
       }
     } finally {
       externalHbChecking = false
@@ -2554,22 +2554,23 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   const progressPattern = resolveProgressPattern(process.env.QQ_PROGRESS_PATTERN)
   const notifyCards = createNotifyCardLedger()
 
+  /** 投递后台过程通知；返回是否真实送达（发送失败或被推送门拦截均为 false）。一次性标记（如引导已展示）只应在 true 时落盘。 */
   const deliverBgNotice = async (
     ctx: MessageContext,
     sessionId: string,
     text: string,
     opts?: { muteButton?: boolean },
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     try {
       if (!resolveNotifyButtonsEnabled(process.env.QQ_NOTIFY_CARD_BUTTONS)) {
-        await safeDeliver(ctx, text)
-        return
+        return await safeDeliver(ctx, text)
       }
       const cardId = notifyCards.register({ userId: ctx.userId, sessionId, ctx })
       const keyboard = buildNotifyKeyboard(cardId, { muteButton: opts?.muteButton !== false })
-      await safeDeliver(ctx, text, undefined, { keyboard })
+      return await safeDeliver(ctx, text, undefined, { keyboard })
     } catch (error) {
       console.warn("[notify-card] 后台通知投递异常（不影响监督）:", toErrorMessage(error))
+      return false
     }
   }
 
@@ -2901,9 +2902,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
 
       if (laneBusy(lane, laneBusySid)) {
         // 忙时行为（QQ_BUSY_DEFAULT，取值见 turn-correction.ts 的 resolveBusyMode）：
-        // - ask（缺省，owner 2026-12-19 裁定）：文字消息先弹选择卡，点了「并入」或「排队」再处理（外部回合不被自动 steer 乱打断）；
+        // - ask（缺省）：文字消息先弹选择卡，点了「并入」或「排队」再处理（外部回合不被自动 steer 乱打断）；
         // - 纯外部回合导致弹卡时卡片正文标明当前跑的是外部任务及已持续时长，消除「以为上一条 QQ 任务没结束」的误认；
-        // - steer（owner 2026-11-23 裁定）：自动并入在途回合（官方 TUI「忙时 Enter steers」）；
+        // - steer：自动并入在途回合（官方 TUI「忙时 Enter steers」）；
         // - queue：直接排队，回合结束按序执行。
         // 附件消息不弹选择卡也不 steer（附件需完整派发管线下载加工），一律落排队。
         const busyMode = resolveBusyMode(process.env.QQ_BUSY_DEFAULT)

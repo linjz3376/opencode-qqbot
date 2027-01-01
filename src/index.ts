@@ -13,6 +13,7 @@ import { createClient, healthCheck, type OpencodeClient } from "./opencode/clien
 import { discoverOpencode, persistDiscovery, readLastDiscovered, resolveInitialBaseUrl } from "./core/discovery.js"
 import { formatStartupError, startupDiagnosticBundle } from "./core/start-error.js"
 import { startLinkWatch } from "./core/linkwatch.js"
+import { rebaseAllStreams } from "./opencode/eventstream.js"
 import { getTransport } from "./qq/transport.js"
 import { SessionManager } from "./opencode/sessions.js"
 import { createReplayGuard, type ReplayGuard } from "./core/replay-guard.js"
@@ -287,7 +288,14 @@ async function main(): Promise<void> {
     liveCount: liveGatewaySocketCount,
     log: (line) => console.log(line),
   })
-  const linkWatch = startLinkWatch({ client, onRebase: (url) => roleBridges[0].eventStream.rebase(url), alarm })
+  const linkWatch = startLinkWatch({
+    client,
+    // 端口漂移：每个角色 bridge 各持一条事件流，必须全部换基（只换首角色会让其余角色永久连旧端口）
+    onRebase: (url) => {
+      rebaseAllStreams(roleBridges.map((b) => b.eventStream), url)
+    },
+    alarm,
+  })
 
   console.log(`[index] OpenCode QQ Bot 已启动（${roles.length} 个角色）`)
 

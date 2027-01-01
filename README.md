@@ -58,7 +58,7 @@ Built for production, not just message bridging: a self-healing watchdog, an aud
 - **Approval cards hardened** — exact short text verdicts only (questions and everyday words no longer approve/reject by accident); card + text send failures retry with backoff; pending approvals no longer block other sessions or stack duplicate cards; stale card taps get an explicit notice; single-chat cards solved elsewhere within 2 minutes are recalled (with the original receipt as fallback).
 - **Session & busy fixes** — replying with a bare number after `/sessions` switches sessions again (fixes a v0.3.32 regression); reasoning-effort switches are validated against the engine catalog; external turns count as busy and register for idle-aware restarts; switching sessions mid-turn releases held messages.
 - **Clearer summaries** — turns triggered by background-task completion notifications are labeled "🤖 后台任务结果" instead of "🎯 目标续跑摘要".
-- **Local plugin deploy** keeps the package version so `/status` and the watchdog read it correctly. Verify: 127 suites.
+- **Local plugin deploy** keeps the package version so `/status` and the watchdog read it correctly. Verified by `bun run verify`.
 
 ## Quick start
 
@@ -298,7 +298,7 @@ src/bridge.ts  Orchestration facade + commands.ts + entry index.ts
 ## Tests
 
 ```bash
-npm run verify        # tsc + 120 unit suites (admission idempotency, gateway persistence, turn attribution, rendering adaptation, ledger recovery, watchdog decisions, kill-audit, notices, ...)
+npm run verify        # tsc + all unit suites, auto-discovered as test/*-cases.ts (admission idempotency, gateway persistence, turn attribution, rendering adaptation, ledger recovery, watchdog decisions, kill-audit, notices, ...)
 npm run test:e2e      # five e2e suites (requires a running OpenCode service)
 ```
 

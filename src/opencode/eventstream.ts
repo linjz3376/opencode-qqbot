@@ -220,3 +220,16 @@ class EventStream {
 export function createEventStream(baseUrl: string): EventStream {
   return new EventStream(baseUrl)
 }
+
+/**
+ * 端口漂移后把一组事件流全部换基。每个角色 bridge 各持一条独立事件流，发现层只回调一次，
+ * 调用方必须逐条 rebase——只换首条会让其余角色的 SSE 永久停在旧端口。返回换基条数。
+ */
+export function rebaseAllStreams(streams: ReadonlyArray<{ rebase(nextUrl: string): void }>, nextUrl: string): number {
+  let count = 0
+  for (const stream of streams) {
+    stream.rebase(nextUrl)
+    count++
+  }
+  return count
+}

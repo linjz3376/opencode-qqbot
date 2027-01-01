@@ -159,9 +159,10 @@ export async function runNotifyCli(
     return { ok: true, queued: false, id: "", user: "", chars: 0, truncated: false, dryRun: true, json: parsed.json, reason: "help" }
   }
   // .env 注入：bot 进程入口已做；CLI 独立进程需自行加载（ALLOWED_USERS/凭据同源单点）。
-  // config.json 先叠加（最低层），.env 后加载自然覆盖它——与 bot 入口同一层级序。
-  applyConfigOverlay()
+  // 层级序与 bot 入口一致（继承环境 > .env > config.json）：先读 .env，再以「已设不覆盖」叠加
+  // config.json——两层同为不覆盖语义，后叠加者才是最低层。
   if (!options.env && existsSync(ENV_FILE)) loadEnvFile(ENV_FILE)
+  applyConfigOverlay()
   // 多角色（2026-11-29 缺陷修复）：名单与 outbox 路径都必须角色感知——此前 CLI 恒写
   // legacy 根 outbox.json，而多角色 sink 只消费 roles/<appId>/outbox.json（bot 侧
   // 2026-11-18 已分桶，CLI 侧漏改），入队永远无人投递；QQ_OUTBOX_FILE 覆盖此前也被忽略。

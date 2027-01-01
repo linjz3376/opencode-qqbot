@@ -15,7 +15,9 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..")
 // 曾在本声明之前读取 argv[0]，模块求值即 ReferenceError，全部子命令失效）。
 const argv = process.argv.slice(2)
 
-// 2026-11-09 架构红线：看门狗/重启/自启注册都是包内 TS 产物，经本 shim 统一分发。
+// 架构红线：看门狗/重启/停止/断线演练/自启注册都是包内 TS 产物，经本 shim 统一分发到 dist 对应入口。
+// 路由表必须覆盖 openqq-cli.js 的全部子命令（restart/stop/service/gateway-drop）——漏一个就会落到
+// 文件末尾的默认分支（前台拉起 bot），而不是执行该子命令。
 // 传参不改变无参数行为。
 function runChild(cmd, args) {
   const r = spawnSync(cmd, args, { stdio: "inherit" })
@@ -24,7 +26,7 @@ function runChild(cmd, args) {
 if (argv[0] === "watchdog") {
   runChild(detectBun() ?? "node", [join(root, "dist", "openqq-watchdog.js"), ...argv.slice(1)])
 }
-if (argv[0] === "restart" || argv[0] === "stop" || argv[0] === "service") {
+if (argv[0] === "restart" || argv[0] === "stop" || argv[0] === "service" || argv[0] === "gateway-drop") {
   runChild("node", [join(root, "dist", "openqq-cli.js"), ...argv])
 }
 // setup 子命令（2026-11-28）：扫码绑定 + 形态分流（默认注册插件，--standalone 显式独立）。

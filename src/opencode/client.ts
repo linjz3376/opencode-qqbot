@@ -89,7 +89,7 @@ export interface PromptAndWaitOptions extends PromptOptions {
   // 锚定≠绑定时目录必须来自锚定会话服务端回读（bridge.ts 1461-1466），禁沿用绑定缓存。
   directory?: string
   // 轮询中发现待审批权限时调用；返回用户的审批决策后，promptAndWait 负责
-  // POST reply 并继续等待 idle。审批等待时间不计入 5 分钟超时。
+  // POST reply 并继续等待 idle。审批等待时间不计入回合超时（OPENCODE_TURN_TIMEOUT_MINUTES）。
   onPermission?: (req: PermissionRequest) => Promise<PermissionDecision>
   // reply POST 成功后回调（确认消息在服务端受理后再发，避免误导）
   onPermissionReplied?: (decision: PermissionDecision) => void
@@ -515,7 +515,7 @@ export function createClient(baseUrl: string): OpencodeClient {
       console.log(`[opencode] LLM prompt 已受理 pid=${process.pid} session=${sessionId} user=${promptJson?.data?.id ?? "?"} baseline=${baseline}`)
 
       const deadline = Date.now() + responseTimeoutMs()
-      let permissionWaitMs = 0 // 审批等待时间不计入 5 分钟超时（用户可能几分钟才回复）
+      let permissionWaitMs = 0 // 审批等待时间不计入回合超时（用户可能几分钟才回复）
       const handledPermissions = new Set<string>()
       // 已取得用户裁决、但 reply POST 尚未成功的请求：下轮只重发 reply，绝不重复 onPermission 推卡
       const pendingReplies = new Map<string, { request: PermissionRequest; decision: PermissionDecision }>()
@@ -589,7 +589,7 @@ export function createClient(baseUrl: string): OpencodeClient {
             }
           } catch (error) {
             // 审批链路故障不能杀死本轮对话。请求在回调前已标记 handled：
-            // 不会重复推送 QQ，reply 失败由 pendingReplies 下轮重发；持续失败由 5 分钟超时暴露。
+            // 不会重复推送 QQ，reply 失败由 pendingReplies 下轮重发；持续失败由回合超时暴露。
             console.error("[opencode] 权限审批轮询失败:", error)
           }
         }

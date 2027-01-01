@@ -296,7 +296,7 @@ src/bridge.ts  编排门面 + 命令系统 commands.ts + 入口 index.ts
 ## 测试
 
 ```bash
-npm run verify        # tsc + 120 个单元套件（受理幂等/网关持久化/回合归属/渲染适配/台账恢复等）
+npm run verify        # tsc + 全部单元套件（test/*-cases.ts 自动发现：受理幂等/网关持久化/回合归属/渲染适配/台账恢复等）
 npm run test:e2e      # 五套 e2e（需 opencode 服务在跑）
 ```
 

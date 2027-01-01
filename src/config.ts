@@ -74,7 +74,7 @@ export function loadRoles(): RoleConfig[] {  const raw = (process.env.QQ_BOTS ??
   const single = loadConfig()
   console.warn(
     "[config] legacy 单角色配置（QQ_APP_ID/QQ_APP_SECRET）已弃用——QQ_BOTS 多角色表是唯一角色源；" +
-      "legacy 兜底将于 2026-12-31 移除，请迁移 .env：QQ_BOTS=[{\"appId\":\"…\",\"secret\":\"…\",\"sandbox\":false,\"name\":\"角色名\"}]",
+      "legacy 兜底已弃用，推荐迁移 .env：QQ_BOTS=[{\"appId\":\"…\",\"secret\":\"…\",\"sandbox\":false,\"name\":\"角色名\"}]",
   )
   return [{
     name: single.qq.appId,
@@ -151,22 +151,14 @@ function askTwo(q1: string, q2: string): Promise<[string, string]> {
 }
 
 export async function ensureConfig(): Promise<void> {
-  // P2 配置分层（2026-11-23 owner 裁定）：config.json 最低用户层，先叠加——
-  // 「已设不覆盖」使其落在继承环境与 .env 之下（.env 在其后加载自然覆盖它）。
-  applyConfigOverlay()
-
+  // 层级：继承环境 > .env > config.json > 内置默认（见 layerConfig）；无论继承环境是否已带凭据，
+  // .env 都必须读取——它还是行为调参的来源，跳过会让其中的行为键整份失效。
+  layerConfig(process.env, {
+    envFile: ENV_FILE,
+    cwdEnvFile: join(process.cwd(), ".env"),
+    hasCredentials: hasUsableCredentials,
+  })
   if (hasUsableCredentials()) return
-
-  if (existsSync(ENV_FILE)) {
-    loadEnvFile(ENV_FILE)
-    if (hasUsableCredentials()) return
-  }
-
-  const localEnv = join(process.cwd(), ".env")
-  if (existsSync(localEnv)) {
-    loadEnvFile(localEnv)
-    if (hasUsableCredentials()) return
-  }
 
   console.log("首次运行，需要配置 QQ 机器人凭证")
   console.log("(从 https://q.qq.com 机器人管理 -> 开发设置 获取)\n")
@@ -180,7 +172,7 @@ export async function ensureConfig(): Promise<void> {
   mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 }) // POSIX 凭据目录仅本人可入
   const envContent = [
     `# 多角色（唯一角色源，推荐）：QQ_BOTS=[{"appId":"…","secret":"…","sandbox":false,"name":"开发角色","allowedUsers":[]}]`,
-    `# 以下 legacy 单角色字段已弃用，将于 2026-12-31 移除`,
+    `# 以下 legacy 单角色字段已弃用，推荐改用上方 QQ_BOTS`,
     `QQ_APP_ID=${appId}`,
     `QQ_APP_SECRET=${appSecret}`,
     `QQ_SANDBOX=false`,
@@ -195,8 +187,9 @@ export async function ensureConfig(): Promise<void> {
   process.env.QQ_APP_SECRET = appSecret
 }
 
-export function loadEnvFile(path: string): void {
+export function loadEnvFileInto(env: NodeJS.ProcessEnv, path: string): number {
   const content = readFileSync(path, "utf-8")
+  let applied = 0
   for (const line of content.split("\n")) {
     const trimmed = line.trim()
     if (!trimmed || trimmed.startsWith("#")) continue
@@ -204,10 +197,32 @@ export function loadEnvFile(path: string): void {
     if (eqIdx < 0) continue
     const key = trimmed.slice(0, eqIdx).trim()
     const val = trimmed.slice(eqIdx + 1).trim()
-    if (!process.env[key]) {
-      process.env[key] = val
+    if (!env[key]) {
+      env[key] = val
+      applied++
     }
   }
+  return applied
+}
+
+export function loadEnvFile(path: string): void {
+  loadEnvFileInto(process.env, path)
+}
+
+/**
+ * 配置层级落位：继承环境 > `.env` > `config.json` > 内置默认。
+ * `.env` 与 `config.json` 两层都是「已设不覆盖」语义，因此必须先读 `.env` 再叠加 `config.json`——
+ * 顺序颠倒会让 config.json 先占位、`.env` 同键永远进不来。cwd 下的 `.env` 只在主 `.env` 仍未提供
+ * 凭据时作凭据兜底，不作为常规配置源（避免从任意项目目录启动时误吸该项目自己的 `.env`）。
+ * 纯函数（env 与文件路径显式传入）供测试；生产调用方传 process.env。
+ */
+export function layerConfig(
+  env: NodeJS.ProcessEnv,
+  files: { envFile: string; cwdEnvFile: string; hasCredentials: (env: NodeJS.ProcessEnv) => boolean },
+): void {
+  if (existsSync(files.envFile)) loadEnvFileInto(env, files.envFile)
+  if (!files.hasCredentials(env) && existsSync(files.cwdEnvFile)) loadEnvFileInto(env, files.cwdEnvFile)
+  applyConfigOverlay(env)
 }
 
 export function loadConfig(): Config {
