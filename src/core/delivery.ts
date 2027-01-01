@@ -8,7 +8,7 @@ import { join, basename } from "path"
 import { createHash } from "node:crypto"
 import type { Config } from "../config.js"
 import type { MessageContext } from "../qq/types.js"
-import type { MessageResponse, SentMessageReceipt } from "../qq/api.js"
+import type { InlineKeyboard, MessageResponse, SentMessageReceipt } from "../qq/api.js"
 import { getTransport } from "../qq/transport.js"
 import { PartialReplyError, replyToQQ } from "../qq/sender.js"
 import { matchFence, normalizeOutboundMarkdown } from "./markdown.js"
@@ -305,6 +305,8 @@ export type OnSentMessage = (receipt: SentMessageReceipt) => void | Promise<void
 export interface DeliveryContentOptions {
   /** 仅加到第 2 片及后续分片；切分后添加，保证身份标记不会留在上一片。 */
   continuationPrefix?: string
+  /** 可选 QQ 内联键盘：单条发送（走被动优先与主动降级）；带键盘的 markdown 被拒时自动回退不带键盘的纯文本 */
+  keyboard?: InlineKeyboard
 }
 
 export interface Delivery {
@@ -539,7 +541,7 @@ export function createDelivery(
     const rideMsgId = selectRideMsgId(lastCtx.get(ctx.userId), ctx, Date.now(), resolveRideWindowMs(ctx))
     if (rideMsgId) {
       try {
-        const rideReceipts = await sendActive(ctx, text, rideMsgId)
+        const rideReceipts = await sendActive(ctx, text, rideMsgId, content?.keyboard)
         passiveLimiter.record(rideMsgId)
         for (const receipt of rideReceipts) {
           recordSent(scopeKeyOf(ctx), text, receipt)
@@ -571,7 +573,7 @@ export function createDelivery(
       }
       throw new Error("主动消息已达 QQ 官方日上限，本条无法送达")
     }
-    const activeReceipts = await sendActive(ctx, text)
+    const activeReceipts = await sendActive(ctx, text, undefined, content?.keyboard)
     for (const receipt of activeReceipts) {
       recordSent(scopeKeyOf(ctx), text, receipt)
       await emitSent(onSent, receipt)
@@ -598,7 +600,12 @@ export function createDelivery(
   // 主动消息（不带 msg_id）：markdown 优先，失败回退纯文本。
   // passiveMsgId（B-msgid 2026-10-29）："骑"被动窗口时传入，平台接受则按被动计。
   // 返回每个服务端消息回执（id + 可选 refIdx）。
-  async function sendActive(ctx: MessageContext, text: string, passiveMsgId?: string): Promise<SentMessageReceipt[]> {
+  async function sendActive(
+    ctx: MessageContext,
+    text: string,
+    passiveMsgId?: string,
+    keyboard?: InlineKeyboard,
+  ): Promise<SentMessageReceipt[]> {
     // 分钟维节流（官方 20 条/分钟，2026-11-18 严格官方化）：滚动窗满 → 睡到窗口滑动再发。
     // 骑被动窗口的投递（passiveMsgId 非空）平台按被动计，不占主动分钟窗。
     if (!passiveMsgId) {
@@ -624,10 +631,10 @@ export function createDelivery(
     }
     try {
       if (isGroup) {
-        const r = await getTransport().sendGroupMessage(token, ctx.groupId!, mdText, passiveMsgId, seq, true)
+        const r = await getTransport().sendGroupMessage(token, ctx.groupId!, mdText, passiveMsgId, seq, true, keyboard)
         return record(r)
       }
-      const r = await getTransport().sendC2CMessage(token, ctx.userId, mdText, passiveMsgId, seq, true)
+      const r = await getTransport().sendC2CMessage(token, ctx.userId, mdText, passiveMsgId, seq, true, keyboard)
       return record(r)
     } catch (error) {
       console.error("[bridge] 主动 markdown 发送失败，回退纯文本:", error)
@@ -648,6 +655,22 @@ export function createDelivery(
   ): Promise<void> {
     const accessToken = await getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret)
     const scope = scopeKeyOf(ctx)
+    // 带键盘卡片走单条 markdown（不拆片，避免键盘落在多片中间）；被拒时抛错交 deliverCore 走主动/纯文本降级
+    if (content?.keyboard) {
+      const mdText = normalizeOutboundMarkdown(text)
+      const seq = getTransport().getNextMsgSeq(ctx.msgId ?? "")
+      const r =
+        ctx.type === "group" && ctx.groupId
+          ? await getTransport().sendGroupMessage(accessToken, ctx.groupId, mdText, ctx.msgId, seq, true, content.keyboard)
+          : await getTransport().sendC2CMessage(accessToken, ctx.userId, mdText, ctx.msgId, seq, true, content.keyboard)
+      if (r?.id) {
+        const receipt: SentMessageReceipt = { id: r.id, ...(r.ext_info?.ref_idx ? { refIdx: r.ext_info.ref_idx } : {}) }
+        recordSent(scope, text, receipt)
+        await emitSent(onSent, receipt)
+      }
+      if (ctx.msgId) passiveLimiter.record(ctx.msgId)
+      return
+    }
     // J-轻：伪流式错峰（多片时隔 300ms 逐段到达）。每片成功立即登记，后续片失败
     // 也不丢已发片的引用缓存/摘要锚点；严禁等整批成功后才补记。
     const result = await replyToQQ(accessToken, ctx, text, {

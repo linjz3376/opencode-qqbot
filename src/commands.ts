@@ -62,6 +62,11 @@ export interface ProgressApi {
   query: (userId: string) => string
 }
 
+/** /notify 后台通知偏好查询与设置（bridge 实现，持久化用户级偏好） */
+export interface NotifyApi {
+  handle: (userId: string, args: string) => string
+}
+
 export interface CommandContext {
   config: Config
   client: OpencodeClient
@@ -73,6 +78,8 @@ export interface CommandContext {
   queue: QueueApi
   ledger: LedgerApi
   progress: ProgressApi
+  /** /notify 后台通知模式查询/切换（可选：缺省时不开放该命令处理） */
+  notify?: NotifyApi
   /**
    * /stop 彻底复位（清队列+abort+杀后台等待+结清在途账+drain）；被停的是 QQ 派发的
    * 在途回合时一并撤销（官方 /undo 暂存语义）。任务级挂起物（审核槽/表单条目）随停全清。
@@ -177,6 +184,8 @@ export async function handleCommand(ctx: MessageContext, cmdCtx: CommandContext)
       return handleLedger(ctx, parsed.args, cmdCtx)
     case "progress":
       return cmdCtx.progress.query(ctx.userId)
+    case "notify":
+      return cmdCtx.notify ? cmdCtx.notify.handle(ctx.userId, parsed.args) : "通知偏好设置暂不可用，请稍后重试"
     case "status":
       return handleStatus(ctx, parsed.args, cmdCtx)
     case "watch": // 已退役（owner 2026-11-23 定案）：开关迁入 /status 驾驶舱
@@ -838,6 +847,7 @@ export function buildHelpText(): string {
     "/history [N] - 查看当前会话最近 N 轮历史（默认 3，最多 10）",
     "/send <路径> - 把白名单目录内的文件/图片发到 QQ",
     "/progress - 手动进度查询（工具调用/失败统计、在途状态，本地事件源零模型调用）",
+    "/notify [quiet|normal|verbose|reset] - 后台通知偏好：查看当前模式 / 静默（只发结果与审批）/ 标准 / 详细 / 恢复全局默认",
     "/queue - 队列与台账对账视图；/queue all [页码] 全量；/queue clear 清空；/queue drop <编号> 定点删除；/queue <文本> 显式入队 FIFO（空闲即执行，忙时排队）",
     "/goal <目标> - 官方目标模式（引擎内置 v2.2.1+）；/goal 查状态；pause/resume/clear 控制",
     "/compact /redo /btw - 官方引擎端点直通（压缩会话 / 恢复撤销 / 侧问不写入历史）",

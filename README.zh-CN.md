@@ -187,6 +187,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `/agents` | 查看或切换 Agent |
 | `/rename <名>` | 重命名当前会话（仅本地会话标题，不改服务端标题） |
 | `/progress` | 手动进度查询：工具调用/失败统计、当前在途状态（本地事件源，零模型调用） |
+| `/notify` | 后台通知偏好：查看当前模式，或设置 `quiet` 静默（只发结果与审批）/ `normal` 标准（默认）/ `verbose` 详细 / `reset` 恢复全局默认 |
 | `/queue` | 忙碌队列：查看 / `clear` 清空 / `drop <编号>` 定点删除 / `<文本>` 显性入队（忙碌时文字消息默认先弹选择卡问并入还是排队） |
 | `/ledger` | 台账视图：快照 / `check` 对账会话历史 / `settle <尾号> confirm` 人工结清（孤儿与在途可追溯） |
 | `/send <路径>` | 把白名单目录内的文件/图片发到 QQ |
@@ -242,6 +243,10 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_BG_RESUME_MAX` | 3 | 死回合自动续作上限（0=关闭；合法 0 至 5） |
 | `QQ_BG_STREAM_DEAD_MS` | 15min | 后台流活性判死阈值（合法 1 至 60min） |
 | `QQ_BG_TOOL_GRACE_MS` | 60min | 工具执行中的判死豁免宽限窗（有界豁免） |
+| `QQ_NOTIFICATION_PROFILE` | `normal` | 后台通知模式：`quiet` 静默（只发结果与审批）、`normal` 标准（长工具简报 + 有进展才发心跳 + 夜间免打扰）、`verbose` 详细（更密且不受夜间限制）；可用 `config.json` 设默认 |
+| `QQ_NOTIFICATION_QUIET_HOURS` | `23-8` | `normal` 模式下常规过程提醒的夜间免打扰时段（本地小时，起止区间），`off` 关闭；不影响结果回传与审批通知 |
+| `QQ_NOTIFY_CARD_BUTTONS` | 开 | 后台通知卡内联按钮（查进度 / 静音提醒）；设 `0` 或 `off` 关闭只发纯文字 |
+| `QQ_PROGRESS_PATTERN` | 空 | 可选进度比例正则（命名组 `cur`/`total` 或捕获组 1/2），从工具输出提取比例进度；不设则只统计工具次数 |
 | `QQ_REAPER_MIN_AGE_MS` | 40min | 僵尸收割年龄门 |
 | `QQ_REAPER_SILENCE_MS` | 30min | 僵尸收割静默门 |
 | `QQ_REAPER_SCAN_SECONDS` | 60 | 僵尸/孤儿巡检间隔（同巡逻 tick） |

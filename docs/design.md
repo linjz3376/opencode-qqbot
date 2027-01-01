@@ -162,7 +162,8 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 |---|---|---|
 | 调度与选择卡 | 每 lane 串行；`pendingSelections` 存 `/sessions`、`/models` 序号选择（60s TTL，新命令到达作废，选择模型列表时 `/models` 本身不清）；首条消息问候；队列完成回执开关制 | `core/message-queue.ts`、`core/busy-choice.ts` |
 | 回合边界 | prompt 受理返回 `promptId` 为主锚；`turnStateOf` 以锚点 user 行为起点、下一 user 行为终点（消息列表只追加，下一 user 出现后当前边界永久封闭，不会再有 idle 落入其中），判 `hasIdle`、`text`（排除含 tool 段工作稿）、`textCompleted` 与 `superseded`；无自身 idle 且未满足接替终稿（末条 `time.completed` 纯文本且 `allowNextTurnDone=true`）即判 `superseded`；非 bot 自 steer 的封闭窗口由 bridge `isUnbrokenMergeContinuation`（本 prompt `inbox.enqueued` `durable.seq` 之后无第二次 `session.execution.started`、无 `shutdown` 中断且 `durable.seq` 无跳号 gap）核实「同一执行续跑」时，`promptAndWait` 与 `bgWait` 转 `mergedTurnStateOf` 跟随整段合并执行的首个 `idle` 直答合并终稿并登记 `mirror.markQqPrompt` 防摘要双发（证据不完整即回落原 `SupersededError`，不死等） | `core/message-order.ts`、`opencode/client.ts`、`bridge.ts` |
-| 后台等待 | 前台超时后转 `bgWait` 继续等结果：SSE `session.execution.succeeded` + 1min 轮询兜底，24h 上限；停滞提醒（30min 节奏，先取快照再重置时间）；15min 进度心跳；`missingIdleDone` 完成兜底；`finalAnswerText` 只取锚点窗口（下一 user 封口）内跳过工具段的纯文本终稿；`cancel()` 取消仅停监督清资源不碰账不补投，`cancel({ rescueCompleted: true })` 替换/重挂抢救要求窗口含自身 `idle` 且先 `inflight.settle("answered")` 原子成功才投递 | `core/notices.ts`、`bridge.ts` |
+| 后台等待 | 前台超时后转 `bgWait` 继续等结果：SSE `session.execution.succeeded` + 1min 轮询兜底，24h 上限；通知按 `classifyBgTurn` 自上而下短路（done / wait_user / dead / long_tool / active）：`perm`、`formBridge`、`question` 挂起判 `wait_user` 由既有审批卡与表单卡负责提醒，后台监督让贤且不判死；有 running 工具且未超 `QQ_BG_TOOL_GRACE_MS` 判 `long_tool`，禁止停滞提醒，仅跨命令阶段（间隔 ≥5 分钟）发长工具简报；进展信号用服务端窗口 part 级 `progressFingerprintOf` 比对，`lastProgressAt` 不被提醒回写；无在飞工具且指纹超 10 分钟不变才发一次响应偏慢提示（单段最多 3 次、30 分钟冷却），超 `QQ_BG_STREAM_DEAD_MS` 或锚定首段 `none` 超阈自动判死续作；结果回传、自动续作与权限审批通知不受夜间免打扰或静默模式屏蔽；`missingIdleDone` 完成兜底；`finalAnswerText` 只取锚点窗口纯文本终稿；`cancel()` 不碰账不补投，`cancel({ rescueCompleted: true })` 先 `inflight.settle("answered")` 原子成功才投递 | `core/bg-notify.ts`、`core/notify-card.ts`、`core/notify-prefs.ts`、`bridge.ts` |
+| 后台通知卡与偏好 | 按钮数据 `t:"notify"`（与审批 `approval`、忙时 `busy` 判别隔离），单行【查进度】【静音提醒】，按钮 id ASCII、限点一次、组 `notify`（`QQ_BUTTON_GROUP=0` 关闭）；点击者须等于卡片归属用户且卡 id 单用一次，先验本人再消费，非本人或失效卡拒识并给限频提示；业务同步落盘在互动 ACK 之前完成（复用 `gateway-policy`）；按钮只做只读查进度与偏好写入（中止与续作留给 `/stop` 与文字指令），键盘被拒时经 `delivery` 自动降级纯文本且正文自带 `/progress` 与 `/notify` 口令；用户偏好落盘角色目录 `notify-prefs.json`（原子写，重启保留） | `core/notify-card.ts`、`core/notify-prefs.ts`、`core/delivery.ts` |
 | 流活性监督与续作 | 锚定 assistant 最后活动超过 `QQ_BG_STREAM_DEAD_MS`（默认 15min，running 工具在 `QQ_BG_TOOL_GRACE_MS` 默认 60min 豁免窗内保活）判死回合；判死先 abort（记录 `abortConfirmed`）再自动续作（上限 `QQ_BG_RESUME_MAX` 默认 3，落盘 `resumeCount` 重启不洗白），超限 `expired` 结清并放行队列；死在工具内续作附只读核查提示 | `core/error-rescue.ts` |
 | 引用上下文 | 引用解析 LRU 缓存（QQ 103 内嵌被引正文优先，本地缓存兜底）+ 出站回复登记；用户引用机器人自己消息时附 `[message_id: …]` 供撤回工具用 | `core/context-buffer.ts`、`core/quote-context.ts` |
 | 错误救援 | provider 错误分类（402 余额、401 鉴权、429 限额等）+ 恢复路径话术（`/models` 切换、桌面更新 key） | `core/error-rescue.ts` |
@@ -189,6 +190,7 @@ gateway 事件 → 表情规范化/命令识别 → inbound-dedupe（重放闸 +
 - `/history` 查看当前会话最近 N 轮历史（默认 3，最多 10）
 - `/send` 把白名单目录内的本地文件/图片发到 QQ
 - `/progress` 查询进度（工具调用/失败统计、忙闲状态，零模型调用）
+- `/notify` 后台通知偏好：查看当前模式，或设置 quiet 静默（只发结果与审批）/ normal 标准 / verbose 详细 / reset 恢复全局默认
 - `/queue` 队列与台账派生视图；子命令 `all` / `clear` / `drop <编号>`；`/queue <文本>` 显式入队
 - `/ledger` 台账快照；子命令 `orphan` / `rejected` / `inflight` / `settled` / `<尾号>` 详情 / `check` / `settle <尾号> confirm`
 - `/goal` 引擎目标模式直通（设定/查状态/pause/resume/clear）
@@ -658,6 +660,9 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 - 回合超时与后台监督：`OPENCODE_TURN_TIMEOUT_MINUTES`（前台回合超时时长分钟，默认 30，超时转 bgWait 而非杀任务）、`QQ_BG_STREAM_DEAD_MS`（流活性判死阈，默认 900000，合法 1 至 60 分钟）、
   `QQ_BG_TOOL_GRACE_MS`（running 工具豁免窗，默认 3600000，合法 5 分钟至 4 小时）、`QQ_BG_RESUME_MAX`（死回合自动续作上限，默认 3，合法 0 至 5，0 关闭）、
   `QQ_REAPER_SCAN_SECONDS`（默认 60）、`QQ_REAPER_MIN_AGE_MS`（僵尸收割年龄门，默认 2400000）、`QQ_REAPER_SILENCE_MS`（僵尸收割静默门，默认 1800000）。
+  后台通知模式与节奏：`QQ_NOTIFICATION_PROFILE`（缺省 `normal`，可选 `quiet` 静默 / `normal` 标准 / `verbose` 详细）、
+  `QQ_NOTIFICATION_QUIET_HOURS`（`normal` 模式夜间过程提醒免打扰时段，缺省 `23-8`，`off` 关闭）、`QQ_NOTIFY_CARD_BUTTONS`（后台通知卡按钮开关，默认开，`0` 或 `off` 关闭）、
+  `QQ_PROGRESS_PATTERN`（可选进度比例正则，命名组 `cur`/`total` 或捕获组 1/2，默认空表示只统计工具次数）。
 - 审批与表单：`QQ_PERM_DEFER_MS`（弹卡延迟闸窗口，默认 500，0 至 10000ms）、`QQ_PERM_SEND_GRACE_MS`（发卡前可取消发送窗，默认 1000，0 至 10000ms，0 关闭）、
   `QQ_BUTTON_GROUP`（审批按钮 `group_id` 分组开关，默认开）、`QQ_FORM_JOURNAL_FILE`（测试覆盖表单账路径用）。
 - 投递与主动配额：`QQ_ACTIVE_DAILY_LIMIT`（默认 1000 条/关系/天）、`QQ_ACTIVE_MINUTE_LIMIT`（默认 20 条/分钟滑动窗）、

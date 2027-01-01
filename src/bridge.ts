@@ -34,9 +34,36 @@ import {
   type CommandContext,
   type LedgerApi,
   type MirrorApi,
+  type NotifyApi,
   type PendingSelection,
   type WatchApi,
 } from "./commands.js"
+import {
+  buildLongToolSignature,
+  classifyBgTurn,
+  collectRunningToolDetails,
+  describeLastAction,
+  formatActiveHeartbeat,
+  formatLongToolNotice,
+  formatManualInterventionNotice,
+  formatSlowResponseNotice,
+  heartbeatMsForProfile,
+  LONG_TOOL_MIN_GAP_MS,
+  progressFingerprintOf,
+  progressMetricsOf,
+  resolveNotifyProfile,
+  resolveProgressPattern,
+  resolveQuietHoursSpec,
+  routineNoticeSuppressed,
+  shouldTreatAsStartDead,
+} from "./core/bg-notify.js"
+import {
+  buildNotifyKeyboard,
+  createNotifyCardLedger,
+  decodeNotifyButtonData,
+  resolveNotifyButtonsEnabled,
+} from "./core/notify-card.js"
+import { createNotifyPrefStore, parseNotifyProfileArg, NOTIFY_PROFILE_LABELS } from "./core/notify-prefs.js"
 import { createMirror } from "./core/mirror.js"
 import {
   createMirrorAnchorStore,
@@ -189,25 +216,24 @@ export function evictableIdleSessions(
   return out
 }
 
-// H2 停滞提醒决策（导出供测试，2026-10-30）：bgWait 零进展时提醒用户处置桌面弹窗。
-// 首次：startedAt 后 firstMs；之后：上次进展/提醒后 intervalMs；最多 maxNudges 次。
-// 停滞提醒附带任务状态（2026-11-03 用户拍板：提示语改为「执行超过 N 分钟｜状态：…」）。
-// 状态源=回合边界归属（turnStateOf）+ 本地 turnStats 最近工具；纯文本无 markdown 依赖。
-// 注意口径：本提醒只在「零进展」时触发（marker 无变化），所以 anchored 态几乎恒为
-// 「已停滞（回合尚未终结）」——「执行中而仍发提醒」的语义留给 roundRunning=false 的
-// 异常态表达，不臆造。
+// 后台状态提示文案（纯函数供测试）：不把「回合未终结」写成「已停滞」，也不劝用户 /stop 杀健康长任务。
 export function stallNudgeText(
   minsExec: number,
   s: { anchored: boolean; roundRunning: boolean; idleMin: number; lastAction?: string },
 ): string {
-  const status =
-    !s.anchored
-      ? "状态不明（历史账无归属锚点）"
-      : s.roundRunning
-        ? "已停滞（回合尚未终结，可能被桌面端审批/选择弹窗阻塞）"
-        : "已终结但未回传（异常）"
-  const action = s.lastAction ? `｜最近动作：${s.lastAction}` : ""
-  return `⚠️ 后台任务执行超过 ${minsExec} 分钟｜状态：${status}｜已 ${s.idleMin} 分钟无进展${action}\n桌面端确实空闲请忽略本提醒；或回复 /stop 中止该回合后重发。`
+  if (!s.anchored) {
+    return `⏳ 后台回合归属待核实（已执行约 ${minsExec} 分钟）\n暂未匹配到明确的回合锚点，按只读方式继续监督，不中止任务。想看实时动作可回 /progress。`
+  }
+  if (!s.roundRunning) {
+    return `⚠️ 后台任务已产出正文但未收到回合结束标记（已用时 ${minsExec} 分钟）\n正在按完成兜底规则核实并回传结果；也可回 /history 查看会话最新正文。`
+  }
+  const base = formatSlowResponseNotice({
+    execMin: minsExec,
+    idleMin: s.idleMin,
+    deadAfterMin: 15,
+    autoResumeMax: 3,
+  })
+  return s.lastAction ? `${base}\n最近记录动作：${truncate(s.lastAction, 80)}` : base
 }
 
 // H2 停滞提醒决策（导出供测试，2026-10-30）：bgWait 零进展时提醒用户处置桌面弹窗。
@@ -254,11 +280,9 @@ export function heartbeatDecision(lastHeartbeatAt: number, now: number, interval
   return now - lastHeartbeatAt >= intervalMs ? "beat" : "wait"
 }
 
-/** 心跳文案：进行中 + 已运行 + 最近动作 + 内联停滞自检（idle≥30min 明示疑似停滞）。纯函数供测试。 */
-export function heartbeatText(execMin: number, idleMin: number, lastAction?: string): string {
-  const action = lastAction ? `，刚才在处理【${lastAction}】` : ""
-  const stale = idleMin >= 30 ? `。⚠️ 注意：已 ${idleMin} 分钟没有任何动静，疑似卡住——可发 /stop 中止后重发` : ""
-  return `⏳ 你的任务还在后台执行：已用时 ${execMin} 分钟${action}${stale}。完成后我会自动把结果发给你。`
+/** 兼容导出的进度心跳文案入口：统一走新版 ACTIVE 格式（不含疑似卡死暗示）。 */
+export function heartbeatText(execMin: number, _idleMin: number, lastAction?: string): string {
+  return formatActiveHeartbeat({ execMin, ...(lastAction ? { action: lastAction } : {}), toolCalls: 0, failedTools: 0 })
 }
 
 // ===== 无 idle 兜底（2026-11-10 僵尸心跳事故根修）=====
@@ -689,11 +713,10 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   // 与「新输入接管（cancel）」竞态的丢失窗口同步收窄。
   const BG_POLL_MS = 60_000
 
-  // H2（2026-10-30，昨晚卡死事故复盘）：桌面审批/选择弹窗对 bot 无通道（V2 无
-  // question API，C 项已证伪）——共享会话会被"桌面弹窗挂起"传导性卡死，且静默。
-  // bgWait 期间检测"零进展停滞"，主动提醒用户：去桌面端处理弹窗，或用 /stop 终止。
-  const STALL_FIRST_NUDGE_MS = 30 * 60 * 1000
-  const STALL_NUDGE_INTERVAL_MS = 30 * 60 * 1000
+  // 后台过程提醒阈值：审批/表单与 running 工具都由各自分支豁免，只有无工具且长时间无输出才提示响应偏慢；
+  // 真判死交给 streamLiveness 自动续作，不靠反复催用户 /stop。
+  const STALE_RESPONSE_MS = 10 * 60_000
+  const STALE_NOTICE_COOLDOWN_MS = 30 * 60_000
   const STALL_NUDGE_MAX = 3
 
   function startBackgroundWait(
@@ -725,9 +748,16 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     // 避免重启后立刻对健康回合误报停滞。
     const execStartAt = turnStartedAt && turnStartedAt > 0 ? turnStartedAt : startedAt
     let lastProgressAt = startedAt
-    let nudges = 0
-    let lastMarker = ""
-    let lastHeartbeatAt = startedAt // 方案 A：进度心跳调度起点
+    let baselineFingerprint = ""
+    let lastFingerprint = ""
+    let lastHeartbeatFingerprint = ""
+    let lastStaleFingerprint = ""
+    let lastStaleSentAt = 0
+    let staleNoticeCount = 0
+    let lastLongToolSignature = ""
+    let lastLongToolSentAt = 0
+    let lastNoticeKind = ""
+    let lastHeartbeatAt = startedAt // 进度心跳调度起点
     let probeFails = 0 // 服务不可达计数（≥5 一次性告警）
     let unreachableAlerted = false
 
@@ -872,10 +902,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       cleanup()
       // 断点继续：释放 lane 后立即 drain——队列里排在后面的消息接着执行
       void drainQueue(ctx.userId, sessionId)
-      await safeDeliver(
-        ctx,
-        `⚠️ 后台任务底层执行多次失去响应（已自动续作 ${resumeCount} 次仍失败），停止自动跟进；队列已放行。如仍需要该结果请重新发送`,
-      ).catch(() => {})
+      await deliverBgNotice(ctx, sessionId, formatManualInterventionNotice(resumeCount), { muteButton: true }).catch(() => {})
       console.log(`[bridge] 后台回合流活性丧失：续作${resumeCount}次仍死，expired 结清 session=${sessionId} msg=${shortId(trackId)}`)
     }
 
@@ -892,8 +919,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       console.log(`[bridge] 后台死回合自动续作 #${resumeCount}/${MAX_RESUME} session=${sessionId} msg=${shortId(trackId)}`)
       // 中止口径随确认态分流（owner 2026-11-25 令）：确认成功才许说「已中止」
       const notice = abortConfirmed
-        ? `⚠️ 后台任务底层执行失去响应，已中止旧回合并续作（第 ${resumeCount}/${MAX_RESUME} 次）；继续后台跟踪，完成自动回传`
-        : `⚠️ 后台任务底层执行失去响应，已请求中止旧回合（未获已停止确认，旧进程可能仍在运行）并续作（第 ${resumeCount}/${MAX_RESUME} 次）；继续后台跟踪，完成自动回传`
+        ? `🩺 检测到回合底层失去响应，我已自动中止旧回合并重发原任务（第 ${resumeCount}/${MAX_RESUME} 次续作）。你不用手动操作，完成后照常回传结果`
+        : `🩺 检测到回合底层失去响应，我已请求中止旧回合（未获已停止确认，旧进程可能仍在运行）并续作（第 ${resumeCount}/${MAX_RESUME} 次）；你不用手动操作，我会继续跟踪并在完成后回传`
       await safeDeliver(ctx, notice).catch(() => {})
       try {
         const prepared = ctx.preparedAttachments ?? await prepareQQAttachments(ctx.attachments, () =>
@@ -916,7 +943,11 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             if (trackId) inflight.markResume(trackId, info.promptId, resumeCount)
             lastProgressAt = Date.now()
             lastHeartbeatAt = Date.now()
-            lastMarker = ""
+            baselineFingerprint = ""
+            lastFingerprint = ""
+            lastHeartbeatFingerprint = ""
+            lastStaleFingerprint = ""
+            lastLongToolSignature = ""
             console.log(`[bridge] 续作新回合已受理 msg=${shortId(trackId)} prompt=${shortId(info.promptId)}`)
           },
           onPermission: (req) => perm.waitForDecision(ctx, req, sessionId),
@@ -950,70 +981,120 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         probeFails = 0
         unreachableAlerted = false
 
-        // H2 停滞检测：消息数或最新 created 变化=有进展；零进展超窗则提醒用户。
-        // 回合状态先于提醒计算（2026-11-03：提醒文案要带「执行中/已停滞/状态不明」）。
         const turn = turnStateOf(msgs, promptId, baseline, { allowNextTurnDone: !steerSessionActive(sessionId) })
-        let maxCreated = 0
-        for (const m of msgs) {
-          const created = m.time?.created ?? 0
-          if (created > maxCreated) maxCreated = created
-        }
-        const marker = `${msgs.length}:${maxCreated}`
         const now = Date.now()
-        if (marker !== lastMarker) {
-          lastMarker = marker
+        const probe = streamLivenessDetail(msgs, promptId, baseline, now, STREAM_DEAD_MS, TOOL_GRACE_MS)
+
+        // 进展指纹来自服务端窗口 part 级状态与时间：同一消息内新增/完成工具、流式出 token 都会推进。
+        // lastProgressAt 只在指纹变化时更新；发送提醒只记各自时间戳，绝不回写 lastProgressAt。
+        const fp = progressFingerprintOf(msgs, promptId, baseline)
+        if (baselineFingerprint === "" && fp !== "") baselineFingerprint = fp
+        if (fp !== lastFingerprint) {
+          lastFingerprint = fp
           lastProgressAt = now
-        } else if (
-          stallNudgeDecision(startedAt, lastProgressAt, nudges, now, STALL_FIRST_NUDGE_MS, STALL_NUDGE_INTERVAL_MS, STALL_NUDGE_MAX) === "nudge"
-        ) {
-          nudges += 1
-          // 2026-11-09 修数据错：原实现先把 lastProgressAt 置为 now 再算 idleMin，
-          // 导致提醒恒为「已 0 分钟无进展」。先取快照再重置（重置只用于下次间隔）。
-          const snap = stallSnapshot(now, lastProgressAt, execStartAt)
-          lastProgressAt = snap.nextProgressAt
-          const st = turnStats.get(sessionId)
-          const lastAction = st?.lastTool && st?.lastAt ? `${st.lastTool}（${agoLabel(st.lastAt)}）` : undefined
-          console.log(`[bridge] 后台任务状态通告 #${nudges} session=${sessionId} anchored=${turn.anchored} idleMin=${snap.idleMin}`)
-          void safeDeliver(
-            ctx,
-            stallNudgeText(snap.execMin, {
-              anchored: turn.anchored,
-              roundRunning: turn.anchored && !turn.hasIdle,
-              idleMin: snap.idleMin,
-              lastAction,
-            }),
-          ).catch(() => {})
-        } else if (heartbeatDecision(lastHeartbeatAt, now) === "beat") {
-          // 方案 A 进度心跳（2026-11-10 owner 裁定）：活跃长任务的过程可见性。
-          // 无次数上限（至完成/24h 放弃）；内联 idle 自检——任务假活时用户可从
-          // 文案直接看出；同 tick 停滞提醒优先（else-if 天然互斥，不双发）。
-          lastHeartbeatAt = now
-          const hbIdleMin = Math.max(0, Math.round((now - lastProgressAt) / 60_000))
-          const hbExecMin = Math.max(0, Math.round((now - execStartAt) / 60_000))
-          const hbSt = turnStats.get(sessionId)
-          const hbAction = hbSt?.lastTool && hbSt?.lastAt ? `${hbSt.lastTool}（${agoLabel(hbSt.lastAt)}）` : undefined
-          console.log(`[bridge] 后台任务进度心跳 session=${sessionId} execMin=${hbExecMin} idleMin=${hbIdleMin}`)
-          void safeDeliver(ctx, heartbeatText(hbExecMin, hbIdleMin, hbAction)).catch(() => {})
         }
 
-        // 流活性监督（owner 2026-11-19 裁定：与后台探知同 tick、同一拉取结果）——
-        // 死回合与长跑任务在「无进展」信号上同形（昨夜 BG101A 实证：流停 3s 后
-        // 90 分钟假活）。判死 → 先关（abort 死回合）后断点继续（finishDead）。
-        const probe = streamLivenessDetail(msgs, promptId, baseline, now, STREAM_DEAD_MS, TOOL_GRACE_MS)
-        const live = probe.state
-        if (live === "dead" || live === "dead-tool") {
-          // 先关（owner 裁定）：abort 死回合；中止确认态捕获——成功才许说「已中止」（owner 2026-11-25 令）
+        const pendPerm = perm.getPending(ctx.userId)
+        const permPendingHere = Boolean(pendPerm && (!pendPerm.request.sessionID || pendPerm.request.sessionID === sessionId))
+        const kind = classifyBgTurn({
+          turnHasIdle: turn.hasIdle,
+          permPending: permPendingHere,
+          formPending: formBridge.hasPending(ctx.userId),
+          probeState: probe.state,
+          runningTools: probe.runningTools,
+        })
+        if (kind !== lastNoticeKind) {
+          console.log(`[bridge] 后台通知状态流转 ${lastNoticeKind || "init"}->${kind} session=${sessionId} prompt=${shortId(promptId)}`)
+          lastNoticeKind = kind
+        }
+
+        // 判死与自动续作：先于过程通知执行；权限/表单挂起期间不判死（权限 TTL 30min 大于流死阈 15min，不抢用户审批）。
+        const startDead =
+          kind === "active" &&
+          shouldTreatAsStartDead({ probeState: probe.state, anchored: turn.anchored, idleMs: now - lastProgressAt, deadMs: STREAM_DEAD_MS })
+        if (kind === "dead" || startDead) {
+          const liveLabel = startDead ? "none-start" : probe.state
           const abortConfirmed = await client.session.abort({ path: { id: sessionId } }).then(() => true).catch(() => false)
-          // 判据/动作/后果三段留痕（kills.log 级口径，统一日志承载——会话级中止非进程诛杀，不占 kills.log 专线）
-          console.log(`[bridge] 判死处置 session=${sessionId} live=${live} abortConfirmed=${abortConfirmed} resumeCount=${resumeCount}`)
-          // 后断点继续：续作上限内自动重发原 prompt（新回合），超限才 expired 放弃。
-          // 死在工具内同样自动续作（owner 2026-11-23 裁定），携带去重提示；中止未确认时追加强制核查措辞。
+          console.log(`[bridge] 判死处置 session=${sessionId} live=${liveLabel} abortConfirmed=${abortConfirmed} resumeCount=${resumeCount}`)
           if (resumeDecision(resumeCount, MAX_RESUME) === "resume") {
-            await resumeDead(live === "dead-tool" ? deadToolResumeHint(probe.runningTools, abortConfirmed) : "", abortConfirmed)
+            await resumeDead(liveLabel === "dead-tool" ? deadToolResumeHint(probe.runningTools, abortConfirmed) : "", abortConfirmed)
           } else {
             await finishDead()
           }
           return
+        }
+
+        // 过程通知：只描述真实状态，不把「回合未结束」写成「已停滞」。
+        if (!finished && !cancelled && kind !== "done" && kind !== "wait_user") {
+          const profile = notifyPrefs.profileOf(ctx.userId)
+          if (kind === "long_tool") {
+            const runningDetails = collectRunningToolDetails(msgs, promptId, baseline)
+            const sig = buildLongToolSignature(runningDetails) || probe.runningTools.slice().sort().join("|")
+            const ms = heartbeatMsForProfile(profile)
+            const isNewStage = sig !== lastLongToolSignature
+            const minGapOk = now - lastLongToolSentAt >= LONG_TOOL_MIN_GAP_MS
+            const verboseRepeat = profile === "verbose" && ms !== null && heartbeatDecision(lastLongToolSentAt, now, ms) === "beat"
+            if (!routineNoticeSuppressed(profile, quietHoursSpec, now) && ((isNewStage && minGapOk) || verboseRepeat)) {
+              const firstStart = runningDetails.reduce((min, d) => (d.startMs > 0 && (min === 0 || d.startMs < min) ? d.startMs : min), 0)
+              const action = runningDetails[0]?.label ?? describeLastAction(msgs, promptId, baseline, now) ?? undefined
+              const metrics = progressMetricsOf(msgs, promptId, baseline, progressPattern)
+              lastLongToolSignature = sig
+              lastLongToolSentAt = now
+              lastHeartbeatAt = now
+              lastHeartbeatFingerprint = fp
+              console.log(`[bridge] 长工具简报 session=${sessionId} tool=${probe.runningTools.join(",")} toolsCount=${metrics.toolCalls}`)
+              await deliverBgNotice(ctx, sessionId, formatLongToolNotice({
+                execMin: Math.max(0, Math.round((now - execStartAt) / 60_000)),
+                ...(firstStart > 0 ? { runningMin: Math.max(0, Math.round((now - firstStart) / 60_000)) } : {}),
+                ...(action ? { action } : {}),
+                toolCalls: metrics.toolCalls,
+                failedTools: metrics.failedTools,
+                ...(metrics.ratioText ? { ratioText: metrics.ratioText } : {}),
+              }), { muteButton: true })
+            }
+          } else {
+            lastLongToolSignature = ""
+            const ms = heartbeatMsForProfile(profile)
+            if (!routineNoticeSuppressed(profile, quietHoursSpec, now)) {
+              const metrics = progressMetricsOf(msgs, promptId, baseline, progressPattern)
+              const actionText = describeLastAction(msgs, promptId, baseline, now)
+              const hasProgressSinceStart = fp !== baselineFingerprint || metrics.toolCalls > 0
+              const hbDue = ms !== null && heartbeatDecision(lastHeartbeatAt, now, ms) === "beat"
+              if (hbDue && hasProgressSinceStart && fp !== lastHeartbeatFingerprint) {
+                lastHeartbeatAt = now
+                lastHeartbeatFingerprint = fp
+                console.log(`[bridge] 后台进度心跳 session=${sessionId} execMin=${Math.round((now - execStartAt) / 60_000)} tools=${metrics.toolCalls}`)
+                await deliverBgNotice(ctx, sessionId, formatActiveHeartbeat({
+                  execMin: Math.max(0, Math.round((now - execStartAt) / 60_000)),
+                  ...(actionText ? { action: actionText } : {}),
+                  toolCalls: metrics.toolCalls,
+                  failedTools: metrics.failedTools,
+                  ...(metrics.ratioText ? { ratioText: metrics.ratioText } : {}),
+                }), { muteButton: true })
+              } else if (hbDue && !hasProgressSinceStart) {
+                // 无进展时不发空心跳；只推进心跳计时器，不动 lastProgressAt
+                lastHeartbeatAt = now
+              } else {
+                const idleMs = now - lastProgressAt
+                if (
+                  idleMs >= STALE_RESPONSE_MS &&
+                  fp !== lastStaleFingerprint &&
+                  now - lastStaleSentAt >= STALE_NOTICE_COOLDOWN_MS &&
+                  staleNoticeCount < STALL_NUDGE_MAX
+                ) {
+                  staleNoticeCount += 1
+                  lastStaleFingerprint = fp
+                  lastStaleSentAt = now
+                  await deliverBgNotice(ctx, sessionId, formatSlowResponseNotice({
+                    execMin: Math.max(0, Math.round((now - execStartAt) / 60_000)),
+                    idleMin: Math.max(1, Math.round(idleMs / 60_000)),
+                    deadAfterMin: Math.max(1, Math.round(STREAM_DEAD_MS / 60_000)),
+                    autoResumeMax: MAX_RESUME,
+                  }), { muteButton: true })
+                }
+              }
+            }
+          }
         }
 
         // D5：非 bot 自 steer 的外部并入（桌面 TUI steer 等）若在 durable.seq 连续、无新 execution.started
@@ -2324,6 +2405,132 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     }
   }
 
+  // 后台通知偏好与按钮卡（用户级覆盖持久化在角色目录 notify-prefs.json；按钮只做只读查进度与偏好切换）
+  const globalNotifyProfile = resolveNotifyProfile(process.env.QQ_NOTIFICATION_PROFILE)
+  const notifyPrefs = createNotifyPrefStore(roleFile("notify-prefs.json"), globalNotifyProfile)
+  const quietHoursSpec = resolveQuietHoursSpec(process.env.QQ_NOTIFICATION_QUIET_HOURS)
+  const progressPattern = resolveProgressPattern(process.env.QQ_PROGRESS_PATTERN)
+  const notifyCards = createNotifyCardLedger()
+
+  const deliverBgNotice = async (
+    ctx: MessageContext,
+    sessionId: string,
+    text: string,
+    opts?: { muteButton?: boolean },
+  ): Promise<void> => {
+    try {
+      if (!resolveNotifyButtonsEnabled(process.env.QQ_NOTIFY_CARD_BUTTONS)) {
+        await safeDeliver(ctx, text)
+        return
+      }
+      const cardId = notifyCards.register({ userId: ctx.userId, sessionId, ctx })
+      const keyboard = buildNotifyKeyboard(cardId, { muteButton: opts?.muteButton !== false })
+      await safeDeliver(ctx, text, undefined, { keyboard })
+    } catch (error) {
+      console.warn("[notify-card] 后台通知投递异常（不影响监督）:", toErrorMessage(error))
+    }
+  }
+
+  function notifyActionTargetCtx(entry: { userId: string; ctx: MessageContext }, event: InteractionEvent): MessageContext {
+    const clicker = event.user_openid ?? event.group_member_openid ?? entry.userId
+    return entry.ctx.type === "group" && entry.ctx.groupId
+      ? { type: "group", userId: clicker, groupId: entry.ctx.groupId, msgId: "", content: "" }
+      : { type: "c2c", userId: clicker, msgId: "", content: "" }
+  }
+
+  async function deliverLiveSessionSnapshot(ctx: MessageContext, sessionId: string): Promise<void> {
+    try {
+      const msgs = await fetchSessionWindow(client.session, sessionId)
+      const metrics = progressMetricsOf(msgs, "", 0, progressPattern)
+      const action = describeLastAction(msgs, "", 0, Date.now())
+      const pend = perm.getPending(ctx.userId)
+      const formP = formBridge.hasPending(ctx.userId)
+      const lines = [
+        "📊 当前会话实时状态（只读查询，零模型调用）",
+        action ? `最近动作：${truncate(action, 110)}` : "最近动作：窗口内暂无工具调用",
+        `窗口内工具 ${metrics.toolCalls} 次（失败 ${metrics.failedTools} 次，正在运行 ${metrics.runningCount} 个）`,
+        pend ? "权限状态：有审批待裁决（请先点审批卡按钮或回复「允许 / 总是 / 拒绝」）" : formP ? "表单状态：有选择/提问待作答" : "权限/表单：无挂起",
+        metrics.ratioText ? `进度参考：${metrics.ratioText}` : "",
+        "如需中止当前回合请发 /stop；调整后台提醒可发 /notify。",
+      ]
+      await safeDeliver(ctx, lines.filter(Boolean).join("\n"))
+    } catch (error) {
+      console.warn("[notify-card] 实时状态回查失败:", toErrorMessage(error))
+    }
+  }
+
+  const notifyApi: NotifyApi = {
+    handle(userId, args) {
+      const parsed = parseNotifyProfileArg(args)
+      if (parsed === null) {
+        return "用法：/notify 查看当前模式；/notify quiet 只发结果与审批；/notify normal 标准模式；/notify verbose 详细模式；/notify reset 恢复全局默认"
+      }
+      const label = (p: "quiet" | "normal" | "verbose") => NOTIFY_PROFILE_LABELS[p]
+      if (parsed === "query") {
+        const eff = notifyPrefs.profileOf(userId)
+        return [
+          `当前后台通知模式：${eff}（${label(eff)}）`,
+          `来源：${notifyPrefs.hasOverride(userId) ? "你的个人设置（已落盘）" : `全局默认 QQ_NOTIFICATION_PROFILE=${globalNotifyProfile}`}`,
+          `夜间免打扰（仅 normal 模式生效）：${quietHoursSpec === "off" ? "已关闭" : `${quietHoursSpec} 点（本地时间）不推过程提醒，结果与审批照常`}`,
+          "可回：/notify quiet（静默）/ /notify normal（标准）/ /notify verbose（详细）/ /notify reset（恢复默认）",
+        ].join("\n")
+      }
+      if (parsed === "reset") {
+        const ok = notifyPrefs.setProfile(userId, null)
+        return ok
+          ? `已恢复全局默认模式：${globalNotifyProfile}（${label(globalNotifyProfile)}）`
+          : "已恢复内存默认，但偏好文件落盘失败，重启后可能还原"
+      }
+      const ok = notifyPrefs.setProfile(userId, parsed)
+      const extra = parsed === "quiet" ? "任务完成结果与权限审批通知仍会正常发送。" : ""
+      return `${ok ? "已设置并保存" : "已临时生效（落盘失败）"}后台通知模式：${parsed}（${label(parsed)}）。${extra}`
+    },
+  }
+
+  function handleNotifyCardInteraction(event: InteractionEvent): boolean {
+    const button = decodeNotifyButtonData(event.data?.resolved?.button_data)
+    if (!button) return false
+    const clicker = event.user_openid ?? event.group_member_openid
+    const found = clicker ? notifyCards.peek(button.r) : undefined
+    if (!found || !clicker || found.userId !== clicker) {
+      console.log(`[notify-card] 忽略失效或非本人按钮点击 r=${button.r.slice(0, 18)}`)
+      const key = `${clicker ?? "anon"}:${button.r}`
+      const nowMs = Date.now()
+      if (nowMs - (notifyStaleNoticeAt.get(key) ?? 0) >= 60_000) {
+        notifyStaleNoticeAt.set(key, nowMs)
+        if (notifyStaleNoticeAt.size > 200) notifyStaleNoticeAt.delete(notifyStaleNoticeAt.keys().next().value as string)
+        const staleCtx: MessageContext =
+          event.group_openid
+            ? { type: "group", userId: clicker ?? "unknown", groupId: event.group_openid, msgId: "", content: "" }
+            : { type: "c2c", userId: clicker ?? "unknown", msgId: "", content: "" }
+        void safeDeliver(
+          staleCtx,
+          "ℹ️ 这张通知按钮已失效（已点过或机器人重启过）。想看实时进度请发 /progress；调整提醒请发 /notify。",
+        ).catch(() => {})
+      }
+      return true
+    }
+    const entry = notifyCards.take(button.r)!
+    const targetCtx = notifyActionTargetCtx(entry, event)
+    if (button.d === "mute") {
+      // 先同步落盘再交给网关 ACK（dispatchInteraction 约定：业务同步前缀在回应之前完成）
+      const ok = notifyPrefs.setProfile(clicker, "quiet")
+      console.log(`[notify-card] 按钮开启静默 user=${clicker.slice(0, 8)}… persisted=${ok}`)
+      void safeDeliver(
+        targetCtx,
+        ok
+          ? "🔕 已开启你的静默通知模式（已落盘，重启不失效）：不再推送过程心跳和长工具简报；任务完成结果与权限审批卡仍会正常发送。\n恢复请发 /notify normal，想看更多过程细节可发 /notify verbose。"
+          : "🔕 已临时开启静默通知（本次进程内有效），但偏好落盘失败、重启后可能还原。可稍后重试或发 /notify quiet。",
+      ).catch(() => {})
+      return true
+    }
+    console.log(`[notify-card] 按钮查询进度 user=${clicker.slice(0, 8)}… session=${shortId(entry.sessionId)}`)
+    void deliverLiveSessionSnapshot(targetCtx, entry.sessionId).catch((e) => console.warn("[notify-card] 查进度失败:", toErrorMessage(e)))
+    return true
+  }
+
+  const notifyStaleNoticeAt = new Map<string, number>()
+
   const commandContext: CommandContext = {
     config,
     client,
@@ -2335,6 +2542,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     queue: queueApi,
     ledger: ledgerApi,
     progress: progressApi,
+    notify: notifyApi,
     stopAll: stopAllForUser,
     amend: amendCurrentTurn,
     undo: undoLastTurn,
@@ -3583,6 +3791,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         })
       ) return
       if (handleBusyChoiceInteraction(event)) return
+      if (handleNotifyCardInteraction(event)) return
       void formBridge.handleButton(event)
     },
   }

@@ -189,6 +189,7 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `/agents` | View or switch the agent |
 | `/rename <name>` | Rename the current session (local title only) |
 | `/progress` | Manual progress query: tool/failure stats and in-flight status (local event source, zero model calls) |
+| `/notify` | Background notification preference: view current mode, or set `quiet` (results & approvals only) / `normal` (default) / `verbose` / `reset` to global default |
 | `/queue` | Busy queue: view / `clear` / `drop <n>` / `<text>` explicit enqueue (busy text messages pop a choice card first: merge into the running task or queue) |
 | `/ledger` | Ledger view: snapshot / `check` reconcile / `settle <suffix> confirm` manual settle (orphans and in-flight traceable) |
 | `/send <path>` | Send a file/image from an allowlisted directory to QQ |
@@ -244,6 +245,10 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_BG_RESUME_MAX` | 3 | Dead-turn auto-continuation cap (0 = off; valid 0–5) |
 | `QQ_BG_STREAM_DEAD_MS` | 15min | Background stream-liveness dead threshold (valid 1–60min) |
 | `QQ_BG_TOOL_GRACE_MS` | 60min | Bounded tool-execution grace window before dead judgment |
+| `QQ_NOTIFICATION_PROFILE` | `normal` | Background notification mode: `quiet` (results & approvals only), `normal` (long-tool briefs + progress-driven heartbeats, night quiet hours), `verbose` (denser, no night quiet hours); default can be set via `config.json` |
+| `QQ_NOTIFICATION_QUIET_HOURS` | `23-8` | Night quiet-hours range (local hours, start-end) for routine progress notices in `normal` mode; `off` disables; never suppresses results or approval prompts |
+| `QQ_NOTIFY_CARD_BUTTONS` | on | Inline buttons on background notifications (`progress` query / mute toggle); set `0` or `off` to send plain text only |
+| `QQ_PROGRESS_PATTERN` | empty | Optional regex (named groups `cur`/`total` or groups 1/2) extracting progress ratios from tool outputs; unset = tool-count metrics only |
 | `QQ_REAPER_MIN_AGE_MS` | 40min | Zombie reaper age gate |
 | `QQ_REAPER_SILENCE_MS` | 30min | Zombie reaper silence gate |
 | `QQ_REAPER_SCAN_SECONDS` | 60 | Zombie/orphan patrol interval (same tick) |
