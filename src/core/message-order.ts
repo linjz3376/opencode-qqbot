@@ -13,6 +13,10 @@ export interface MessagePartLike {
   type?: string
   text?: string
   tool?: string
+  /** 新版引擎工具 part 的工具名字段（与 tool 二选一出现，优先读 tool 再回落 name） */
+  name?: string
+  /** 工具/消息 part 时间（引擎实测为 created/ran/completed，兼容旧版 start/end） */
+  time?: { start?: number; end?: number; created?: number; ran?: number; completed?: number }
   state?: unknown
 }
 
@@ -26,7 +30,32 @@ export interface MessageLike {
   finish?: string
   time?: { created?: number; firstToken?: number; streamed?: number; completed?: number }
   content?: MessagePartLike[]
-  parts?: Array<{ type?: string; tool?: string; state?: { status?: string } }>
+  parts?: MessagePartLike[]
+}
+
+/** 工具 part 名称单点出口：优先旧字段 tool，兼容新引擎字段 name；均无则返回 "tool" */
+export function toolNameOfPart(p: { tool?: unknown; name?: unknown } | null | undefined): string {
+  if (!p) return "tool"
+  if (typeof p.tool === "string" && p.tool.trim()) return p.tool.trim()
+  if (typeof p.name === "string" && p.name.trim()) return p.name.trim()
+  return "tool"
+}
+
+/**
+ * 工具 part 起跑时刻单点出口：依次尝试 state.time.start、part.time.start、part.time.ran（真实执行时刻）、
+ * part.time.created、part.time.start 兼容、state.time.created，全部缺失才回落消息 created（fallbackMs）。
+ */
+export function toolStartMsOfPart(p: unknown, fallbackMs = 0): number {
+  if (!p || typeof p !== "object") return fallbackMs
+  const r = p as { time?: unknown; state?: unknown }
+  const t = r.time && typeof r.time === "object" ? (r.time as Record<string, unknown>) : undefined
+  const st = r.state && typeof r.state === "object" ? (r.state as Record<string, unknown>) : undefined
+  const stt = st && st.time && typeof st.time === "object" ? (st.time as Record<string, unknown>) : undefined
+  const candidates = [stt?.start, t?.start, t?.ran, t?.created, stt?.created]
+  for (const v of candidates) {
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return v
+  }
+  return fallbackMs
 }
 
 const ANCHOR_BASELINE_TOLERANCE_MS = 200

@@ -39,24 +39,25 @@ import {
   type WatchApi,
 } from "./commands.js"
 import {
-  buildLongToolSignature,
   classifyBgTurn,
   collectRunningToolDetails,
   describeLastAction,
   formatActiveHeartbeat,
-  formatLongToolNotice,
+  formatLongTaskProgressNotice,
   formatManualInterventionNotice,
   formatSlowResponseNotice,
-  heartbeatMsForProfile,
-  LONG_TOOL_MIN_GAP_MS,
+  planUnifiedProgressNotice,
   progressFingerprintOf,
   progressMetricsOf,
+  resolveLongToolRunThresholdMs,
   resolveNotifyProfile,
+  resolveProgressMinGapMs,
   resolveProgressPattern,
   resolveQuietHoursSpec,
   routineNoticeSuppressed,
   shouldTreatAsStartDead,
 } from "./core/bg-notify.js"
+import { createNoticeOnboardingStore } from "./core/notice-onboarding.js"
 import {
   buildNotifyKeyboard,
   createNotifyCardLedger,
@@ -149,7 +150,7 @@ import { startRecallRequestConsumer, tryRecallSentMessage } from "./core/recall-
 import { getSentIndex, recordSentReceipt, sentTargetOf } from "./core/sent-index.js"
 import { createExternalTurnLog, externalTurnLogFile } from "./core/external-turns.js"
 import { steerCompletion, resolveSteerPollMs } from "./core/steer-tracker.js"
-import { chronologicalMessages, locatePromptAnchorIndex, slicePromptWindow, mergedTurnStateOf } from "./core/message-order.js"
+import { chronologicalMessages, locatePromptAnchorIndex, slicePromptWindow, mergedTurnStateOf, toolNameOfPart } from "./core/message-order.js"
 import { finalAnswerText } from "./core/message-order.js"
 import { fetchSessionWindow, fetchSessionHistory } from "./opencode/message-fetch.js"
 
@@ -430,8 +431,8 @@ export function streamLivenessDetail(
     const activity = m.time?.streamed ?? m.time?.created ?? 0
     if (activity > latestActivity) latestActivity = activity
     if (!m.time?.completed) anyUncompleted = true
-    for (const p of [...(m.parts ?? []), ...(m.content ?? [])] as Array<{ type?: string; tool?: string; state?: { status?: string } }>) {
-      if ((p.type === "tool" || p.type === undefined) && p.state?.status === "running") runningTools.add(p.tool ?? "unknown")
+    for (const p of [...(m.parts ?? []), ...(m.content ?? [])] as Array<{ type?: string; tool?: string; name?: string; state?: { status?: string } }>) {
+      if ((p.type === "tool" || p.type === undefined) && p.state?.status === "running") runningTools.add(toolNameOfPart(p))
     }
   }
   if (latestActivity === 0) return { state: "none", runningTools: [] }
@@ -722,11 +723,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   // 与「新输入接管（cancel）」竞态的丢失窗口同步收窄。
   const BG_POLL_MS = 60_000
 
-  // 后台过程提醒阈值：审批/表单与 running 工具都由各自分支豁免，只有无工具且长时间无输出才提示响应偏慢；
-  // 真判死交给 streamLiveness 自动续作，不靠反复催用户 /stop。
-  const STALE_RESPONSE_MS = 10 * 60_000
-  const STALE_NOTICE_COOLDOWN_MS = 30 * 60_000
-  const STALL_NUDGE_MAX = 3
+  // 后台过程通知统一走单一进度简报时钟与最小间隔（长命令/常规不再分两套计时器交错连发）；
+  // 审批/表单挂起由 wait_user 豁免，真判死交 streamLiveness 自动续作，不靠反复催用户 /stop。
 
   function startBackgroundWait(
     sessionId: string,
@@ -761,14 +759,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     let lastProgressAt = startedAt
     let baselineFingerprint = ""
     let lastFingerprint = ""
-    let lastHeartbeatFingerprint = ""
-    let lastStaleFingerprint = ""
-    let lastStaleSentAt = 0
-    let staleNoticeCount = 0
-    let lastLongToolSignature = ""
-    let lastLongToolSentAt = 0
+    let lastNoticeToolCalls = 0 // 上次统一进度简报时的累计工具调用数（用于计算本段新增调用）
     let lastNoticeKind = ""
-    let lastHeartbeatAt = startedAt // 进度心跳调度起点
+    let lastProgressNoticeAt = startedAt // 统一进度简报唯一时钟：初值=挂起时刻，首报也须满最小间隔才发（防转后台 1 分钟连弹）
     let probeFails = 0 // 服务不可达计数（≥5 一次性告警）
     let unreachableAlerted = false
 
@@ -1028,12 +1021,10 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             baseline = info.baseline
             if (trackId) inflight.markResume(trackId, info.promptId, resumeCount)
             lastProgressAt = Date.now()
-            lastHeartbeatAt = Date.now()
+            lastProgressNoticeAt = Date.now()
+            lastNoticeToolCalls = 0
             baselineFingerprint = ""
             lastFingerprint = ""
-            lastHeartbeatFingerprint = ""
-            lastStaleFingerprint = ""
-            lastLongToolSignature = ""
             console.log(`[bridge] 续作新回合已受理 msg=${shortId(trackId)} prompt=${shortId(info.promptId)}`)
           },
           onPermission: (req) => perm.waitForDecision(ctx, req, sessionId),
@@ -1117,75 +1108,32 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           return
         }
 
-        // 过程通知：只描述真实状态，不把「回合未结束」写成「已停滞」。
+        // 过程通知：单一进度简报时钟（不分长工具/心跳两套计时器交错），全四字固定标签，引导说明仅首次附一次。
         if (!finished && !cancelled && kind !== "done" && kind !== "wait_user") {
           const profile = notifyPrefs.profileOf(ctx.userId)
-          if (kind === "long_tool") {
+          const minGapMs = resolveProgressMinGapMs(profile, process.env.QQ_BG_PROGRESS_MIN_GAP_MIN)
+          if (minGapMs !== null && !routineNoticeSuppressed(profile, quietHoursSpec, now) && now - lastProgressNoticeAt >= minGapMs) {
             const runningDetails = collectRunningToolDetails(msgs, promptId, baseline)
-            const sig = buildLongToolSignature(runningDetails) || probe.runningTools.slice().sort().join("|")
-            const ms = heartbeatMsForProfile(profile)
-            const isNewStage = sig !== lastLongToolSignature
-            const minGapOk = now - lastLongToolSentAt >= LONG_TOOL_MIN_GAP_MS
-            const verboseRepeat = profile === "verbose" && ms !== null && heartbeatDecision(lastLongToolSentAt, now, ms) === "beat"
-            if (!routineNoticeSuppressed(profile, quietHoursSpec, now) && ((isNewStage && minGapOk) || verboseRepeat)) {
-              const firstStart = runningDetails.reduce((min, d) => (d.startMs > 0 && (min === 0 || d.startMs < min) ? d.startMs : min), 0)
-              const action = runningDetails[0]?.label ?? describeLastAction(msgs, promptId, baseline, now) ?? undefined
-              const metrics = progressMetricsOf(msgs, promptId, baseline, progressPattern)
-              lastLongToolSignature = sig
-              lastLongToolSentAt = now
-              lastHeartbeatAt = now
-              lastHeartbeatFingerprint = fp
-              console.log(`[bridge] 长工具简报 session=${sessionId} tool=${probe.runningTools.join(",")} toolsCount=${metrics.toolCalls}`)
-              await deliverBgNotice(ctx, sessionId, formatLongToolNotice({
-                execMin: Math.max(0, Math.round((now - execStartAt) / 60_000)),
-                ...(firstStart > 0 ? { runningMin: Math.max(0, Math.round((now - firstStart) / 60_000)) } : {}),
-                ...(action ? { action } : {}),
-                toolCalls: metrics.toolCalls,
-                failedTools: metrics.failedTools,
-                ...(metrics.ratioText ? { ratioText: metrics.ratioText } : {}),
-              }), { muteButton: true })
-            }
-          } else {
-            lastLongToolSignature = ""
-            const ms = heartbeatMsForProfile(profile)
-            if (!routineNoticeSuppressed(profile, quietHoursSpec, now)) {
-              const metrics = progressMetricsOf(msgs, promptId, baseline, progressPattern)
-              const actionText = describeLastAction(msgs, promptId, baseline, now)
-              const changedSinceLastHb = lastHeartbeatFingerprint === "" ? fp !== baselineFingerprint || metrics.toolCalls > 0 : fp !== lastHeartbeatFingerprint
-              const hbDue = ms !== null && heartbeatDecision(lastHeartbeatAt, now, ms) === "beat"
-              if (hbDue) {
-                // 默认需要推送：心跳到点必发；有进展报进展，暂无新输出据实报「仍在执行」（不冒称推进、不动 lastProgressAt）
-                lastHeartbeatAt = now
-                lastHeartbeatFingerprint = fp
-                console.log(`[bridge] 后台进度心跳 session=${sessionId} execMin=${Math.round((now - execStartAt) / 60_000)} tools=${metrics.toolCalls} changed=${changedSinceLastHb}`)
-                await deliverBgNotice(ctx, sessionId, formatActiveHeartbeat({
-                  execMin: Math.max(0, Math.round((now - execStartAt) / 60_000)),
-                  ...(actionText ? { action: actionText } : {}),
-                  toolCalls: metrics.toolCalls,
-                  failedTools: metrics.failedTools,
-                  ...(metrics.ratioText ? { ratioText: metrics.ratioText } : {}),
-                  ...(changedSinceLastHb ? {} : { unchangedMin: Math.max(1, Math.round((now - lastProgressAt) / 60_000)) }),
-                }), { muteButton: true })
-              } else {
-                const idleMs = now - lastProgressAt
-                if (
-                  idleMs >= STALE_RESPONSE_MS &&
-                  fp !== lastStaleFingerprint &&
-                  now - lastStaleSentAt >= STALE_NOTICE_COOLDOWN_MS &&
-                  staleNoticeCount < STALL_NUDGE_MAX
-                ) {
-                  staleNoticeCount += 1
-                  lastStaleFingerprint = fp
-                  lastStaleSentAt = now
-                  await deliverBgNotice(ctx, sessionId, formatSlowResponseNotice({
-                    execMin: Math.max(0, Math.round((now - execStartAt) / 60_000)),
-                    idleMin: Math.max(1, Math.round(idleMs / 60_000)),
-                    deadAfterMin: Math.max(1, Math.round(STREAM_DEAD_MS / 60_000)),
-                    autoResumeMax: MAX_RESUME,
-                  }), { muteButton: true })
-                }
-              }
-            }
+            const metrics = progressMetricsOf(msgs, promptId, baseline, progressPattern)
+            const plan = planUnifiedProgressNotice({
+              nowMs: now,
+              execStartAt,
+              lastProgressAt,
+              runningDetails,
+              actionFallback: describeLastAction(msgs, promptId, baseline, now),
+              toolCalls: metrics.toolCalls,
+              prevToolCalls: lastNoticeToolCalls,
+              failedTools: metrics.failedTools,
+              ...(metrics.ratioText ? { ratioText: metrics.ratioText } : {}),
+              longToolThresholdMs: resolveLongToolRunThresholdMs(process.env.QQ_BG_LONG_TOOL_RUN_THRESHOLD_MS),
+              showGuide: !noticeOnboarding.hasShownGuide(ctx.userId),
+            })
+            lastProgressNoticeAt = now
+            lastNoticeToolCalls = metrics.toolCalls
+            const noticeText = formatLongTaskProgressNotice(plan.params) + (plan.guideLine ? `\n${plan.guideLine}` : "")
+            console.log(`[bridge] 统一进度简报 session=${sessionId} mode=${plan.mode} tools=${probe.runningTools.join(",")} toolsCount=${metrics.toolCalls} guide=${plan.includedGuide}`)
+            await deliverBgNotice(ctx, sessionId, noticeText, { muteButton: true })
+            if (plan.includedGuide) noticeOnboarding.markGuideShown(ctx.userId)
           }
         }
 
@@ -2517,6 +2465,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   // 后台通知偏好与按钮卡（用户级覆盖持久化在角色目录 notify-prefs.json；按钮只做只读查进度与偏好切换）
   const globalNotifyProfile = resolveNotifyProfile(process.env.QQ_NOTIFICATION_PROFILE)
   const notifyPrefs = createNotifyPrefStore(roleFile("notify-prefs.json"), globalNotifyProfile)
+  const noticeOnboarding = createNoticeOnboardingStore(roleFile("notice-onboarding.json"))
   const quietHoursSpec = resolveQuietHoursSpec(process.env.QQ_NOTIFICATION_QUIET_HOURS)
   const progressPattern = resolveProgressPattern(process.env.QQ_PROGRESS_PATTERN)
   const notifyCards = createNotifyCardLedger()

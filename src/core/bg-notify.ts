@@ -7,6 +7,7 @@
 //          formatLongToolNotice, formatActiveHeartbeat, formatSlowResponseNotice, formatManualInterventionNotice,
 //          formatWorkItemProgressNotice, formatLongTaskProgressNotice, formatCaseCountsText,
 //          formatDurationCn, WorkItemProgressNoticeInput, LongTaskProgressNoticeInput, SixStateCounts,
+//          resolveProgressMinGapMs, resolveLongToolRunThresholdMs, planUnifiedProgressNotice, UnifiedProgressNoticePlan,
 //          NORMAL_HEARTBEAT_MS, VERBOSE_HEARTBEAT_MS, DEFAULT_QUIET_HOURS_SPEC
 // @pos:    core - 后台任务通知纯逻辑：状态分类、服务端快照进展指纹、动作摘要、通知文案（零 IO）
 //
@@ -19,6 +20,8 @@ import {
   chronologicalMessages,
   locatePromptAnchorIndex,
   slicePromptWindow,
+  toolNameOfPart,
+  toolStartMsOfPart,
   type MessageLike,
 } from "./message-order.js"
 import { truncate } from "./util.js"
@@ -67,6 +70,90 @@ export function isInQuietHours(nowMs: number, spec: string = DEFAULT_QUIET_HOURS
   if (s === e) return false
   const h = new Date(nowMs).getHours()
   return s < e ? h >= s && h < e : h >= s || h < e
+}
+
+// ── 统一进度简报节拍与全四字模板计划（自动链路唯一口径） ──
+
+/** 默认统一进度简报最小间隔：normal 10 分钟、verbose 5 分钟；quiet 不发。同一时钟计量，首报也需满间隔。 */
+export const NORMAL_PROGRESS_MIN_GAP_MS = 10 * 60_000
+export const VERBOSE_PROGRESS_MIN_GAP_MS = 5 * 60_000
+/** 当前工具真实连续运行达到该时长才标「长命令执行中」（默认 3 分钟），刚起跑命令不冒称耗时较长 */
+export const DEFAULT_LONG_TOOL_RUN_THRESHOLD_MS = 3 * 60_000
+
+/** 解析统一进度简报最小间隔（毫秒）：quiet 返回 null；env QQ_BG_PROGRESS_MIN_GAP_MIN 合法 1~120 分钟覆盖默认。 */
+export function resolveProgressMinGapMs(profile: BgNotifyProfile, envValue?: string): number | null {
+  if (profile === "quiet") return null
+  const n = Number(envValue ?? "")
+  if (Number.isFinite(n) && n >= 1 && n <= 120) return Math.floor(n * 60_000)
+  return profile === "verbose" ? VERBOSE_PROGRESS_MIN_GAP_MS : NORMAL_PROGRESS_MIN_GAP_MS
+}
+
+/** 解析长命令真实运行阈值（毫秒）：env QQ_BG_LONG_TOOL_RUN_THRESHOLD_MS 合法 30s~30min 覆盖，默认 3 分钟。 */
+export function resolveLongToolRunThresholdMs(envValue?: string): number {
+  const n = Number(envValue ?? "")
+  return Number.isFinite(n) && n >= 30_000 && n <= 30 * 60_000 ? Math.floor(n) : DEFAULT_LONG_TOOL_RUN_THRESHOLD_MS
+}
+
+export interface UnifiedProgressNoticePlan {
+  mode: "long" | "active"
+  params: LongTaskProgressNoticeInput
+  guideLine: string
+  includedGuide: boolean
+}
+
+/**
+ * 统一进度简报参数计划（配合 formatLongTaskProgressNotice 输出全四字固定标签卡片）：
+ * - 单一最小间隔由调用方统一时钟控制，本函数按当前真实工具运行时长与指标组装内容；
+ * - 引导行仅在 showGuide=true 时给出 1 行极简入口提示，后续不再重复。
+ */
+export function planUnifiedProgressNotice(input: {
+  nowMs: number
+  execStartAt: number
+  lastProgressAt: number
+  runningDetails: readonly RunningToolDetail[]
+  actionFallback: string | null
+  toolCalls: number
+  prevToolCalls: number
+  failedTools: number
+  ratioText?: string | null
+  longToolThresholdMs?: number
+  showGuide: boolean
+}): UnifiedProgressNoticePlan {
+  const threshold = input.longToolThresholdMs ?? DEFAULT_LONG_TOOL_RUN_THRESHOLD_MS
+  const runningStarts = input.runningDetails.map((d) => d.startMs).filter((s) => s > 0)
+  const oldestStart = runningStarts.length > 0 ? Math.min(...runningStarts) : 0
+  const isLongRun = input.runningDetails.length > 0 && oldestStart > 0 && input.nowMs - oldestStart >= threshold
+  const mode: "long" | "active" = isLongRun ? "long" : "active"
+  const itemTitle = isLongRun
+    ? (input.runningDetails[0]?.label ?? input.actionFallback ?? "执行当前命令")
+    : (input.actionFallback ?? "模型正在推进当前回合")
+  const delta = Math.max(0, input.toolCalls - Math.max(0, input.prevToolCalls))
+  const failPart = input.failedTools > 0 ? `、失败 ${input.failedTools} 次` : ""
+  const unchangedMin = Math.max(0, Math.floor((input.nowMs - input.lastProgressAt) / 60_000))
+  const unchangedPart = unchangedMin >= 10 && input.runningDetails.length === 0 ? `；近 ${unchangedMin} 分钟暂无新输出` : ""
+  const resultText = input.prevToolCalls > 0
+    ? `本段新增调用 ${delta} 次、累计 ${input.toolCalls} 次${failPart}${unchangedPart}`
+    : `累计调用工具 ${input.toolCalls} 次${failPart}${unchangedPart}`
+  const overallText = input.ratioText
+    ? `进度约 ${input.ratioText}，完成后自动回传`
+    : "持续推进中，完成后自动回传结果"
+  const guideLine = input.showGuide
+    ? "使用说明：点下方【查进度】看实时细节、【静音提醒】关闭过程提醒（本说明后续简报不再重复）。"
+    : ""
+  return {
+    mode,
+    params: {
+      title: "后台任务进行中",
+      progress: isLongRun ? "长命令执行中" : "常规推进中",
+      elapsedMs: Math.max(0, input.nowMs - input.execStartAt),
+      itemTitle,
+      ...(isLongRun && oldestStart > 0 ? { itemDurationMs: Math.max(0, input.nowMs - oldestStart) } : {}),
+      resultText,
+      overallText,
+    },
+    guideLine,
+    includedGuide: Boolean(guideLine),
+  }
 }
 
 /** 常规过程通知（进度心跳 / 长工具简报 / 响应偏慢提示）是否在当前时刻静默。结果与审批类通知永不走此开关。 */
@@ -141,7 +228,7 @@ function partTimeSig(p: Record<string, unknown>): string {
   const pt = rec(p.time)
   const st = rec(p.state)
   const stt = rec(st?.time)
-  return `${num(pt?.created)}.${num(pt?.start)}.${num(pt?.end)}.${num(pt?.completed)}.${num(stt?.start)}.${num(stt?.end)}`
+  return `${num(pt?.created)}.${num(pt?.start)}.${num(pt?.ran)}.${num(pt?.end)}.${num(pt?.completed)}.${num(stt?.start)}.${num(stt?.end)}`
 }
 
 /**
@@ -157,7 +244,7 @@ export function progressFingerprintOf(msgs: readonly MessageLike[], promptId: st
     const ps = parts
       .map((p) => {
         const st = rec(p.state)
-        return `${String(p.type ?? "")}:${String(p.tool ?? "")}:${String(st?.status ?? "")}:${partTimeSig(p)}`
+        return `${String(p.type ?? "")}:${toolNameOfPart(p)}:${String(st?.status ?? "")}:${partTimeSig(p)}`
       })
       .join(",")
     rows.push(`${m.type ?? ""}#${m.id ?? ""}#${num(m.time?.created)}#${num(m.time?.streamed)}#${num(m.time?.completed)}#${String(rec(m)?.finish ?? "")}[${ps}]`)
@@ -205,7 +292,7 @@ export function progressMetricsOf(
     assistantSteps++
     for (const p of partsOfMessage(m)) {
       const st = rec(p.state) ?? {}
-      const isTool = (p.type === undefined || p.type === "tool") && (st.status !== undefined || p.tool !== undefined)
+      const isTool = (p.type === undefined || p.type === "tool") && (st.status !== undefined || p.tool !== undefined || p.name !== undefined)
       if (!isTool) continue
       toolCalls++
       const status = String(st.status ?? "")
@@ -273,22 +360,48 @@ export function cleanCommandLines(raw: string): string[] {
   return nonLoc.length > 0 ? nonLoc : all
 }
 
-/** 工具入参 → 简短人话动作（全量经 redactSecrets 脱敏；shell 优先取脚本首行注释说明）。 */
+function containsHan(s: string): boolean {
+  return /[一-鿿]/.test(s)
+}
+
+/** 代码语句行判据：多行内嵌脚本的 import/def/const 等行不直接当作用户可读命令标题。 */
+function isCodeStatementLine(l: string): boolean {
+  return /^(import\s|from\s+\S+\s+import\b|def\s|class\s|const\s|let\s|var\s|try\s*:|except\b|for\s+.+\s+in\s)/i.test(l)
+}
+
+/** 工具入参 → 简短人话动作（全量经 redactSecrets 脱敏；只认前 2 行内的中文说明注释，绝不抽英文代码注释冒充标题）。 */
 export function formatToolAction(tool: string | undefined, input: unknown): string {
   const t = (tool ?? "tool").trim() || "tool"
   const label = TOOL_ZH[t] ?? t
   const summaryRaw = typeof summarizeInput(input) === "string" ? summarizeInput(input) : String(summarizeInput(input))
   if (isShellTool(t) || (rec(input)?.command !== undefined && typeof rec(input)?.command === "string")) {
     const lines = cleanCommandLines(summaryRaw)
-    const comment = lines.find((l) => /^#\s*\S/.test(l))
+    // 显式意图注释仅在「前 2 条有效行内且含中文」时采纳：屏蔽脚本深处的英文 # 注释误当标题（实测 Python 英文注释被当动作名）
+    const headWindow = lines.slice(0, 2)
+    const comment = headWindow.find((l) => /^#\s*\S/.test(l) && containsHan(l.replace(/^#\s*/, "")))
     if (comment) return `执行脚本：${truncate(redactSecrets(comment.replace(/^#\s*/, "")), 48)}`
+
+    const isHereString = /@'|@"/.test(summaryRaw)
+    const scriptCall = lines.find((l) => /^(?:python|python3|node|bun)\s+/i.test(l) || /^(?:python|python3|node|bun)\b/i.test(l.replace(/^["']|["']$/g, "")))
+    if (scriptCall) {
+      const m = scriptCall.match(/^(python3?|node|bun)\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i)
+      const target = m ? m[2] || m[3] || m[4] || "" : ""
+      const base = target ? baseNameOf(target) : ""
+      const runtimeLabel = m && /python/i.test(m[1]!) ? "Python" : "Node"
+      if (base) return `执行${runtimeLabel}脚本：${truncate(base, 40)}`
+    }
     const first = lines[0] ?? ""
     if (!first) return "执行命令"
+    if (isHereString || isCodeStatementLine(first)) return "执行内嵌脚本"
     return `运行命令：${truncate(redactSecrets(first), 52)}`
   }
   const clean = truncate(redactSecrets(summaryRaw).replace(/[`]/g, "'"), 48)
   if (!clean || clean === "(无输入)") return label
-  if (t === "read" || t === "edit" || t === "write") return `${label}：${truncate(baseNameOf(clean), 40)}`
+  const pathVal = typeof rec(input)?.path === "string" ? String(rec(input)!.path) : ""
+  if (t === "read" || t === "edit" || t === "write") {
+    const fn = pathVal ? baseNameOf(pathVal) : baseNameOf(clean)
+    return `${label}：${truncate(fn, 40)}`
+  }
   return `${label}：${clean}`
 }
 
@@ -313,8 +426,8 @@ export function findLastToolActivity(
       const p = parts[j]
       const st = rec(p.state) ?? {}
       if (p.type !== "tool" && p.type !== undefined) continue
-      if (!p.tool && st.status === undefined) continue
-      const tool = typeof p.tool === "string" && p.tool ? p.tool : "tool"
+      if (!p.tool && !p.name && st.status === undefined) continue
+      const tool = toolNameOfPart(p)
       const status = String(st.status ?? "unknown")
       return { tool, status, label: formatToolAction(tool, st.input) }
     }
@@ -341,10 +454,8 @@ export function collectRunningToolDetails(
     for (const p of partsOfMessage(m)) {
       const st = rec(p.state) ?? {}
       if (st.status !== "running") continue
-      const tool = typeof p.tool === "string" && p.tool ? p.tool : "tool"
-      const stt = rec(st.time)
-      const pt = rec(p.time)
-      const startMs = num(stt?.start) || num(pt?.start) || num(m.time?.created)
+      const tool = toolNameOfPart(p)
+      const startMs = toolStartMsOfPart(p, num(m.time?.created))
       out.push({ tool, label: formatToolAction(tool, st.input), startMs })
     }
   }

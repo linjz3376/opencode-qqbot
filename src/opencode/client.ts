@@ -115,6 +115,8 @@ export interface MessagePart {
   type: string
   text?: string
   tool?: string
+  name?: string
+  time?: { start?: number; end?: number; created?: number; ran?: number; completed?: number }
   state?: unknown
 }
 
@@ -124,7 +126,13 @@ export interface SessionMessage {
   time?: { created?: number; firstToken?: number; streamed?: number; completed?: number }
   content?: MessagePart[]
   /** 运行时工具段（REST 实际返回 tool parts；类型补录 2026-11-10 终稿提取用） */
-  parts?: Array<{ type?: string; tool?: string; state?: { status?: string } }>
+  parts?: Array<{
+    type?: string
+    tool?: string
+    name?: string
+    time?: { start?: number; end?: number; created?: number; ran?: number; completed?: number }
+    state?: { status?: string; time?: { start?: number; end?: number; created?: number }; [k: string]: unknown }
+  }>
   finish?: string
   text?: string
   /** 引擎 idle 行结局（succeeded / failed / interrupted） */

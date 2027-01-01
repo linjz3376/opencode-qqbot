@@ -9,7 +9,7 @@
 //   idle:      { id, time, type:"idle", outcome }
 import type { MessagePart, SessionMessage } from "./client.js"
 import { labelBlock } from "../core/markdown.js"
-import { chronologicalMessages } from "../core/message-order.js"
+import { chronologicalMessages, toolNameOfPart } from "../core/message-order.js"
 
 // H1（2026-10-30，/history 格式化重做）：默认上限放宽——/history 的目的是"回看
 // 内容"，旧 400 字/160 字无意义；保留 env 逃生门。按字符计（投递层管字节）。
@@ -38,7 +38,7 @@ function toolRunOf(part: MessagePart): ToolRun {
   const state = (part.state ?? part) as Record<string, any>
   const status = String(state.status ?? "?")
   const ok = status === "completed"
-  const toolName = typeof part.tool === "string" && part.tool ? part.tool : "tool"
+  const toolName = toolNameOfPart(part)
   const exit = state.metadata?.exit
   const exitNote = typeof exit === "number" && exit !== 0 ? ` (exit ${exit})` : ""
   const detail = `${toolName} ${clip(redactSecrets(summarizeInput(state.input)), TOOL_CLIP)} ${ok ? "✓" : `✗${exitNote}`}`
