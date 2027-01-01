@@ -28,7 +28,7 @@ export type BgProbeState = "alive" | "dead" | "dead-tool" | "none"
 
 export const NORMAL_HEARTBEAT_MS = 20 * 60_000
 export const VERBOSE_HEARTBEAT_MS = 15 * 60_000
-export const DEFAULT_QUIET_HOURS_SPEC = "23-8"
+export const DEFAULT_QUIET_HOURS_SPEC = "off"
 /** 同一长工具连续阶段简报的防刷屏最小间隔（跨阶段也要至少隔这么久） */
 export const LONG_TOOL_MIN_GAP_MS = 5 * 60_000
 
@@ -47,10 +47,10 @@ export function heartbeatMsForProfile(profile: BgNotifyProfile): number | null {
   return NORMAL_HEARTBEAT_MS
 }
 
-/** QQ_NOTIFICATION_QUIET_HOURS：形如 "23-8"（本地小时半开区间），"off"/"none"/"0" 关闭免打扰。 */
+/** QQ_NOTIFICATION_QUIET_HOURS：默认 off（不免打扰、默认推送）；仅显式配置形如 "23-8" 时才开启时段免打扰。 */
 export function resolveQuietHoursSpec(envValue?: string | null): string {
   const raw = (envValue ?? "").trim().toLowerCase()
-  if (raw === "off" || raw === "none" || raw === "0") return "off"
+  if (raw === "off" || raw === "none" || raw === "0" || raw === "") return "off"
   if (/^([01]?\d|2[0-3])-([01]?\d|2[0-3])$/.test(raw)) return raw
   return DEFAULT_QUIET_HOURS_SPEC
 }
@@ -440,11 +440,15 @@ export interface ActiveHeartbeatInput {
   toolCalls: number
   failedTools: number
   ratioText?: string | null
+  /** 距上次有变化的无进展分钟数：给出时按「仍在执行、近 N 分钟暂无新输出」据实汇报，不冒称正在推进 */
+  unchangedMin?: number
 }
 
 export function formatActiveHeartbeat(input: ActiveHeartbeatInput): string {
-  const lines = [`⏳ 任务正在推进（已用时 ${input.execMin} 分钟）`]
-  if (input.action) lines.push(`刚才在做：${truncate(input.action, 110)}`)
+  const hasUnchanged = input.unchangedMin !== undefined && input.unchangedMin >= 1
+  const lines = [hasUnchanged ? `⏳ 任务仍在执行（已用时 ${input.execMin} 分钟）` : `⏳ 任务正在推进（已用时 ${input.execMin} 分钟）`]
+  if (input.action) lines.push(`${hasUnchanged ? "当前阶段" : "刚才在做"}：${truncate(input.action, 110)}`)
+  if (hasUnchanged) lines.push(`近 ${input.unchangedMin} 分钟暂无新输出，但我仍在持续盯着，不会漏掉结果。`)
   const metric = metricLine(input.toolCalls, input.failedTools, input.ratioText)
   if (metric) lines.push(metric)
   lines.push("完成后会自动把结果发给你。想看实时细节回 /progress，关闭过程提醒回 /notify quiet。")

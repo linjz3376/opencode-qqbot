@@ -660,8 +660,8 @@ desired = distinct(sessions.all().sessionId)     // 外部回合在途登记要�
 - 回合超时与后台监督：`OPENCODE_TURN_TIMEOUT_MINUTES`（前台回合超时时长分钟，默认 30，超时转 bgWait 而非杀任务）、`QQ_BG_STREAM_DEAD_MS`（流活性判死阈，默认 900000，合法 1 至 60 分钟）、
   `QQ_BG_TOOL_GRACE_MS`（running 工具豁免窗，默认 3600000，合法 5 分钟至 4 小时）、`QQ_BG_RESUME_MAX`（死回合自动续作上限，默认 3，合法 0 至 5，0 关闭）、
   `QQ_REAPER_SCAN_SECONDS`（默认 60）、`QQ_REAPER_MIN_AGE_MS`（僵尸收割年龄门，默认 2400000）、`QQ_REAPER_SILENCE_MS`（僵尸收割静默门，默认 1800000）。
-  后台通知模式与节奏：`QQ_NOTIFICATION_PROFILE`（缺省 `normal`，可选 `quiet` 静默 / `normal` 标准 / `verbose` 详细）、
-  `QQ_NOTIFICATION_QUIET_HOURS`（`normal` 模式夜间过程提醒免打扰时段，缺省 `23-8`，`off` 关闭）、`QQ_NOTIFY_CARD_BUTTONS`（后台通知卡按钮开关，默认开，`0` 或 `off` 关闭）、
+  后台通知模式与节奏：`QQ_NOTIFICATION_PROFILE`（缺省 `normal` 默认推送过程通知，可选 `quiet` 手动静音 / `normal` 标准 / `verbose` 详细）、
+  `QQ_NOTIFICATION_QUIET_HOURS`（免打扰时段，缺省 `off` 不免打扰、照常推送；仅显式配置形如 `23-8` 时对 `normal` 常规过程提醒生效）、`QQ_NOTIFY_CARD_BUTTONS`（后台通知卡按钮开关，默认开，`0` 或 `off` 关闭）、
   `QQ_PROGRESS_PATTERN`（可选进度比例正则，命名组 `cur`/`total` 或捕获组 1/2，默认空表示只统计工具次数）。
 - 审批与表单：`QQ_PERM_DEFER_MS`（弹卡延迟闸窗口，默认 500，0 至 10000ms）、`QQ_PERM_SEND_GRACE_MS`（发卡前可取消发送窗，默认 1000，0 至 10000ms，0 关闭）、
   `QQ_BUTTON_GROUP`（审批按钮 `group_id` 分组开关，默认开）、`QQ_FORM_JOURNAL_FILE`（测试覆盖表单账路径用）。

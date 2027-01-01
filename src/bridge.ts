@@ -1058,22 +1058,21 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             if (!routineNoticeSuppressed(profile, quietHoursSpec, now)) {
               const metrics = progressMetricsOf(msgs, promptId, baseline, progressPattern)
               const actionText = describeLastAction(msgs, promptId, baseline, now)
-              const hasProgressSinceStart = fp !== baselineFingerprint || metrics.toolCalls > 0
+              const changedSinceLastHb = lastHeartbeatFingerprint === "" ? fp !== baselineFingerprint || metrics.toolCalls > 0 : fp !== lastHeartbeatFingerprint
               const hbDue = ms !== null && heartbeatDecision(lastHeartbeatAt, now, ms) === "beat"
-              if (hbDue && hasProgressSinceStart && fp !== lastHeartbeatFingerprint) {
+              if (hbDue) {
+                // 默认需要推送：心跳到点必发；有进展报进展，暂无新输出据实报「仍在执行」（不冒称推进、不动 lastProgressAt）
                 lastHeartbeatAt = now
                 lastHeartbeatFingerprint = fp
-                console.log(`[bridge] 后台进度心跳 session=${sessionId} execMin=${Math.round((now - execStartAt) / 60_000)} tools=${metrics.toolCalls}`)
+                console.log(`[bridge] 后台进度心跳 session=${sessionId} execMin=${Math.round((now - execStartAt) / 60_000)} tools=${metrics.toolCalls} changed=${changedSinceLastHb}`)
                 await deliverBgNotice(ctx, sessionId, formatActiveHeartbeat({
                   execMin: Math.max(0, Math.round((now - execStartAt) / 60_000)),
                   ...(actionText ? { action: actionText } : {}),
                   toolCalls: metrics.toolCalls,
                   failedTools: metrics.failedTools,
                   ...(metrics.ratioText ? { ratioText: metrics.ratioText } : {}),
+                  ...(changedSinceLastHb ? {} : { unchangedMin: Math.max(1, Math.round((now - lastProgressAt) / 60_000)) }),
                 }), { muteButton: true })
-              } else if (hbDue && !hasProgressSinceStart) {
-                // 无进展时不发空心跳；只推进心跳计时器，不动 lastProgressAt
-                lastHeartbeatAt = now
               } else {
                 const idleMs = now - lastProgressAt
                 if (
@@ -2471,8 +2470,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         return [
           `当前后台通知模式：${eff}（${label(eff)}）`,
           `来源：${notifyPrefs.hasOverride(userId) ? "你的个人设置（已落盘）" : `全局默认 QQ_NOTIFICATION_PROFILE=${globalNotifyProfile}`}`,
-          `夜间免打扰（仅 normal 模式生效）：${quietHoursSpec === "off" ? "已关闭" : `${quietHoursSpec} 点（本地时间）不推过程提醒，结果与审批照常`}`,
-          "可回：/notify quiet（静默）/ /notify normal（标准）/ /notify verbose（详细）/ /notify reset（恢复默认）",
+          `免打扰设置：${quietHoursSpec === "off" ? "未开启（默认正常推送所有通知）" : `已开启 ${quietHoursSpec} 点（仅你显式配置时生效；结果与审批始终照发）`}`,
+          "可回：/notify quiet（静音）或 /notify normal（标准）或 /notify verbose（详细）或 /notify reset（恢复默认）",
         ].join("\n")
       }
       if (parsed === "reset") {

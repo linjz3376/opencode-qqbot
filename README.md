@@ -245,8 +245,8 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_BG_RESUME_MAX` | 3 | Dead-turn auto-continuation cap (0 = off; valid 0–5) |
 | `QQ_BG_STREAM_DEAD_MS` | 15min | Background stream-liveness dead threshold (valid 1–60min) |
 | `QQ_BG_TOOL_GRACE_MS` | 60min | Bounded tool-execution grace window before dead judgment |
-| `QQ_NOTIFICATION_PROFILE` | `normal` | Background notification mode: `quiet` (results & approvals only), `normal` (long-tool briefs + progress-driven heartbeats, night quiet hours), `verbose` (denser, no night quiet hours); default can be set via `config.json` |
-| `QQ_NOTIFICATION_QUIET_HOURS` | `23-8` | Night quiet-hours range (local hours, start-end) for routine progress notices in `normal` mode; `off` disables; never suppresses results or approval prompts |
+| `QQ_NOTIFICATION_PROFILE` | `normal` | Background notification mode: `normal` (push by default: long-tool briefs + scheduled heartbeats even when idle-silent, no quiet hours), `quiet` (manual opt-in: results & approvals only), `verbose` (denser); can be set via `config.json` |
+| `QQ_NOTIFICATION_QUIET_HOURS` | `off` | Quiet-hours range (local hours `start-end`, e.g. `23-8`) for routine progress notices in `normal` mode; disabled by default (`off` = push always); results and approval prompts are never suppressed |
 | `QQ_NOTIFY_CARD_BUTTONS` | on | Inline buttons on background notifications (`progress` query / mute toggle); set `0` or `off` to send plain text only |
 | `QQ_PROGRESS_PATTERN` | empty | Optional regex (named groups `cur`/`total` or groups 1/2) extracting progress ratios from tool outputs; unset = tool-count metrics only |
 | `QQ_REAPER_MIN_AGE_MS` | 40min | Zombie reaper age gate |

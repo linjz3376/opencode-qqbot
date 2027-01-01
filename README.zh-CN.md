@@ -243,8 +243,8 @@ launchctl load ~/Library/LaunchAgents/net.opencode-qqbot.plist
 | `QQ_BG_RESUME_MAX` | 3 | 死回合自动续作上限（0=关闭；合法 0 至 5） |
 | `QQ_BG_STREAM_DEAD_MS` | 15min | 后台流活性判死阈值（合法 1 至 60min） |
 | `QQ_BG_TOOL_GRACE_MS` | 60min | 工具执行中的判死豁免宽限窗（有界豁免） |
-| `QQ_NOTIFICATION_PROFILE` | `normal` | 后台通知模式：`quiet` 静默（只发结果与审批）、`normal` 标准（长工具简报 + 有进展才发心跳 + 夜间免打扰）、`verbose` 详细（更密且不受夜间限制）；可用 `config.json` 设默认 |
-| `QQ_NOTIFICATION_QUIET_HOURS` | `23-8` | `normal` 模式下常规过程提醒的夜间免打扰时段（本地小时，起止区间），`off` 关闭；不影响结果回传与审批通知 |
+| `QQ_NOTIFICATION_PROFILE` | `normal` | 后台通知模式：`normal` 标准（默认推送：长工具简报 + 定时心跳到点必发，默认无免打扰）、`quiet` 手动静音（只发结果与审批）、`verbose` 详细（更密心跳）；可用 `config.json` 设默认 |
+| `QQ_NOTIFICATION_QUIET_HOURS` | `off` | 免打扰时段（本地小时起止，如 `23-8`），默认 `off` 不免打扰、照常推送；仅显式配置时对 `normal` 常规过程提醒生效，结果与审批始终照发 |
 | `QQ_NOTIFY_CARD_BUTTONS` | 开 | 后台通知卡内联按钮（查进度 / 静音提醒）；设 `0` 或 `off` 关闭只发纯文字 |
 | `QQ_PROGRESS_PATTERN` | 空 | 可选进度比例正则（命名组 `cur`/`total` 或捕获组 1/2），从工具输出提取比例进度；不设则只统计工具次数 |
 | `QQ_REAPER_MIN_AGE_MS` | 40min | 僵尸收割年龄门 |
