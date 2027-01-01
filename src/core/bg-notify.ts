@@ -7,7 +7,7 @@
 //          formatLongToolNotice, formatActiveHeartbeat, formatSlowResponseNotice, formatManualInterventionNotice,
 //          formatWorkItemProgressNotice, formatLongTaskProgressNotice, formatCaseCountsText,
 //          formatDurationCn, WorkItemProgressNoticeInput, LongTaskProgressNoticeInput, SixStateCounts,
-//          resolveProgressMinGapMs, resolveLongToolRunThresholdMs, planUnifiedProgressNotice, UnifiedProgressNoticePlan,
+//          decideRoutineNotice, RoutineNoticeKind, RoutineNoticeDecisionInput, planUnifiedProgressNotice, UnifiedProgressNoticePlan,
 //          NORMAL_HEARTBEAT_MS, VERBOSE_HEARTBEAT_MS, DEFAULT_QUIET_HOURS_SPEC
 // @pos:    core - 后台任务通知纯逻辑：状态分类、服务端快照进展指纹、动作摘要、通知文案（零 IO）
 //
@@ -72,41 +72,58 @@ export function isInQuietHours(nowMs: number, spec: string = DEFAULT_QUIET_HOURS
   return s < e ? h >= s && h < e : h >= s || h < e
 }
 
-// ── 统一进度简报节拍与全四字模板计划（自动链路唯一口径） ──
+// ── 原版双轨过程通知决策与全四字模板计划（15min 进度心跳 + 30min 零进展停滞提示，互不连发） ──
 
-/** 默认统一进度简报最小间隔：normal 10 分钟、verbose 5 分钟；quiet 不发。同一时钟计量，首报也需满间隔。 */
-export const NORMAL_PROGRESS_MIN_GAP_MS = 10 * 60_000
-export const VERBOSE_PROGRESS_MIN_GAP_MS = 5 * 60_000
-/** 当前工具真实连续运行达到该时长才标「长命令执行中」（默认 3 分钟），刚起跑命令不冒称耗时较长 */
-export const DEFAULT_LONG_TOOL_RUN_THRESHOLD_MS = 3 * 60_000
+export type RoutineNoticeKind = "heartbeat" | "stall" | "none"
 
-/** 解析统一进度简报最小间隔（毫秒）：quiet 返回 null；env QQ_BG_PROGRESS_MIN_GAP_MIN 合法 1~120 分钟覆盖默认。 */
-export function resolveProgressMinGapMs(profile: BgNotifyProfile, envValue?: string): number | null {
-  if (profile === "quiet") return null
-  const n = Number(envValue ?? "")
-  if (Number.isFinite(n) && n >= 1 && n <= 120) return Math.floor(n * 60_000)
-  return profile === "verbose" ? VERBOSE_PROGRESS_MIN_GAP_MS : NORMAL_PROGRESS_MIN_GAP_MS
+export interface RoutineNoticeDecisionInput {
+  nowMs: number
+  /** 最近一次过程类消息（心跳或停滞提示）发出时刻；初值为挂起时刻 */
+  lastProgressNoticeAt: number
+  /** 当前零进展段的起算时刻（窗口指纹有进展或发出一次停滞提示时刷新） */
+  stallBaseAt: number
+  /** 当前零进展段已发出的停滞提示次数 */
+  stallCount: number
+  /** 当前是否有 running 工具：true 时永不触发停滞提示 */
+  hasRunningTool: boolean
+  heartbeatMs: number
+  stallFirstMs: number
+  stallIntervalMs: number
+  maxStalls: number
 }
 
-/** 解析长命令真实运行阈值（毫秒）：env QQ_BG_LONG_TOOL_RUN_THRESHOLD_MS 合法 30s~30min 覆盖，默认 3 分钟。 */
-export function resolveLongToolRunThresholdMs(envValue?: string): number {
-  const n = Number(envValue ?? "")
-  return Number.isFinite(n) && n >= 30_000 && n <= 30 * 60_000 ? Math.floor(n) : DEFAULT_LONG_TOOL_RUN_THRESHOLD_MS
+/**
+ * 原版双轨节拍判定（纯函数）：
+ * - 停滞轨只在「无 running 工具 + 当前零进展段满 30min（首报与后续间隔均 30min）+ 次数未超上限」且距上条过程消息满 15min 时触发；
+ * - 心跳轨距上条过程消息满 15min 到点即发（不设总次数上限）；同一 tick 停滞优先，任何两条过程消息间隔至少满一个心跳周期。
+ */
+export function decideRoutineNotice(input: RoutineNoticeDecisionInput): RoutineNoticeKind {
+  const sinceNoticeMs = input.nowMs - input.lastProgressNoticeAt
+  const noticeGapOk = sinceNoticeMs >= input.heartbeatMs
+  if (!noticeGapOk) return "none"
+  if (
+    !input.hasRunningTool &&
+    input.stallCount < input.maxStalls
+  ) {
+    const stallNeed = input.stallCount === 0 ? input.stallFirstMs : input.stallIntervalMs
+    if (input.nowMs - input.stallBaseAt >= stallNeed) return "stall"
+  }
+  return "heartbeat"
 }
 
 export interface UnifiedProgressNoticePlan {
-  mode: "long" | "active"
+  kind: Exclude<RoutineNoticeKind, "none">
   params: LongTaskProgressNoticeInput
   guideLine: string
   includedGuide: boolean
 }
 
 /**
- * 统一进度简报参数计划（配合 formatLongTaskProgressNotice 输出全四字固定标签卡片）：
- * - 单一最小间隔由调用方统一时钟控制，本函数按当前真实工具运行时长与指标组装内容；
- * - 引导行仅在 showGuide=true 时给出 1 行极简入口提示，后续不再重复。
+ * 双轨进度/停滞提示参数计划（配合 formatLongTaskProgressNotice 输出全四字固定标签卡片）：
+ * 两轨共用统一四字标签与简洁指标，不发旧版长段说教；引导行仅在 showGuide=true 时给 1 行。
  */
 export function planUnifiedProgressNotice(input: {
+  noticeKind: Exclude<RoutineNoticeKind, "none">
   nowMs: number
   execStartAt: number
   lastProgressAt: number
@@ -116,38 +133,36 @@ export function planUnifiedProgressNotice(input: {
   prevToolCalls: number
   failedTools: number
   ratioText?: string | null
-  longToolThresholdMs?: number
+  stallSeq?: number
+  stallMax?: number
   showGuide: boolean
 }): UnifiedProgressNoticePlan {
-  const threshold = input.longToolThresholdMs ?? DEFAULT_LONG_TOOL_RUN_THRESHOLD_MS
+  const isStall = input.noticeKind === "stall"
   const runningStarts = input.runningDetails.map((d) => d.startMs).filter((s) => s > 0)
   const oldestStart = runningStarts.length > 0 ? Math.min(...runningStarts) : 0
-  const isLongRun = input.runningDetails.length > 0 && oldestStart > 0 && input.nowMs - oldestStart >= threshold
-  const mode: "long" | "active" = isLongRun ? "long" : "active"
-  const itemTitle = isLongRun
-    ? (input.runningDetails[0]?.label ?? input.actionFallback ?? "执行当前命令")
-    : (input.actionFallback ?? "模型正在推进当前回合")
   const delta = Math.max(0, input.toolCalls - Math.max(0, input.prevToolCalls))
   const failPart = input.failedTools > 0 ? `、失败 ${input.failedTools} 次` : ""
-  const unchangedMin = Math.max(0, Math.floor((input.nowMs - input.lastProgressAt) / 60_000))
-  const unchangedPart = unchangedMin >= 10 && input.runningDetails.length === 0 ? `；近 ${unchangedMin} 分钟暂无新输出` : ""
-  const resultText = input.prevToolCalls > 0
-    ? `本段新增调用 ${delta} 次、累计 ${input.toolCalls} 次${failPart}${unchangedPart}`
-    : `累计调用工具 ${input.toolCalls} 次${failPart}${unchangedPart}`
-  const overallText = input.ratioText
-    ? `进度约 ${input.ratioText}，完成后自动回传`
-    : "持续推进中，完成后自动回传结果"
+  const idleMin = Math.max(0, Math.floor((input.nowMs - input.lastProgressAt) / 60_000))
+
+  const resultText = isStall
+    ? `已约 ${idleMin} 分钟无新进展（当前无正在运行的工具）`
+    : (input.prevToolCalls > 0
+      ? `本段新增调用 ${delta} 次、累计 ${input.toolCalls} 次${failPart}`
+      : `累计调用工具 ${input.toolCalls} 次${failPart}`)
+  const overallText = isStall
+    ? `持续监督中（第 ${input.stallSeq ?? 1}/${input.stallMax ?? 3} 次提示），有进展或完成自动通知`
+    : (input.ratioText ? `进度约 ${input.ratioText}，完成后自动回传` : "持续推进中，完成后自动回传结果")
   const guideLine = input.showGuide
     ? "使用说明：点下方【查进度】看实时细节、【静音提醒】关闭过程提醒（本说明后续简报不再重复）。"
     : ""
   return {
-    mode,
+    kind: input.noticeKind,
     params: {
-      title: "后台任务进行中",
-      progress: isLongRun ? "长命令执行中" : "常规推进中",
+      title: isStall ? "后台任务无进展提示" : "后台任务进度",
+      progress: isStall ? "当前无工具运行" : (input.runningDetails.length > 0 ? "工具执行中" : "模型推进中"),
       elapsedMs: Math.max(0, input.nowMs - input.execStartAt),
-      itemTitle,
-      ...(isLongRun && oldestStart > 0 ? { itemDurationMs: Math.max(0, input.nowMs - oldestStart) } : {}),
+      itemTitle: input.runningDetails[0]?.label ?? input.actionFallback ?? (isStall ? "等待模型响应" : "模型正在推进当前回合"),
+      ...(!isStall && oldestStart > 0 ? { itemDurationMs: Math.max(0, input.nowMs - oldestStart) } : {}),
       resultText,
       overallText,
     },

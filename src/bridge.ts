@@ -46,12 +46,11 @@ import {
   formatLongTaskProgressNotice,
   formatManualInterventionNotice,
   formatSlowResponseNotice,
+  decideRoutineNotice,
   planUnifiedProgressNotice,
   progressFingerprintOf,
   progressMetricsOf,
-  resolveLongToolRunThresholdMs,
   resolveNotifyProfile,
-  resolveProgressMinGapMs,
   resolveProgressPattern,
   resolveQuietHoursSpec,
   routineNoticeSuppressed,
@@ -284,6 +283,10 @@ export function stallSnapshot(
 // （直至完成/24h 放弃）；内容与停滞自检合流——心跳内联「无进展分钟」，任务假活时
 // 用户从心跳文案即可看出；停滞提醒仍独立触发（同 tick 内提醒优先，避免双发）。
 export const BG_HEARTBEAT_MS = 15 * 60_000
+/** 原版双轨零进展停滞提醒：首次 30 分钟、重复间隔 30 分钟、最多 3 次（owner 2027-01-01 选②裁定恢复；防漂移测试锁定，非 owner 裁定不得改值） */
+export const STALL_FIRST_NUDGE_MS = 30 * 60_000
+export const STALL_NUDGE_INTERVAL_MS = 30 * 60_000
+export const STALL_NUDGE_MAX = 3
 
 /** 心跳决策：距上次心跳（或挂起起点）满 interval 即推送。纯函数供测试。 */
 export function heartbeatDecision(lastHeartbeatAt: number, now: number, intervalMs: number = BG_HEARTBEAT_MS): "beat" | "wait" {
@@ -723,8 +726,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   // 与「新输入接管（cancel）」竞态的丢失窗口同步收窄。
   const BG_POLL_MS = 60_000
 
-  // 后台过程通知统一走单一进度简报时钟与最小间隔（长命令/常规不再分两套计时器交错连发）；
-  // 审批/表单挂起由 wait_user 豁免，真判死交 streamLiveness 自动续作，不靠反复催用户 /stop。
+  // 后台过程通知走原版双轨（15min 心跳 + 30min 零进展停滞提示最多 3 次），共用「上次过程消息时刻」与
+  // 「当前零进展段起点」保证任意两条过程消息间隔至少 15min；正在跑工具永不发停滞提示。
 
   function startBackgroundWait(
     sessionId: string,
@@ -759,9 +762,11 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     let lastProgressAt = startedAt
     let baselineFingerprint = ""
     let lastFingerprint = ""
-    let lastNoticeToolCalls = 0 // 上次统一进度简报时的累计工具调用数（用于计算本段新增调用）
+    let lastNoticeToolCalls = 0 // 上次过程简报时的累计工具调用数（用于计算本段新增调用）
     let lastNoticeKind = ""
-    let lastProgressNoticeAt = startedAt // 统一进度简报唯一时钟：初值=挂起时刻，首报也须满最小间隔才发（防转后台 1 分钟连弹）
+    let lastProgressNoticeAt = startedAt // 上次过程消息（心跳/停滞提示）时刻：初值=挂起时刻，首报也须满间隔
+    let stallBaseAt = startedAt // 当前零进展段起点：窗口指纹有进展或发出停滞提示时刷新
+    let stallCount = 0 // 当前零进展段已发停滞提示次数（有进展即清零）
     let probeFails = 0 // 服务不可达计数（≥5 一次性告警）
     let unreachableAlerted = false
 
@@ -1023,6 +1028,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
             lastProgressAt = Date.now()
             lastProgressNoticeAt = Date.now()
             lastNoticeToolCalls = 0
+            stallBaseAt = Date.now()
+            stallCount = 0
             baselineFingerprint = ""
             lastFingerprint = ""
             console.log(`[bridge] 续作新回合已受理 msg=${shortId(trackId)} prompt=${shortId(info.promptId)}`)
@@ -1074,6 +1081,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         if (fp !== lastFingerprint) {
           lastFingerprint = fp
           lastProgressAt = now
+          stallBaseAt = now
+          stallCount = 0
         }
 
         const pendPerm = perm.getPending(ctx.userId)
@@ -1108,14 +1117,28 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           return
         }
 
-        // 过程通知：单一进度简报时钟（不分长工具/心跳两套计时器交错），全四字固定标签，引导说明仅首次附一次。
+        // 过程通知：原版双轨（15min 心跳 + 无工具零进展 30min 提示最多 3 次），正在跑工具永不发停滞提示；
+        // 全四字固定标签模板，引导说明仅首次附一次并落盘。
         if (!finished && !cancelled && kind !== "done" && kind !== "wait_user") {
           const profile = notifyPrefs.profileOf(ctx.userId)
-          const minGapMs = resolveProgressMinGapMs(profile, process.env.QQ_BG_PROGRESS_MIN_GAP_MIN)
-          if (minGapMs !== null && !routineNoticeSuppressed(profile, quietHoursSpec, now) && now - lastProgressNoticeAt >= minGapMs) {
+          const decision = profile === "quiet" || routineNoticeSuppressed(profile, quietHoursSpec, now)
+            ? "none"
+            : decideRoutineNotice({
+                nowMs: now,
+                lastProgressNoticeAt,
+                stallBaseAt,
+                stallCount,
+                hasRunningTool: probe.runningTools.length > 0,
+                heartbeatMs: BG_HEARTBEAT_MS,
+                stallFirstMs: STALL_FIRST_NUDGE_MS,
+                stallIntervalMs: STALL_NUDGE_INTERVAL_MS,
+                maxStalls: STALL_NUDGE_MAX,
+              })
+          if (decision !== "none") {
             const runningDetails = collectRunningToolDetails(msgs, promptId, baseline)
             const metrics = progressMetricsOf(msgs, promptId, baseline, progressPattern)
             const plan = planUnifiedProgressNotice({
+              noticeKind: decision,
               nowMs: now,
               execStartAt,
               lastProgressAt,
@@ -1125,13 +1148,18 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
               prevToolCalls: lastNoticeToolCalls,
               failedTools: metrics.failedTools,
               ...(metrics.ratioText ? { ratioText: metrics.ratioText } : {}),
-              longToolThresholdMs: resolveLongToolRunThresholdMs(process.env.QQ_BG_LONG_TOOL_RUN_THRESHOLD_MS),
+              stallSeq: stallCount + 1,
+              stallMax: STALL_NUDGE_MAX,
               showGuide: !noticeOnboarding.hasShownGuide(ctx.userId),
             })
             lastProgressNoticeAt = now
             lastNoticeToolCalls = metrics.toolCalls
+            if (decision === "stall") {
+              stallCount += 1
+              stallBaseAt = now
+            }
             const noticeText = formatLongTaskProgressNotice(plan.params) + (plan.guideLine ? `\n${plan.guideLine}` : "")
-            console.log(`[bridge] 统一进度简报 session=${sessionId} mode=${plan.mode} tools=${probe.runningTools.join(",")} toolsCount=${metrics.toolCalls} guide=${plan.includedGuide}`)
+            console.log(`[bridge] 后台过程简报 kind=${decision} session=${sessionId} stallCount=${stallCount} tools=${probe.runningTools.join(",")} toolsCount=${metrics.toolCalls} guide=${plan.includedGuide}`)
             await deliverBgNotice(ctx, sessionId, noticeText, { muteButton: true })
             if (plan.includedGuide) noticeOnboarding.markGuideShown(ctx.userId)
           }

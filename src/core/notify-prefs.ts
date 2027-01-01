@@ -8,8 +8,8 @@ import type { BgNotifyProfile } from "./bg-notify.js"
 
 export const NOTIFY_PROFILE_LABELS: Record<BgNotifyProfile, string> = {
   quiet: "手动静音（仅你主动设置时不发过程提醒，只发结果与审批）",
-  normal: "标准（默认推送：统一进度简报默认每 10 分钟一次，默认无免打扰）",
-  verbose: "详细（更密的进度简报默认每 5 分钟一次，默认无免打扰）",
+  normal: "标准（默认推送：每 15 分钟进度心跳；无工具在跑且零进展满 30 分钟提示最多 3 次；默认无免打扰）",
+  verbose: "详细（同标准 15 分钟进度心跳与 30 分钟零进展提示，附动作详情；默认无免打扰）",
 }
 
 /** 解析 /notify 参数；null=非法参数（不改动现有设置）。on 等价 normal，off 等价 quiet，reset 恢复全局默认。 */
