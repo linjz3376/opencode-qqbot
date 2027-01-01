@@ -18,6 +18,7 @@
 //   GET    /agent                       -> { data: [...] }
 //   GET    /model                       -> { data: [ { providerID, modelID } ] } (flat)
 import { turnStateOf, mergedTurnStateOf, fallbackAnswerStolen, SupersededError } from "../core/message-order.js"
+import { TurnFailedError, TurnInterruptedError, resolveTurnEndKind } from "../core/turn-outcome.js"
 import { fetchSessionWindow } from "./message-fetch.js"
 
 // 消息域纯函数统一由 core/message-order.ts 实现；此处原路径再导出保持既有调用与测试导入兼容。
@@ -28,6 +29,7 @@ export {
   needOlderMessagesPage,
   SupersededError,
 } from "../core/message-order.js"
+export { TurnFailedError, TurnInterruptedError } from "../core/turn-outcome.js"
 export type { TurnState, MergedTurnState } from "../core/message-order.js"
 
 export type PermissionDecision = "once" | "always" | "reject"
@@ -125,6 +127,10 @@ export interface SessionMessage {
   parts?: Array<{ type?: string; tool?: string; state?: { status?: string } }>
   finish?: string
   text?: string
+  /** 引擎 idle 行结局（succeeded / failed / interrupted） */
+  outcome?: string
+  /** 引擎 idle 或 assistant 携带的 StructuredError */
+  error?: unknown
   /** assistant 消息的模型元数据（Model.Ref；variant=推理强度变体） */
     model?: { id?: string; providerID?: string; variant?: string }
 }
@@ -606,6 +612,9 @@ export function createClient(baseUrl: string): OpencodeClient {
             }
             const mt = mergedTurnStateOf(msgs, promptId, baseline)
             if (mt.hasIdle) {
+              const endKind = resolveTurnEndKind(mt)
+              if (endKind === "failed") throw new TurnFailedError(mt, mt.text)
+              if (endKind === "interrupted") throw new TurnInterruptedError()
               if (!mergedAnchorNotified) {
                 mergedAnchorNotified = true
                 try { options?.onMergedTurnAnchor?.(mt.anchorUserId) } catch { /* 回调异常不阻断直答 */ }
@@ -623,15 +632,16 @@ export function createClient(baseUrl: string): OpencodeClient {
             if (!turn.anchored && turn.text && fallbackAnswerStolen(msgs, turn.text)) {
               console.log(`[opencode] 回落答案归属邻回合，弃用继续等 prompt=${promptId}`)
             } else {
-              // Aggregate text parts from ALL assistant messages of this turn,
-              // dropping reasoning/tool parts. In practice only the final assistant
-              // carries text; earlier ones are reasoning+tool.
+              // 先看 idle.outcome / idle.error 结局：失败与中止绝不返回空正文冒充正常完成
+              const endKind = resolveTurnEndKind(turn)
+              if (endKind === "failed") throw new TurnFailedError(turn, turn.text)
+              if (endKind === "interrupted") throw new TurnInterruptedError()
               return turn.text || "(AI 未返回内容)"
             }
           }
           if (turn.superseded) throw new SupersededError(sessionId)
         } catch (error) {
-          if (error instanceof SupersededError) throw error
+          if (error instanceof SupersededError || error instanceof TurnFailedError || error instanceof TurnInterruptedError) throw error
           consecutivePollFails++
           console.error(`[opencode] 回合轮询失败(第${consecutivePollFails}次):`, error instanceof Error ? error.message : error)
           if (consecutivePollFails >= 3) {

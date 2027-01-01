@@ -13,6 +13,7 @@
 //   ③ 静默门：回合未完 + 会话最后消息静默 > silenceMs（缺省 30min）→ L2（abort+expired）
 // 本模块纯函数：不读盘、不触网、不取时间（now 注入），供单测复算。
 import type { InflightEntry } from "./inflight-journal.ts"
+import { resolveTurnEndKind } from "./turn-outcome.js"
 
 /** 收割年龄门缺省：40min（前台 30min 时限 + 10min 宽限）。 */
 export const REAPER_MIN_AGE_MS = 40 * 60_000
@@ -27,6 +28,10 @@ export interface ReaperTurnState {
   hasIdle: boolean
   text: string
   textCompleted: boolean
+  outcome?: string
+  errorMessage?: string
+  errorStatus?: number
+  errorType?: string
 }
 
 export type ReaperAction =
@@ -35,8 +40,13 @@ export type ReaperAction =
   | { kind: "skip-fresh-touch" }
   | { kind: "skip-progressing" }
   | { kind: "skip-probe-failed" }
-  /** L1：回合实已完成（text 可能为空=被杀回合，调用方按有无正文分 answered/expired） */
-  | { kind: "reap-completed"; text: string }
+  /** L1：回合已终结（默认 ok 按有无正文分 answered/expired；endKind=failed/interrupted 由调用方按 error/cancelled 结清） */
+  | {
+      kind: "reap-completed"
+      text: string
+      endKind?: "failed" | "interrupted"
+      errorInfo?: { outcome?: string; errorMessage?: string; errorStatus?: number; errorType?: string }
+    }
   /** L2：回合未完且静默超时——调用方单会话 abort 后按 expired 结清 */
   | { kind: "reap-stalled" }
 
@@ -72,7 +82,24 @@ export function decideReap(input: ReaperInput): ReaperAction {
     return { kind: "skip-fresh-touch" }
   }
   if (!input.turn) return { kind: "skip-probe-failed" }
-  if (turnFinished(input.turn)) return { kind: "reap-completed", text: input.turn.text }
+  if (turnFinished(input.turn)) {
+    const endKind = resolveTurnEndKind(input.turn)
+    if (endKind === "failed") {
+      return {
+        kind: "reap-completed",
+        text: input.turn.text,
+        endKind: "failed",
+        errorInfo: {
+          outcome: input.turn.outcome ?? "failed",
+          ...(input.turn.errorMessage ? { errorMessage: input.turn.errorMessage } : {}),
+          ...(input.turn.errorStatus !== undefined ? { errorStatus: input.turn.errorStatus } : {}),
+          ...(input.turn.errorType ? { errorType: input.turn.errorType } : {}),
+        },
+      }
+    }
+    if (endKind === "interrupted") return { kind: "reap-completed", text: input.turn.text, endKind: "interrupted" }
+    return { kind: "reap-completed", text: input.turn.text }
+  }
   // 回合未完：静默判定（lastMsgAt 至少退回受理时刻，防空会话除零）
   const silentFor = input.now - Math.max(input.lastMsgAt, input.entry.at)
   if (silentFor >= silenceMs) return { kind: "reap-stalled" }

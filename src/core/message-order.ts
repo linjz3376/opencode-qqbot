@@ -21,6 +21,9 @@ export interface MessageLike {
   type?: string
   text?: string
   outcome?: string
+  /** 引擎 StructuredError（idle 与 assistant 均可携带；形状扁平或 data 嵌套） */
+  error?: unknown
+  finish?: string
   time?: { created?: number; firstToken?: number; streamed?: number; completed?: number }
   content?: MessagePartLike[]
   parts?: Array<{ type?: string; tool?: string; state?: { status?: string } }>
@@ -132,6 +135,136 @@ function hasToolPart(m: MessageLike): boolean {
   )
 }
 
+export interface StructuredErrorInfo {
+  message?: string
+  status?: number
+  type?: string
+}
+
+function recOf(v: unknown): Record<string, unknown> | undefined {
+  return v && typeof v === "object" ? (v as Record<string, unknown>) : undefined
+}
+
+function nonEmptyStr(v: unknown): string | undefined {
+  return typeof v === "string" && v.trim() ? v.trim() : undefined
+}
+
+function finiteStatus(v: unknown): number | undefined {
+  if (typeof v === "number" && Number.isFinite(v) && v > 0) return v
+  if (typeof v === "string" && /^\d{3}$/.test(v.trim())) return Number(v.trim())
+  return undefined
+}
+
+/**
+ * 从引擎 StructuredError（扁平 {type,message,status}、{data:{...}} 嵌套或字符串）提取可展示摘要。
+ * 只取结构化字段与 response.body JSON 内层 error.message，绝不外抛 response.body 原文（防工作区元数据外泄）。
+ */
+export function structuredErrorInfo(err: unknown): StructuredErrorInfo {
+  if (typeof err === "string") return err.trim() ? { message: err.trim() } : {}
+  const r = recOf(err)
+  if (!r) return {}
+  const data = recOf(r.data)
+  const dataErr = data ? recOf(data.error) : undefined
+  const topErr = recOf(r.error)
+  const status = finiteStatus(r.status) ?? finiteStatus(data?.status) ?? finiteStatus(data?.statusCode) ?? finiteStatus(r.statusCode)
+  const type = nonEmptyStr(r.type) ?? nonEmptyStr(r.name) ?? nonEmptyStr(data?.type)
+  let message = nonEmptyStr(r.message) ?? nonEmptyStr(data?.message) ?? nonEmptyStr(dataErr?.message) ?? nonEmptyStr(topErr?.message)
+  if (!message) {
+    const resp = recOf(r.response)
+    const body = resp ? resp.body : undefined
+    if (typeof body === "string" && body.trim().startsWith("{")) {
+      try {
+        const parsed = recOf(JSON.parse(body))
+        const pErr = parsed ? recOf(parsed.error) : undefined
+        message = nonEmptyStr(pErr?.message) ?? (parsed ? nonEmptyStr(parsed.message) : undefined)
+      } catch {
+        /* 非 JSON 响应体忽略，绝不原文外抛 */
+      }
+    }
+  }
+  return {
+    ...(message ? { message } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(type ? { type } : {}),
+  }
+}
+
+interface TerminalOutcomeFields {
+  outcome?: string
+  errorMessage?: string
+  errorStatus?: number
+  errorType?: string
+}
+
+/**
+ * 从含 idle 的消息切片提取终结结局与错误摘要：取最后一条 idle 为准；
+ * outcome=succeeded 显式成功时不附错误（防把重试前的瞬时错误当失败）；interrupted 不附错误详情；
+ * idle 缺 error 且非 interrupted 时，只向前找最近的 assistant error，遇到无 error 的正文 assistant 或更早 idle 即停。
+ */
+function extractIdleTerminalFields(items: readonly MessageLike[]): TerminalOutcomeFields {
+  let idleIdx = -1
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i]!.type === "idle") {
+      idleIdx = i
+      break
+    }
+  }
+  if (idleIdx < 0) return {}
+  const idleMsg = items[idleIdx]!
+  const outcome = typeof idleMsg.outcome === "string" && idleMsg.outcome ? idleMsg.outcome : undefined
+  if (outcome === "succeeded") return { outcome: "succeeded" }
+  if (outcome === "interrupted") return { outcome: "interrupted" }
+  const fromIdle = structuredErrorInfo(idleMsg.error)
+  let msg = fromIdle.message
+  let status = fromIdle.status
+  let type = fromIdle.type
+  if (!msg || status === undefined) {
+    for (let i = idleIdx - 1; i >= 0; i--) {
+      const m = items[i]!
+      if (m.type === "idle") break
+      if (m.type !== "assistant") continue
+      if (!m.error && assistantTextOf(m)) break
+      if (m.error) {
+        const a = structuredErrorInfo(m.error)
+        msg = msg ?? a.message
+        status = status ?? a.status
+        type = type ?? a.type
+        break
+      }
+    }
+  }
+  return {
+    ...(outcome !== undefined ? { outcome } : {}),
+    ...(msg ? { errorMessage: msg } : {}),
+    ...(status !== undefined ? { errorStatus: status } : {}),
+    ...(type ? { errorType: type } : {}),
+  }
+}
+
+/**
+ * 窗口正文选取（turnStateOf 锚定分支与 finalAnswerText 共用同一实现，保证两处结果恒等）：
+ * 1. 首选最后一条无 tool 段的非空 assistant 正文；
+ * 2. 仅当窗口已落 idle（回合确已终结）且首选为空时，回退取最后一条带非空 text 的 assistant（即便含 tool 段）——
+ *    未终结窗口不回退，守住「调工具前导语工作稿不误投」边界。
+ */
+function selectWindowText(items: readonly MessageLike[], hasIdle: boolean): { text: string; textCompleted: boolean } {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const m = items[i]!
+    if (m.type !== "assistant" || hasToolPart(m)) continue
+    const joined = assistantTextOf(m)
+    if (joined) return { text: joined, textCompleted: Boolean(m.time?.completed) }
+  }
+  if (hasIdle) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const m = items[i]!
+      if (m.type !== "assistant") continue
+      const joined = assistantTextOf(m)
+      if (joined) return { text: joined, textCompleted: Boolean(m.time?.completed) }
+    }
+  }
+  return { text: "", textCompleted: false }
+}
+
 // ── 回合状态与文本纯函数 ──
 
 export interface TurnState {
@@ -145,6 +278,14 @@ export interface TurnState {
   superseded: boolean
   /** text 所在 assistant 消息是否已终结（time.completed） */
   textCompleted: boolean
+  /** 窗口内最后一条 idle 的 outcome（succeeded/failed/interrupted；无 idle 或引擎未标时按规则缺省） */
+  outcome?: string
+  /** 终结错误摘要 message（非 succeeded/interrupted 时提取） */
+  errorMessage?: string
+  /** 终结错误 HTTP 状态码（如 429/401） */
+  errorStatus?: number
+  /** 终结错误类型标识（如 provider.go-active） */
+  errorType?: string
 }
 
 export class SupersededError extends Error {
@@ -183,31 +324,21 @@ export function turnStateOf(
   const userIdx = locatePromptAnchorIndex(ordered, promptId, baseline)
   if (userIdx < 0) {
     const idle = ordered.find((x) => x.type === "idle" && (x.time?.created ?? 0) >= baseline)
+    const term = extractIdleTerminalFields(ordered.filter((x) => (x.time?.created ?? 0) >= baseline))
     return {
       anchored: false,
       hasIdle: Boolean(idle),
       text: collectReplyText(ordered, baseline),
       superseded: false,
       textCompleted: true,
+      ...term,
     }
   }
   const allowNextTurnDone = opts?.allowNextTurnDone ?? true
   const { end, boundary } = slicePromptWindow(ordered, userIdx)
-  // 终稿口径与 finalAnswerText 对齐：跳过含 tool 段的 assistant 工作稿，只取纯文本 assistant 正文，
-  // 防把「继续把最后几处…：」这类调工具前的导语当成最终答案直发。
-  let text = ""
-  let textCompleted = false
-  for (let i = boundary.length - 1; i >= 0; i--) {
-    const m = boundary[i]
-    if (m.type !== "assistant" || hasToolPart(m)) continue
-    const joined = assistantTextOf(m)
-    if (joined) {
-      text = joined
-      textCompleted = Boolean(m.time?.completed)
-      break
-    }
-  }
+  // 终稿首选口径：跳过含 tool 段的 assistant 工作稿取纯文本；仅窗口落 idle 后允许回退带工具段的非空 text。
   const hasBoundaryIdle = boundary.some((m) => m.type === "idle")
+  const { text, textCompleted } = selectWindowText(boundary, hasBoundaryIdle)
   const lastBoundaryMsg = boundary.length > 0 ? boundary[boundary.length - 1] : undefined
   // 接替判 done 的守卫：boundary 末条消息本身就是已终结（time.completed）且无 tool 的纯文本终稿。
   // 末条仍是工具工作稿或正文未 completed（流式中）时，下一 user 出现不等于本回合已产出终稿。
@@ -225,28 +356,34 @@ export function turnStateOf(
   // 「非 steer 接替且末条已是 completed 纯文本终稿」之外，本窗口永不会在本回合内产出完成——
   // 必须判 superseded 让调用方退出等待，不能返回 hasIdle:false 且 superseded:false 死等到超时。
   const superseded = !hasBoundaryIdle && !nextTurnStarted && end < ordered.length
+  const term = extractIdleTerminalFields(boundary)
   return {
     anchored: true,
     hasIdle: hasBoundaryIdle || nextTurnStarted,
     text,
     superseded,
     textCompleted,
+    ...(!term.outcome && nextTurnStarted ? { ...term, outcome: "succeeded" } : term),
   }
 }
 
 /**
- * 终稿提取：只取锚点回合窗口内最后一条「纯文本（不含工具段）assistant 消息」，跳过工作稿；无则空串。
- * 锚定命中时严格按 slicePromptWindow 在下一 user 处封口，绝不越过边界把后续回合正文捞进本回合。
+ * 终稿提取：锚点窗口内优先取最后一条无工具段的非空 assistant 正文；窗口已落 idle 且纯文本为空时，
+ * 回退取最后一条含非空 text 的 assistant（即便含 tool 段）；窗口未终结仍只取纯文本（与工作稿防线一致）。
+ * 严格按 slicePromptWindow 在下一 user 处封口，绝不越过边界把后续回合正文捞进本回合。
  */
 export function finalAnswerText(msgs: readonly MessageLike[], promptId: string, baseline: number): string {
   const ordered = chronologicalMessages(msgs, { reverseWhenUntimed: false })
   const userIdx = locatePromptAnchorIndex(ordered, promptId, baseline)
-  const end = userIdx >= 0 ? slicePromptWindow(ordered, userIdx).end : ordered.length
+  if (userIdx >= 0) {
+    const { boundary } = slicePromptWindow(ordered, userIdx)
+    return selectWindowText(boundary, boundary.some((m) => m.type === "idle")).text
+  }
   let text = ""
   for (let i = 0; i < ordered.length; i++) {
     const m = ordered[i]
     if (m.type !== "assistant") continue
-    const inScope = userIdx >= 0 ? i > userIdx && i < end : (m.time?.created ?? 0) >= baseline
+    const inScope = (m.time?.created ?? 0) >= baseline
     if (!inScope) continue
     const t = assistantTextOf(m)
     if (t && !hasToolPart(m)) text = t
@@ -259,12 +396,18 @@ export interface MergedTurnState {
   anchored: boolean
   /** 锚点 user 之后（第一处 idle 之前）是否已出现 idle 终结标记 */
   hasIdle: boolean
-  /** 该合并执行窗口内最后一条纯文本 assistant 正文（排除含 tool 段工作稿） */
+  /** 该合并执行窗口内最终正文（首选纯文本 assistant；有 idle 时回退带非空 text 的工具消息） */
   text: string
   /** 窗口内（含锚点自身）最后一个触发边界（user 或 synthetic）的 id，与镜像 digestAnchorUserId 同口径 */
   anchorUserId?: string
   /** idle 行的 outcome（无 idle 或引擎未标时为 undefined） */
   outcome?: string
+  /** 终结错误摘要 message（outcome 非 succeeded/interrupted 时提取） */
+  errorMessage?: string
+  /** 终结错误 HTTP 状态码 */
+  errorStatus?: number
+  /** 终结错误类型标识 */
+  errorType?: string
 }
 
 /**
@@ -296,10 +439,31 @@ export function mergedTurnStateOf(
     const t = assistantTextOf(m)
     if (t && (m.time?.completed || hasIdle)) text = t
   }
+  if (!text && hasIdle) {
+    for (let i = window.length - 1; i >= 0; i--) {
+      const m = window[i]!
+      if (m.type !== "assistant") continue
+      const t = assistantTextOf(m)
+      if (t) {
+        text = t
+        break
+      }
+    }
+  }
   const triggerIdx = lastTriggerBoundaryIndex(ordered.slice(0, end))
   const anchorUserId = triggerIdx >= 0 ? ordered[triggerIdx]?.id : undefined
   const outcome = hasIdle ? ordered[idleIdx]?.outcome : undefined
-  return { anchored: true, hasIdle, text, anchorUserId, ...(outcome !== undefined ? { outcome } : {}) }
+  const term = hasIdle ? extractIdleTerminalFields(ordered.slice(userIdx + 1, idleIdx + 1)) : {}
+  return {
+    anchored: true,
+    hasIdle,
+    text,
+    anchorUserId,
+    ...(outcome !== undefined ? { outcome } : {}),
+    ...(term.errorMessage ? { errorMessage: term.errorMessage } : {}),
+    ...(term.errorStatus !== undefined ? { errorStatus: term.errorStatus } : {}),
+    ...(term.errorType ? { errorType: term.errorType } : {}),
+  }
 }
 
 /** 回落答案归属守卫：命中正文位于「最新一条 user 行之前」= 属更早回合产物，判偷（与输入顺序无关）。 */

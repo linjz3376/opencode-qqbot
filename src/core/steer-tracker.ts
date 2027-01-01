@@ -6,6 +6,8 @@
 // POST /prompt 只等消息排队即返回（未跑完前消息在 inbox，投递后才进入 message.list）。
 // 因此 steer 结清的判据 = 本批 steer 的 user 行全部落进消息列表，且最后一行之后出现 idle 标记。
 
+import { structuredErrorInfo } from "./message-order.js"
+
 export const STEER_WATCH_MAX_MS = 24 * 60 * 60 * 1000
 export const STEER_POLL_DEFAULT_MS = 3_000
 /** SSE 报回合已结束而某条 promptId 仍未出现在消息列表（未被消费）时的确认宽限。 */
@@ -27,6 +29,7 @@ interface SteerHistoryMessage {
   type?: string
   id?: string
   outcome?: string
+  error?: unknown
   time?: { created?: number; completed?: number }
   content?: SteerMessagePart[]
   parts?: SteerMessagePart[]
@@ -65,8 +68,44 @@ export interface SteerCompletionResult {
   done: boolean
   /** 完成结局：idle.outcome（succeeded / failed / interrupted） */
   outcome?: string
-  /** 最后一次并入消息之后的最终 assistant 正文（跳过含工具段的工作稿） */
+  /** 最后一次并入消息之后的最终 assistant 正文（有 idle 时允许回退含工具段消息的非空 text） */
   answer: string
+  /** 失败结局的错误摘要 message */
+  errorMessage?: string
+  /** 失败结局的 HTTP 状态码 */
+  errorStatus?: number
+  /** 失败结局的错误类型标识 */
+  errorType?: string
+}
+
+function steerFailureErrorFields(window: readonly SteerHistoryMessage[], idleMsg: SteerHistoryMessage | undefined) {
+  const fromIdle = idleMsg ? structuredErrorInfo(idleMsg.error) : {}
+  let msg = fromIdle.message
+  let status = fromIdle.status
+  let type = fromIdle.type
+  if (!msg || status === undefined) {
+    for (let i = window.length - 1; i >= 0; i--) {
+      const m = window[i]!
+      if (m.type === "idle") {
+        if (idleMsg && m === idleMsg) continue
+        break
+      }
+      if (m.type !== "assistant") continue
+      if (!m.error && textOf(m)) break
+      if (m.error) {
+        const a = structuredErrorInfo(m.error)
+        msg = msg ?? a.message
+        status = status ?? a.status
+        type = type ?? a.type
+        break
+      }
+    }
+  }
+  return {
+    ...(msg ? { errorMessage: msg } : {}),
+    ...(status !== undefined ? { errorStatus: status } : {}),
+    ...(type ? { errorType: type } : {}),
+  }
 }
 
 const BASELINE_TOLERANCE_MS = 200
@@ -175,15 +214,29 @@ export function steerCompletion(input: SteerCompletionInput): SteerCompletionRes
     const t = textOf(m)
     if (t) answer = t
   }
+  if (!answer && idleMsg) {
+    for (let i = window.length - 1; i >= 0; i--) {
+      const m = window[i]!
+      if (m.type !== "assistant") continue
+      const t = textOf(m)
+      if (t) {
+        answer = t
+        break
+      }
+    }
+  }
 
   if (idleMsg) {
-    return { expiredIds, done: true, outcome: idleMsg.outcome ?? "succeeded", answer }
+    const outcome = idleMsg.outcome ?? "succeeded"
+    const errFields = outcome === "failed" ? steerFailureErrorFields(window, idleMsg) : {}
+    return { expiredIds, done: true, outcome, answer, ...errFields }
   }
   if (input.signalIdle) {
     // 无任何正文但收到非成功结局（如外部中止/失败）也按结局结清，不悬挂
     if (answer) return { expiredIds, done: true, outcome: input.signalOutcome ?? "succeeded", answer }
     if (input.signalOutcome && input.signalOutcome !== "succeeded") {
-      return { expiredIds, done: true, outcome: input.signalOutcome, answer }
+      const errFields = input.signalOutcome === "failed" ? steerFailureErrorFields(window, undefined) : {}
+      return { expiredIds, done: true, outcome: input.signalOutcome, answer, ...errFields }
     }
   }
   return { expiredIds, done: false, answer: "" }

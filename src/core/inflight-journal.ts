@@ -446,6 +446,8 @@ interface HistoryMessage {
   id?: string
   type?: string
   text?: string
+  outcome?: string
+  error?: unknown
   time?: { created?: number }
   content?: Array<{ type?: string; text?: string }>
 }
@@ -544,8 +546,14 @@ export function classifyInflight(
   const { end: turnEnd } = slicePromptWindow(ordered, userIdx)
 
   // 有 assistant 正文 ≠ 回合完成。必须在该回合边界内看到 idle，才允许补投。
-  const completed = ordered.slice(userIdx + 1, turnEnd).some((m) => m.type === "idle")
+  const turnWindow = ordered.slice(userIdx + 1, turnEnd)
+  const completed = turnWindow.some((m) => m.type === "idle")
   if (!completed) return { kind: "running" }
+  // 终结 idle 为失败/中止（或带非成功 error）时不判 answered 补投「已有答案」；返回 running 由 bgWait 重挂监督并按真实结局结清（不重派 LLM）
+  const lastIdle = [...turnWindow].reverse().find((m) => m.type === "idle")
+  if (lastIdle && (lastIdle.outcome === "failed" || lastIdle.outcome === "interrupted" || (lastIdle.error != null && lastIdle.outcome !== "succeeded"))) {
+    return { kind: "running" }
+  }
 
   // 与直答一致：只补投该回合最终 assistant 纯文本正文（跳过含工具段工作稿），不拼接阶段前导语。
   for (let i = turnEnd - 1; i > userIdx; i--) {
