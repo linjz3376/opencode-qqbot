@@ -96,6 +96,8 @@ export interface MirrorDeps {
   externalTurnLog?: ExternalTurnLog
   /** 外部回合结束时回调：bridge 放行该会话上的待选消息并排水（忙时选择卡「没点到时回合结束按排队放行」） */
   onExternalTurnEnd?: (sessionId: string) => void
+  /** 外部摘要成功镜像投递给用户后回调：bridge 立即复核并结清 Root（防终报已送达后又收到「仍在执行」简报） */
+  onDigestMirrored?: (sessionId: string) => void
   /** steer 并入回合在途判定（bridge 传 steerSessionActive）：在途时镜像不解锁、不登记外部回合、不投摘要（结果由 steer 跟踪回传） */
   steerActiveOf?: (sessionId: string) => boolean
 }
@@ -380,6 +382,7 @@ export function createMirror(deps: MirrorDeps): Mirror {  const { sessions, even
           })
         }
         console.log(`[mirror] 会话 ${sessionID} 摘要已镜像给 ${owners.length} 个用户`)
+        try { deps.onDigestMirrored?.(sessionID) } catch { /* 回调异常不影响镜像主流程 */ }
         return
       }
       console.log(

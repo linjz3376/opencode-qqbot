@@ -16,8 +16,10 @@ import {
 import { partsOfMessage } from "./bg-notify.js"
 import { isProgressQueryText } from "./busy-choice.js"
 
-/** 已持久化的未结相位：active=模型轮推进中；waiting_job=等后台任务/待投递触发/接续中（仍算任务在执行、持续计时）；blocked=受阻停摆（未完成、保留累计时长）。 */
-export type RootTaskPhase = "active" | "waiting_job" | "blocked"
+/** 已持久化的未结相位：active=模型轮推进中；waiting_job=等后台任务/待投递触发/接续中（仍算任务在执行、持续计时）；
+ * settling=已判完成候选的收尾确认期（车道结算中或缝隙 10s 二次确认中；保持未结持续计时供状态查询，但绝不发「仍在执行」过程简报）；
+ * blocked=受阻停摆（未完成、保留累计时长）。 */
+export type RootTaskPhase = "active" | "waiting_job" | "settling" | "blocked"
 
 /** 相位评估结果：done 为瞬态结清信号（调用方按规则结清，绝不把 done 写回未结相位字段）。 */
 export type RootAssessedPhase = RootTaskPhase | "done"
@@ -499,6 +501,7 @@ export function assessRootPhase(
 export function rootPhaseLabel(phase: RootTaskPhase): string {
   if (phase === "active") return "模型推进中（原始任务执行中）"
   if (phase === "waiting_job") return "等待后台任务（原始任务仍在执行）"
+  if (phase === "settling") return "收尾确认中（结果已产出，待确认结清）"
   return "受阻停摆（原始任务未完成）"
 }
 

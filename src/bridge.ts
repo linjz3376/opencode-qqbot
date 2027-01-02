@@ -1550,6 +1550,13 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         const lk = laneOf(uid, sid)
         void releaseHeldAsQueued(lk).then(() => drainQueue(uid, sid))
       }
+      // 无其他车道接管（非 steer/前台/bgWait/rootSettling）的外部回合结束立即结算 Root（已交付当场结清，不等 24s 轮询）；
+      // steer 等专用车道仍在飞的由其自身结束钩子结算（settleRootAfterTurnEnd 内已有结算入口），此处不抢窗口读取。
+      if (rootGapLaneFree(sid)) void settleRootAfterTurnEnd(sid)
+    },
+    // 外部摘要已真实送达用户时若处真缝隙再复核一次 Root：满足完成条件即刻结清，杜绝「先收终报、再收仍在执行简报」
+    onDigestMirrored: (sid) => {
+      if (rootGapLaneFree(sid) && rootTaskStore.hasOpen(sid)) void settleRootAfterTurnEnd(sid)
     },
     anchorStore: mirrorAnchors,
     // A 方案（owner 2026-11-23）：桌面端回合的摘要同样过 cron 钩——注册提醒+剥净标记
@@ -1998,8 +2005,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       if (opts?.deferDone) {
         rootDoneCandidate.delete(sid)
         return rootTaskStore.updateAssessment(sid, {
-          phase: "waiting_job",
-          phaseReason: "回合暂歇，待接续或收尾确认",
+          phase: "settling",
+          phaseReason: "结果已交付，车道结算确认中",
           runningBgJobIds: jobIds,
           runningBgJobLabels: jobLabels,
           runningBgOldestAt: effAss.runningBgJobs[0]?.startedAt ?? 0,
@@ -2013,8 +2020,8 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
         if (!confirmed) {
           rootDoneCandidate.set(sid, { at: nowMs, tailMsgId: effAss.tailMsgId, lastIdleAt: effAss.lastIdleAt })
           return rootTaskStore.updateAssessment(sid, {
-            phase: "waiting_job",
-            phaseReason: "回合收尾确认中（下一拍复核）",
+            phase: "settling",
+            phaseReason: "结果已交付，收尾确认中（下一拍复核）",
             runningBgJobIds: jobIds,
             runningBgJobLabels: jobLabels,
             runningBgOldestAt: effAss.runningBgJobs[0]?.startedAt ?? 0,
@@ -2137,8 +2144,9 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           continue
         }
 
-        // B2) 缝隙心跳：waiting_job（等后台 job 永不报停滞）与无人接管但窗口未完结的 active 观察都按 15m 节拍报告累计时长
-        if (rt.phase !== "waiting_job" && rt.phase !== "active") continue
+        // B2) 缝隙心跳：仅 waiting_job（等后台 job 永不报停滞）与无人接管但窗口未完结的 active 观察按 15m 节拍报告累计时长。
+        // settling（done 候选收尾确认期）绝不发「仍在执行」简报；rootDoneCandidate 二次独立门防未来相位名调整导致误发。
+        if ((rt.phase !== "waiting_job" && rt.phase !== "active") || rootDoneCandidate.has(sid)) continue
         const profile = notifyPrefs.profileOf(rt.userId)
         if (profile === "quiet" || routineNoticeSuppressed(profile, quietHoursSpec, nowMs)) continue
         let clock = progressClocks.get(sid)
