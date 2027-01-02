@@ -168,7 +168,7 @@ export function planUnifiedProgressNotice(input: {
     ? laneText.stallOverall.replace("{k}", String(stallSeq)).replace("{max}", String(stallMax))
     : (input.ratioText ? `进度约 ${input.ratioText}，${laneText.ratioNote}` : `持续推进中，${laneText.doneNote}`)
   const guideLine = input.showGuide
-    ? "使用说明：点下方【查进度】看实时细节、【静音提醒】关闭过程提醒（本说明后续简报不再重复）。"
+    ? "使用说明：点下方【查看进度】看实时细节、【静音提醒】关闭过程提醒（本说明后续简报不再重复）。"
     : ""
   return {
     kind: input.noticeKind,
@@ -781,7 +781,7 @@ export function formatManualInterventionNotice(resumeCount: number): string {
     "我已停止自动重试并放行排队消息，在途台账已结清。",
     "你可以任选一种方式继续：",
     "· 直接回复「继续」让我接着处理（无需再发 /stop）",
-    "· 点下方按钮【查进度】看当前会话实时状态",
+    "· 点下方按钮【查看进度】看当前会话实时状态",
     "· 点下方按钮【静音提醒】关闭过程提醒（结果与审批通知仍照发）",
     "也可以用文字命令 /progress 或 /notify quiet。",
   ].join("\n")

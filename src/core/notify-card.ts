@@ -55,14 +55,14 @@ function clipLabel(text: string): string {
   return text.length > NOTIFY_BUTTON_LABEL_MAX ? text.slice(0, NOTIFY_BUTTON_LABEL_MAX - 1) + "…" : text
 }
 
-/** 通知卡键盘：单行【查进度】+【静音提醒】（muteButton=false 时只放【查进度】）。 */
+/** 通知卡键盘：单行【查看进度】+【静音提醒】（四字对齐；muteButton=false 时只放【查看进度】）。 */
 export function buildNotifyKeyboard(cardId: string, opts?: { muteButton?: boolean }): InlineKeyboard {
   const make = (d: NotifyAction): KeyboardButton => {
     const isProgress = d === "progress"
     return {
       id: isProgress ? "notify-progress" : "notify-mute",
       render_data: {
-        label: clipLabel(isProgress ? "查进度" : "静音提醒"),
+        label: clipLabel(isProgress ? "查看进度" : "静音提醒"),
         visited_label: clipLabel(isProgress ? "✓ 已发送进度" : "✓ 已静音"),
         style: isProgress ? 1 : 0,
       },
