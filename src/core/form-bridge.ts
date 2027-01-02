@@ -780,22 +780,32 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
         message: "用户在 QQ 超过 30 分钟未作答，表单已按超时自动取消（未收到选项或自定义答案）。请结合上下文合理推进已知部分并简短说明未收到选择，不要陷入反复弹同一表单的循环。",
       })
     } catch (error) {
+      // 槽位已被 /stop 或并发清槽移除：绝不补发迟到通知，也不重排孤儿定时器（与 submit/skip catch 同口径）
+      if (!isCurrent(userId, entry)) return
       entry.cancelling = false
       const msg = error instanceof Error ? error.message : String(error)
-      // G-gap（2026-11-30 135 实战 P0）：取消失败不得让 expired 条目永驻 pending——
-      // 每个后续消息都会被「已失效」消费、AI 完全失联。改为有界重试（默认 60s ×2），
-      // 仍失败则释放本地条目：后续消息恢复正常管线，引擎侧表单按自身 TTL 结算。
+      // 404 FormNotFoundError / 409 AlreadySettled：服务端早已结算或不存在，视同已失效清槽（不发「取消失败」、不重试）
+      if (/AlreadySettled|already|FormAlreadySettled|FormNotFoundError|OpenCode API 404|OpenCode API 409/i.test(msg)) {
+        if (clearEntry(userId, entry)) {
+          await deliver(entry.ctx, "ℹ️ 该选择已处理或在服务端已失效，QQ 卡片已关闭（无需重复操作）")
+        }
+        return
+      }
+      // G-gap（2026-11-30 135 实战 P0）：真实网络/5xx 取消失败有界重试（默认 60s ×2），
+      // 仍失败则释放本地条目；期间新消息一律放行正常管线不吞字（文案如实，不再写过时的「提示已失效」）。
       entry.retryCount = (entry.retryCount ?? 0) + 1
       if (entry.retryCount <= cancelRetryMax) {
-        await deliver(entry.ctx, `⚠️ 选择已到期，服务端取消失败（第 ${entry.retryCount}/${cancelRetryMax} 次，${msg.length > 80 ? `${msg.slice(0, 80)}…` : msg}）——${Math.round(cancelRetryDelayMs / 1000)}s 后自动重试；期间回复可能提示已失效`)
+        await deliver(entry.ctx, `⚠️ 选择已到期，服务端取消失败（第 ${entry.retryCount}/${cancelRetryMax} 次，${msg.length > 80 ? `${msg.slice(0, 80)}…` : msg}）——${Math.round(cancelRetryDelayMs / 1000)}s 后自动重试；期间你的新消息可正常发送`)
+        if (!isCurrent(userId, entry)) return
         entry.timer = setTimeout(() => {
           void track(expireEntry(userId, entry))
         }, cancelRetryDelayMs)
         entry.timer.unref?.()
         return
       }
-      if (isCurrent(userId, entry)) clearEntry(userId, entry)
-      await deliver(entry.ctx, "⚠️ 选择已到期且服务端取消持续失败——本地条目已释放，后续消息恢复正常处理；该表单请回桌面处理")
+      if (clearEntry(userId, entry)) {
+        await deliver(entry.ctx, "⚠️ 选择已到期且服务端取消持续失败——本地条目已释放，后续消息恢复正常处理；该表单请回桌面处理")
+      }
       return
     }
     entry.cancelling = false
@@ -847,9 +857,10 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
       if (previous && previous.updatedAt > entry.updatedAt) continue
       if (previous?.timer) clearTimeout(previous.timer)
       pending.set(saved.userId, entry)
-      // 带 answer 的 submitting/clickReceived 恢复槽留足续交窗口，不与 0ms 立即过期取消抢跑
+      // 带 answer 的 submitting/clickReceived 恢复槽留足续交窗口，不与 0ms 立即过期取消抢跑；
+      // 已 expired 的持久化旧槽不排 timer 立即重发 cancel（防与启动首对账并发打出两条矛盾消息），统一交 reconcile 按服务端事实单线裁决
       const hasPendingAnswer = Boolean(entry.answer) && (entry.state === "submitting" || entry.state === "clickReceived")
-      scheduleExpiry(saved.userId, entry, hasPendingAnswer ? 30_000 : 0)
+      if (entry.state !== "expired") scheduleExpiry(saved.userId, entry, hasPendingAnswer ? 30_000 : 0)
       console.log(`[form-bridge] 恢复本地表单 user=${saved.userId.slice(0, 8)}… form=${saved.form.id} state=${saved.state}`)
     }
     return [...sessions]
@@ -873,6 +884,8 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
     const candidates = [...pending.entries()].filter(([, entry]) => entry.form.sessionID === sessionID)
     for (const [userId, entry] of candidates) {
       if (!isCurrent(userId, entry)) continue
+      // 正在提交/取消（含 skip 退避）的条目由在途请求自身按真实结果结算回执与清槽：reconcile 绝不抢先清槽发矛盾或冒领归因的通知
+      if (entry.skipPending || entry.cancelling || entry.replying) continue
       const server = forms.find((form) => form.id === entry.form.id) as (FormInfo & { state?: { status?: string } | string }) | undefined
       const serverStatus = typeof server?.state === "string" ? server.state : server?.state?.status
       const serverPending = server !== undefined && (!serverStatus || serverStatus === "pending")
@@ -882,8 +895,6 @@ export function createFormBridge(deps: FormBridgeDeps): FormBridge {
         }
         continue
       }
-      // skip 在途或退避重试中：不劫持成超时取消、不并发重发
-      if (entry.skipPending || entry.cancelling || entry.replying) continue
       // 优先续交已受理/已提交中的答案（受 nextSubmitRetryAt 退避门约束，杜绝每 12s 无界重发）
       if ((entry.state === "clickReceived" || entry.state === "submitting") && entry.answer) {
         if (now() >= (entry.nextSubmitRetryAt ?? 0)) {
