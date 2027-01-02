@@ -42,17 +42,33 @@ export interface FormOption {
   description?: string
 }
 
+interface FormWhenRule {
+  key: string
+  op: "eq" | "neq"
+  value: string | number | boolean
+}
+
+interface FormFieldCommon {
+  key: string
+  title?: string
+  description?: string
+  required?: boolean
+  hidden?: boolean
+  when?: FormWhenRule[]
+}
+
 export type FormField =
-  | { key: string; type: "string"; title?: string; description?: string; required?: boolean; options?: FormOption[]; placeholder?: string }
-  | { key: string; type: "number" | "integer"; title?: string; description?: string; required?: boolean; minimum?: number; maximum?: number }
-  | { key: string; type: "boolean"; title?: string; description?: string; required?: boolean }
-  | { key: string; type: "multiselect"; title?: string; description?: string; required?: boolean; options: FormOption[]; minItems?: number; maxItems?: number; custom?: boolean }
-  | { key: string; type: string; title?: string; description?: string; required?: boolean }
+  | (FormFieldCommon & { type: "string"; options?: FormOption[]; custom?: boolean; placeholder?: string; minLength?: number; maxLength?: number; pattern?: string; format?: "email" | "uri" | "date" | "date-time" })
+  | (FormFieldCommon & { type: "number" | "integer"; minimum?: number; maximum?: number })
+  | (FormFieldCommon & { type: "boolean" })
+  | (FormFieldCommon & { type: "multiselect"; options: FormOption[]; minItems?: number; maxItems?: number; custom?: boolean })
+  | (FormFieldCommon & { type: string; url?: string; custom?: boolean })
 
 export interface FormInfo {
   id: string
   sessionID: string
   title: string
+  metadata?: Record<string, unknown>
   fields: FormField[]
 }
 
@@ -211,7 +227,8 @@ export interface OpencodeClient {
   form: {
     list(input: { sessionID: string }): Promise<{ data?: FormInfo[] }>
     reply(opts: { path: { sessionID: string; formID: string }; body: { answer: Record<string, unknown> } }): Promise<unknown>
-    cancel(opts: { path: { sessionID: string; formID: string } }): Promise<unknown>
+    /** message 对应官方 session.form.cancel 的 query.message（未作答原因传给发起方；question 工具会把它作为原因文本传给模型） */
+    cancel(opts: { path: { sessionID: string; formID: string }; message?: string }): Promise<unknown>
   }
   app: {
     agents(): Promise<{ data?: unknown[] }>
@@ -415,7 +432,8 @@ export function createClient(baseUrl: string): OpencodeClient {
         )
       },
       async cancel(opts) {
-        return json(await req(`/session/${opts.path.sessionID}/form/${opts.path.formID}`, { method: "DELETE" }))
+        const qs = opts.message ? `?${new URLSearchParams({ message: opts.message }).toString()}` : ""
+        return json(await req(`/session/${opts.path.sessionID}/form/${opts.path.formID}${qs}`, { method: "DELETE" }))
       },
     },
 

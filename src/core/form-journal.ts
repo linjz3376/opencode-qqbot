@@ -27,6 +27,8 @@ export interface FormMultiProgress {
   index: number
   answers: Record<string, unknown>
   displays: string[]
+  /** 被 when 条件跳过或被用户显式跳过的字段 key：防止提交阶段回塞 default 干扰下游 when 或答案 */
+  skipped?: string[]
 }
 
 export interface FormJournalEntry {
@@ -132,6 +134,7 @@ function normalizeMulti(value: unknown): FormMultiProgress | undefined {
     index: multi.index as number,
     answers: multi.answers,
     displays: multi.displays.filter((d): d is string => typeof d === "string"),
+    ...(Array.isArray(multi.skipped) ? { skipped: multi.skipped.filter((s): s is string => typeof s === "string") } : {}),
   }
 }
 

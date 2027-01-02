@@ -1608,9 +1608,15 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
     safeDeliver,
     // 多角色：表单日志按角色分文件（缺省 legacy 全局）
     journalPath: storageAppId ? roleFile("forms.json") : undefined,
+    // 推送门：绑定切走后不推表单卡与表单提示（sendReply/sendFormCard 均不经 delivery.deliver 的 pushGate，需显式守卫）
+    canDeliver: (userId, sessionId) => isBoundSession(userId, sessionId),
     // 第四参 text：多题逐题发卡时是该题文案；缺省按单字段表单渲染
     sendFormCard: async (ctx, form, keyboard, text) => {
       try {
+        if (!isBoundSession(ctx.userId, form.sessionID)) {
+          console.log(`[push-gate] 表单按钮卡拦截（绑定已切走）user=${ctx.userId.slice(0, 8)}… sid=${shortId(form.sessionID)}`)
+          return false
+        }
         const token = await getTransport().getAccessToken(config.qq.appId, config.qq.clientSecret)
         const body = text ?? renderFormPrompt(form)
         if (ctx.type === "group" && ctx.groupId) {
@@ -2274,26 +2280,52 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
           }
         }
       }
-      // 表单轮询兜底（REST 表单通道，form-bridge 承接渲染/回执）
+      // 表单轮询兜底与对账（REST 表单通道，form-bridge 承接渲染/回执/恢复续交）：
+      // 按唯一 sessionId 拉取一次（同会话多绑定用户不重复打 HTTP）；拉取成功才 reconcile 对账（失败 fail-closed 保留本地槽）。
       {
-        for (const entry of sessions.all()) {
-          const forms = (
-            await client.form.list({ sessionID: entry.sessionId }).then(
+        const allEntries = sessions.all()
+        const bySid = new Map<string, typeof allEntries>()
+        for (const e of allEntries) {
+          const arr = bySid.get(e.sessionId) ?? []
+          arr.push(e)
+          bySid.set(e.sessionId, arr)
+        }
+        const sids = [...bySid.keys()]
+        const lists = await Promise.all(
+          sids.map((sid) => {
+            const owners = bySid.get(sid)!
+            return client.form.list({ sessionID: sid }).then(
               (res) => {
-                notePollResult(entry.userId, entry.sessionId, true)
-                return res
+                if (!Array.isArray(res?.data)) {
+                  for (const e of owners) notePollResult(e.userId, sid, false, undefined)
+                  return { ok: false as const, forms: [] }
+                }
+                for (const e of owners) notePollResult(e.userId, sid, true)
+                return { ok: true as const, forms: res.data }
               },
               (error: unknown) => {
-                notePollResult(entry.userId, entry.sessionId, false, httpStatusOf(error))
-                return undefined
+                const st = httpStatusOf(error)
+                for (const e of owners) notePollResult(e.userId, sid, false, st)
+                return { ok: false as const, forms: [] }
               },
             )
-          )?.data ?? []
-          for (const form of forms) {
+          }),
+        )
+        for (let i = 0; i < sids.length; i++) {
+          const sid = sids[i]!
+          const r = lists[i]!
+          if (r.ok) await formBridge.reconcile(sid, r.forms)
+          for (const form of r.forms) {
             // 会话级列表返回 Form.Info（无 state）；带 state 时只推 pending
             const state = (form as { state?: { status?: string } }).state
             if (state && state.status !== "pending") continue
-            formBridge.pushForm(entry.userId, ctxForUser(entry.userId), form)
+            for (const entry of bySid.get(sid)!) {
+              if (!isBoundSession(entry.userId, sid)) {
+                console.log(`[push-gate] 表单卡拦截（轮询兜底）：绑定已切走 uid=${entry.userId.slice(0, 8)}… sid=${shortId(sid)}`)
+                continue
+              }
+              formBridge.pushForm(entry.userId, { ...ctxForUser(entry.userId), anchorSessionId: sid }, form)
+            }
           }
         }
       }
@@ -3336,6 +3368,11 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
   // O2（P2-4a）：恢复重启前挂起的审批（逻辑随 O7b 收进 core/permission.ts）
   perm.restore()
 
+  // 表单跨重启恢复与首次服务端对账（补齐 restore/reconcile 已写但生产未接线的缺口）：
+  // 先恢复 pending 槽使重启前的旧按钮与文字作答立即可用，再异步与服务端核对清理桌面已处理项、续交崩溃前 submitting。
+  const restoredFormSessions = formBridge.restore()
+  for (const sid of restoredFormSessions) void formBridge.reconcile(sid).catch(() => false)
+
   // 摘要镜像：启动时对全部映射会话挂常驻订阅
   mirror.ensureSubs()
   // 附件落盘：清理 7 天前的 QQ 图片与文件附件（原生附件接入）
@@ -3409,7 +3446,7 @@ const sessionSubs = new Map<string, Set<string>>()   // sessionID -> userIds
       // pending 曾把全部命令当答案消费，统一回「没看懂」且会话失能数分钟）。
       // 文字"允许"与表单答案的歧义：parsePermissionDecision 先行且要求存在
       // 待审权限才会消费；表单槽只消费非命令输入，互不串线。
-      if (!isCommand(content) && formBridge.tryResolveText(ctx.userId, content)) {
+      if (!isCommand(content) && formBridge.tryResolveText(ctx.userId, content, anchorSid ?? undefined)) {
         releaseClaimed("answered")
         return
       }
